@@ -2842,7 +2842,7 @@ generate_reset_stream_at_frame (struct ietf_full_conn *conn,
     int sz;
 
     need = conn->ifc_conn.cn_pf->pf_reset_stream_at_frame_size(stream->id,
-                    stream->tosend_off, reliable_size, stream->error_code);
+                    stream->error_code, stream->tosend_off, reliable_size);
     packet_out = get_writeable_packet(conn, need);
     if (!packet_out)
     {
@@ -2852,7 +2852,7 @@ generate_reset_stream_at_frame (struct ietf_full_conn *conn,
     sz = conn->ifc_conn.cn_pf->pf_gen_reset_stream_at_frame(
                     packet_out->po_data + packet_out->po_data_sz,
                     lsquic_packet_out_avail(packet_out), stream->id,
-                    stream->tosend_off, reliable_size, stream->error_code);
+                    stream->error_code, stream->tosend_off, reliable_size);
     if (sz < 0)
     {
         ABORT_ERROR("gen_reset_stream_at_frame failed");
@@ -3122,6 +3122,24 @@ have_bidi_streams (const struct ietf_full_conn *conn)
 
 
 static int
+have_pending_stream_resets (const struct ietf_full_conn *conn)
+{
+    const struct lsquic_stream *stream;
+    struct lsquic_hash_elem *el;
+
+    for (el = lsquic_hash_first(conn->ifc_pub.all_streams); el;
+                         el = lsquic_hash_next(conn->ifc_pub.all_streams))
+    {
+        stream = lsquic_hashelem_getdata(el);
+        if (stream->sm_qflags & (SMQF_SEND_RST|SMQF_WT_RESET_PENDING))
+            return 1;
+    }
+
+    return 0;
+}
+
+
+static int
 conn_ok_to_close (const struct ietf_full_conn *conn)
 {
     assert(conn->ifc_flags & IFC_CLOSING);
@@ -3130,6 +3148,7 @@ conn_ok_to_close (const struct ietf_full_conn *conn)
         || (
                !lsquic_send_ctl_have_outgoing_stream_frames(&conn->ifc_send_ctl)
             && !have_bidi_streams(conn)
+            && !have_pending_stream_resets(conn)
             && !lsquic_send_ctl_have_unacked_stream_frames(
                                                     &conn->ifc_send_ctl));
 }
@@ -11524,7 +11543,7 @@ lsquic_ietf_full_conn_test_stop_sending_critical (unsigned results[4])
 
 #ifndef NDEBUG
 void
-lsquic_ietf_full_conn_test_conn_close (unsigned results[13])
+lsquic_ietf_full_conn_test_conn_close (unsigned results[19])
 {
     enum {
         IDLE_SERVER_USER_CLOSE,
@@ -11540,9 +11559,17 @@ lsquic_ietf_full_conn_test_conn_close (unsigned results[13])
         IDLE_SERVER,
         IDLE_SERVER_SILENT,
         CLIENT_HSK_FAILED,
+        LOST_PARTIAL_RESET,
+        BUFFERED_HIGH_PRIO,
+        BUFFERED_OTHER_PRIO,
+        QUEUED_PARTIAL_RESET,
+        PENDING_WT_RESET,
+        NO_PENDING_STREAM_FRAMES,
     };
     struct lsquic_engine_settings settings;
     struct ietf_full_conn conn;
+    struct lsquic_stream stream;
+    struct lsquic_packet_out packet, loss_rec;
 
     memset(&settings, 0, sizeof(settings));
 
@@ -11604,6 +11631,49 @@ lsquic_ietf_full_conn_test_conn_close (unsigned results[13])
     conn.ifc_flags = IFC_HSK_FAILED;
     conn.ifc_settings = &settings;
     results[CLIENT_HSK_FAILED] = should_generate_connection_close(&conn);
+
+    memset(&conn, 0, sizeof(conn));
+    memset(&stream, 0, sizeof(stream));
+    memset(&packet, 0, sizeof(packet));
+    memset(&loss_rec, 0, sizeof(loss_rec));
+    conn.ifc_flags = IFC_SERVER|IFC_CLOSING;
+    conn.ifc_pub.all_streams = lsquic_hash_create();
+    assert(conn.ifc_pub.all_streams);
+    stream.id = 3;  /* Server-initiated unidirectional stream. */
+    assert(lsquic_hash_insert(conn.ifc_pub.all_streams, &stream.id,
+                            sizeof(stream.id), &stream, &stream.sm_hash_el));
+    TAILQ_INIT(&conn.ifc_send_ctl.sc_scheduled_packets);
+    TAILQ_INIT(&conn.ifc_send_ctl.sc_lost_packets);
+    TAILQ_INIT(&conn.ifc_send_ctl.sc_unacked_packets[PNS_APP]);
+    TAILQ_INIT(&conn.ifc_send_ctl.sc_buffered_packets[BPT_HIGHEST_PRIO].bpq_packets);
+    TAILQ_INIT(&conn.ifc_send_ctl.sc_buffered_packets[BPT_OTHER_PRIO].bpq_packets);
+    packet.po_frame_types = QUIC_FTBIT_RESET_STREAM_AT;
+    loss_rec.po_frame_types = QUIC_FTBIT_RESET_STREAM_AT;
+    loss_rec.po_flags = PO_LOSS_REC;
+    TAILQ_INSERT_TAIL(&conn.ifc_send_ctl.sc_unacked_packets[PNS_APP],
+                                                        &loss_rec, po_next);
+    TAILQ_INSERT_TAIL(&conn.ifc_send_ctl.sc_lost_packets, &packet, po_next);
+    results[LOST_PARTIAL_RESET] = conn_ok_to_close(&conn);
+
+    TAILQ_REMOVE(&conn.ifc_send_ctl.sc_lost_packets, &packet, po_next);
+    packet.po_frame_types = QUIC_FTBIT_STREAM;
+    TAILQ_INSERT_TAIL(&conn.ifc_send_ctl.sc_buffered_packets[BPT_HIGHEST_PRIO].bpq_packets,
+                                                        &packet, po_next);
+    results[BUFFERED_HIGH_PRIO] = conn_ok_to_close(&conn);
+    TAILQ_REMOVE(&conn.ifc_send_ctl.sc_buffered_packets[BPT_HIGHEST_PRIO].bpq_packets,
+                                                        &packet, po_next);
+    TAILQ_INSERT_TAIL(&conn.ifc_send_ctl.sc_buffered_packets[BPT_OTHER_PRIO].bpq_packets,
+                                                        &packet, po_next);
+    results[BUFFERED_OTHER_PRIO] = conn_ok_to_close(&conn);
+    TAILQ_REMOVE(&conn.ifc_send_ctl.sc_buffered_packets[BPT_OTHER_PRIO].bpq_packets,
+                                                        &packet, po_next);
+    stream.sm_qflags = SMQF_SEND_RST;
+    results[QUEUED_PARTIAL_RESET] = conn_ok_to_close(&conn);
+    stream.sm_qflags = SMQF_WT_RESET_PENDING;
+    results[PENDING_WT_RESET] = conn_ok_to_close(&conn);
+    stream.sm_qflags = 0;
+    results[NO_PENDING_STREAM_FRAMES] = conn_ok_to_close(&conn);
+    lsquic_hash_destroy(conn.ifc_pub.all_streams);
 }
 
 
