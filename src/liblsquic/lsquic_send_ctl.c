@@ -2391,6 +2391,7 @@ int
 lsquic_send_ctl_have_outgoing_stream_frames (const lsquic_send_ctl_t *ctl)
 {
     const lsquic_packet_out_t *packet_out;
+    unsigned n;
     TAILQ_FOREACH(packet_out, &ctl->sc_scheduled_packets, po_next)
         if (packet_out->po_frame_types &
                     (QUIC_FTBIT_STREAM | QUIC_FTBIT_RST_STREAM
@@ -2401,6 +2402,14 @@ lsquic_send_ctl_have_outgoing_stream_frames (const lsquic_send_ctl_t *ctl)
                     (QUIC_FTBIT_STREAM | QUIC_FTBIT_RST_STREAM
                      | QUIC_FTBIT_RESET_STREAM_AT))
             return 1;
+    for (n = 0; n < sizeof(ctl->sc_buffered_packets)
+                    / sizeof(ctl->sc_buffered_packets[0]); ++n)
+        TAILQ_FOREACH(packet_out,
+                    &ctl->sc_buffered_packets[n].bpq_packets, po_next)
+            if (packet_out->po_frame_types &
+                    (QUIC_FTBIT_STREAM | QUIC_FTBIT_RST_STREAM
+                     | QUIC_FTBIT_RESET_STREAM_AT))
+                return 1;
     return 0;
 }
 

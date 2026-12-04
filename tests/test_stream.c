@@ -1705,6 +1705,11 @@ test_reset_stream_at_reliable_size_after_reset (struct test_objs *tobjs)
 
     assert(0 == lsquic_stream_set_reliable_size(stream, 20));
     lsquic_stream_maybe_reset(stream, 7, 0);
+    assert(stream->sm_qflags & SMQF_SEND_RST);
+    assert(!(stream->stream_flags & STREAM_RST_SENT));
+    assert(-1 == lsquic_stream_set_reliable_size(stream, 21));
+    assert(-1 == lsquic_stream_set_reliable_size(stream, 10));
+    assert(20 == stream->sm_reset_stream_at_sz);
     lsquic_stream_rst_frame_sent(stream);
 
     assert(-1 == lsquic_stream_set_reliable_size(stream, 10));

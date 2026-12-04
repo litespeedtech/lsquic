@@ -1902,7 +1902,7 @@ for both reading and writing,
 .. function:: int lsquic_stream_set_reliable_size (lsquic_stream_t *stream, size_t sz)
 
     Record the reliable prefix size for RESET_STREAM_AT.  Returns 0 on
-    success.  Updates after a reset has been encoded return -1, preserving
+    success.  Updates after the write side has been reset return -1, preserving
     the reliable prefix promised to the peer.
 
 Sending HTTP Headers
