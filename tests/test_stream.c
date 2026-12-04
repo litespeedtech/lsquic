@@ -54,6 +54,7 @@
 #include "lsquic_frab_list.h"
 #include "lsquic_qenc_hdl.h"
 #include "lsquic_http1x_if.h"
+#include "lsquic_headers.h"
 #include "lsquic_qdec_hdl.h"
 #include "lsquic_varint.h"
 #include "lsquic_hq.h"
@@ -2482,6 +2483,85 @@ test_reliable_reset_http_read (struct test_objs *tobjs)
 }
 
 
+static void
+discard_reliable_reset_hset (void *hset)
+{
+    struct http1x_headers *h1h = hset;
+    free(h1h->h1h_buf);
+    free(h1h);
+}
+
+
+static const struct lsquic_hset_if reliable_reset_hsi = {
+    .hsi_discard_header_set = discard_reliable_reset_hset,
+};
+
+
+static void
+test_reliable_reset_http_headers (struct test_objs *tobjs)
+{
+    const enum stream_ctor_flags saved_flags = tobjs->ctor_flags;
+    struct lsquic_stream *stream;
+    struct uncompressed_headers *uh;
+    struct http1x_headers *h1h;
+    struct qpack_dec_hdl qdh;
+    int hset;
+    unsigned char buf[2];
+
+    memset(&qdh, 0, sizeof(qdh));
+    tobjs->conn_pub.u.ietf.qdh = &qdh;
+    tobjs->ctor_flags |= SCF_HTTP;
+    stream = new_stream(tobjs, 4);
+    tobjs->ctor_flags = saved_flags;
+    assert(0 == lsquic_stream_reset_stream_at_in(stream, 2, 2, 42));
+    uh = calloc(1, sizeof(*uh));
+    assert(uh);
+    uh->uh_hset = &hset;
+    assert(0 == lsquic_stream_uh_in(stream, uh));
+    stream->read_offset = 2; /* HTTP/3 framing consumed the reliable bytes. */
+
+    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    assert(lsquic_stream_readable(stream));
+    assert(!(stream->stream_flags & STREAM_RST_RECVD));
+    assert(lsquic_stream_get_hset(stream) == &hset);
+    assert(s_onreset_called.stream == stream);
+    assert(-1 == lsquic_stream_read(stream, buf, sizeof(buf)));
+    assert(errno == ECONNRESET);
+    lsquic_stream_destroy(stream);
+
+    tobjs->eng_pub.enp_hsi_if = &reliable_reset_hsi;
+    tobjs->ctor_flags |= SCF_HTTP;
+    stream = new_stream(tobjs, 8);
+    tobjs->ctor_flags = saved_flags;
+    assert(0 == lsquic_stream_reset_stream_at_in(stream, 2, 2, 42));
+    uh = calloc(1, sizeof(*uh));
+    h1h = calloc(1, sizeof(*h1h));
+    assert(uh && h1h);
+    h1h->h1h_buf = malloc(4);
+    assert(h1h->h1h_buf);
+    memcpy(h1h->h1h_buf, "abc", 4);
+    h1h->h1h_size = 3;
+    uh->uh_flags = UH_H1H;
+    uh->uh_hset = h1h;
+    assert(0 == lsquic_stream_uh_in(stream, uh));
+    stream->read_offset = 2;
+
+    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    assert(lsquic_stream_readable(stream));
+    assert(2 == lsquic_stream_read(stream, buf, sizeof(buf)));
+    assert(0 == memcmp(buf, "ab", 2));
+    assert(!(stream->stream_flags & STREAM_RST_RECVD));
+    assert(1 == lsquic_stream_read(stream, buf, sizeof(buf)));
+    assert(buf[0] == 'c');
+    assert(s_onreset_called.stream == stream);
+    assert(-1 == lsquic_stream_read(stream, buf, sizeof(buf)));
+    assert(errno == ECONNRESET);
+    lsquic_stream_destroy(stream);
+    tobjs->eng_pub.enp_hsi_if = NULL;
+    tobjs->conn_pub.u.ietf.qdh = NULL;
+}
+
+
 /* In this function, we test stream termination conditions.  In particular,
  * we are interested in when the stream becomes finished (this is when
  * connection closes it and starts ignoring frames that come after this):
@@ -2513,6 +2593,7 @@ test_termination (void)
         { 0, 1, test_reliable_reset, },
         { 0, 1, test_reliable_reset_http, },
         { 0, 1, test_reliable_reset_http_read, },
+        { 0, 1, test_reliable_reset_http_headers, },
         { 0, 1, test_reset_stream_at_updates_and_errors, },
         { 0, 1, test_reset_stream_at_error_code_mismatch, },
         { 0, 1, test_reset_stream_at_send_gate, },

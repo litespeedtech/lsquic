@@ -1293,7 +1293,8 @@ maybe_finish_reset_at (struct lsquic_stream *stream)
 {
     if (!(stream->stream_flags & STREAM_RESET_AT_RECVD)
                                     || (stream->stream_flags & STREAM_RST_RECVD)
-                                    || stream->read_offset < stream->sm_reset_at)
+                                    || stream->read_offset < stream->sm_reset_at
+                                    || !STAILQ_EMPTY(&stream->uh))
         return;
 
     stream->stream_flags |= STREAM_RST_RECVD;
@@ -5539,6 +5540,7 @@ lsquic_stream_get_hset (struct lsquic_stream *stream)
     }
     maybe_update_last_progress(stream);
     LSQ_DEBUG("return header set");
+    maybe_finish_reset_at(stream);
     return hset;
 }
 
