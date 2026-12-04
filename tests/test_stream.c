@@ -1726,6 +1726,33 @@ test_reset_stream_at_reliable_size_after_reset (struct test_objs *tobjs)
 }
 
 
+int lsquic_wt_test_reset_before_write (struct lsquic_stream *stream,
+                                                                    int blocked);
+
+static void
+test_wt_reset_before_prefix (struct test_objs *tobjs)
+{
+    struct lsquic_stream *stream;
+
+    stream = new_stream(tobjs, 345);
+    tobjs->eng_pub.enp_settings.es_reset_stream_at = 1;
+    assert(0 == lsquic_wt_test_reset_before_write(stream, 0));
+    lsquic_stream_destroy(stream);
+}
+
+
+static void
+test_wt_reset_before_prefix_blocked (struct test_objs *tobjs)
+{
+    struct lsquic_stream *stream;
+
+    stream = new_stream(tobjs, 345);
+    tobjs->eng_pub.enp_settings.es_reset_stream_at = 1;
+    assert(0 == lsquic_wt_test_reset_before_write(stream, 1));
+    lsquic_stream_destroy(stream);
+}
+
+
 static void
 test_reset_stream_at_ack (struct test_objs *tobjs)
 {
@@ -2411,6 +2438,8 @@ test_termination (void)
         { 0, 1, test_reset_stream_at_send_gate, },
         { 0, 1, test_reset_stream_at_ack, },
         { 0, 1, test_reset_stream_at_reliable_size_after_reset, },
+        { 0, 1, test_wt_reset_before_prefix, },
+        { 0, 1, test_wt_reset_before_prefix_blocked, },
         { 0, 1, test_reset_stream_at_reliable_size_errors, },
         { 1, 0, test_reset_stream_at_reliable_size_not_ietf, },
         { 1, 0, test_rst_stream_gquic_no_stream_reset, },

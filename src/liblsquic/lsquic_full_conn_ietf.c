@@ -3131,7 +3131,7 @@ have_pending_stream_resets (const struct ietf_full_conn *conn)
                          el = lsquic_hash_next(conn->ifc_pub.all_streams))
     {
         stream = lsquic_hashelem_getdata(el);
-        if (stream->sm_qflags & SMQF_SEND_RST)
+        if (stream->sm_qflags & (SMQF_SEND_RST|SMQF_WT_RESET_PENDING))
             return 1;
     }
 
@@ -11543,7 +11543,7 @@ lsquic_ietf_full_conn_test_stop_sending_critical (unsigned results[4])
 
 #ifndef NDEBUG
 void
-lsquic_ietf_full_conn_test_conn_close (unsigned results[18])
+lsquic_ietf_full_conn_test_conn_close (unsigned results[19])
 {
     enum {
         IDLE_SERVER_USER_CLOSE,
@@ -11563,6 +11563,7 @@ lsquic_ietf_full_conn_test_conn_close (unsigned results[18])
         BUFFERED_HIGH_PRIO,
         BUFFERED_OTHER_PRIO,
         QUEUED_PARTIAL_RESET,
+        PENDING_WT_RESET,
         NO_PENDING_STREAM_FRAMES,
     };
     struct lsquic_engine_settings settings;
@@ -11668,6 +11669,8 @@ lsquic_ietf_full_conn_test_conn_close (unsigned results[18])
                                                         &packet, po_next);
     stream.sm_qflags = SMQF_SEND_RST;
     results[QUEUED_PARTIAL_RESET] = conn_ok_to_close(&conn);
+    stream.sm_qflags = SMQF_WT_RESET_PENDING;
+    results[PENDING_WT_RESET] = conn_ok_to_close(&conn);
     stream.sm_qflags = 0;
     results[NO_PENDING_STREAM_FRAMES] = conn_ok_to_close(&conn);
     lsquic_hash_destroy(conn.ifc_pub.all_streams);

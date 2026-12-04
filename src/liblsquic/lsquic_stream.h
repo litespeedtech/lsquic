@@ -213,6 +213,7 @@ enum stream_q_flags
 #define SMQF_SELF_FLAGS SMQF_WAIT_FIN_OFF
     SMQF_WAIT_FIN_OFF = 1 << 11,    /* Waiting for final offset: FIN or RST */
     SMQF_WANT_HTTP_DG = 1 << 12,    /* Want to send HTTP Datagrams */
+    SMQF_WT_RESET_PENDING = 1 << 13, /* WT prefix must be written before reset */
 };
 
 

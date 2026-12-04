@@ -22,6 +22,7 @@ enum {
     BUFFERED_HIGH_PRIO,
     BUFFERED_OTHER_PRIO,
     QUEUED_PARTIAL_RESET,
+    PENDING_WT_RESET,
     NO_PENDING_STREAM_FRAMES,
     N_RESULTS,
 };
@@ -57,6 +58,7 @@ main (void)
     assert(results[BUFFERED_HIGH_PRIO] == 0);
     assert(results[BUFFERED_OTHER_PRIO] == 0);
     assert(results[QUEUED_PARTIAL_RESET] == 0);
+    assert(results[PENDING_WT_RESET] == 0);
     assert(results[NO_PENDING_STREAM_FRAMES] == 1);
 
     lsquic_global_cleanup();

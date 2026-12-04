@@ -59,6 +59,7 @@ struct wt_stream_ctx
     unsigned char              prefix[16];
     size_t                     prefix_len;
     size_t                     prefix_off;
+    uint64_t                   pending_reset_code;
 };
 
 struct wt_uni_read_ctx
@@ -2858,10 +2859,11 @@ wt_on_new_stream (void *ctx, struct lsquic_stream *stream)
         lsquic_stream_set_reset_stream_at_size(stream, (uint8_t) onnew->prefix_len);
     }
 
-    /* Mark stream as belonging to the session before calling app hooks:
-     * app on_new may enable reads and trigger nested readability checks.
+    /* App on_new may reset the stream before the caller stores our context.
+     * Bind both session and context before dispatching it.
      */
     wt_stream_bind_session(sess, stream);
+    stream->st_ctx = (lsquic_stream_ctx_t *) wctx;
 
     app_ctx = NULL;
     if (sess->wts_if)
@@ -2919,7 +2921,7 @@ wt_on_write (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
     struct wt_stream_ctx *wctx = (struct wt_stream_ctx *) sctx;
     ssize_t nw;
 
-    if (!wctx || !wctx->sess || !wctx->sess->wts_if)
+    if (!wctx || !wctx->sess)
     {
         LSQ_DEBUG("skip WT on_write for stream %"PRIu64": no stream ctx",
                                                 lsquic_stream_id(stream));
@@ -2932,6 +2934,7 @@ wt_on_write (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
                                     wctx->prefix_len - wctx->prefix_off);
         if (nw < 0)
         {
+            stream->sm_qflags &= ~SMQF_WT_RESET_PENDING;
             wt_close_stream_after_write_error(stream, "data");
             return;
         }
@@ -2944,7 +2947,15 @@ wt_on_write (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
         wctx->prefix_off += (size_t) nw;
     }
 
-    if (wctx->sess->wts_if->wti_on_stream_write)
+    if (stream->sm_qflags & SMQF_WT_RESET_PENDING)
+    {
+        stream->sm_qflags &= ~SMQF_WT_RESET_PENDING;
+        lsquic_stream_wantwrite(stream, 0);
+        lsquic_stream_maybe_reset(stream, wctx->pending_reset_code, 1);
+        return;
+    }
+
+    if (wctx->sess->wts_if && wctx->sess->wts_if->wti_on_stream_write)
     {
         LSQ_DEBUG("dispatch WT on_write for stream %"PRIu64" session %"PRIu64,
                         lsquic_stream_id(stream), wctx->sess->wts_stream_id);
@@ -5650,6 +5661,7 @@ int
 lsquic_wt_stream_reset (struct lsquic_stream *stream, uint32_t error_code)
 {
     struct lsquic_wt_session *sess;
+    struct wt_stream_ctx *wctx;
     uint64_t h3_error_code;
 
     if (!stream)
@@ -5677,10 +5689,76 @@ lsquic_wt_stream_reset (struct lsquic_stream *stream, uint32_t error_code)
         return -1;
     }
 
-    lsquic_stream_maybe_reset(stream, h3_error_code, 1);
+    wctx = (struct wt_stream_ctx *) lsquic_stream_get_ctx(stream);
+    if (wctx && wctx->prefix_off < wctx->prefix_len)
+    {
+        if (stream->sm_qflags & SMQF_WT_RESET_PENDING)
+            return 0;
+        if (lsquic_stream_wantwrite(stream, 1) < 0)
+            return -1;
+        wctx->pending_reset_code = h3_error_code;
+        stream->sm_qflags |= SMQF_WT_RESET_PENDING;
+    }
+    else
+        lsquic_stream_maybe_reset(stream, h3_error_code, 1);
     return 0;
 }
 
+
+#if LSQUIC_TEST
+int
+lsquic_wt_test_reset_before_write (struct lsquic_stream *stream, int blocked)
+{
+    static const unsigned char prefix[3] = { 0x40, 0x41, 0x42 };
+    struct lsquic_wt_session sess;
+    struct wt_stream_ctx wctx;
+    const struct lsquic_stream_if *orig_if;
+    lsquic_stream_ctx_t *orig_ctx;
+    void *orig_attachment;
+    uint64_t orig_max_send_off;
+    int ok;
+
+    memset(&sess, 0, sizeof(sess));
+    memset(&wctx, 0, sizeof(wctx));
+    orig_if = stream->stream_if;
+    orig_ctx = stream->st_ctx;
+    orig_attachment = lsquic_stream_get_attachment(stream);
+    orig_max_send_off = stream->max_send_off;
+    sess.wts_data_if = *orig_if;
+    sess.wts_data_if.on_write = wt_on_write;
+    wctx.sess = &sess;
+    memcpy(wctx.prefix, prefix, sizeof(prefix));
+    wctx.prefix_len = sizeof(prefix);
+    stream->stream_if = &sess.wts_data_if;
+    stream->st_ctx = (lsquic_stream_ctx_t *) &wctx;
+    wt_stream_set_session(stream, &sess);
+    stream->max_send_off = blocked ? 0 : sizeof(prefix);
+    lsquic_stream_set_reset_stream_at_size(stream, sizeof(prefix));
+
+    ok = 0 == lsquic_wt_stream_reset(stream, 0)
+        && (stream->sm_qflags & SMQF_WT_RESET_PENDING)
+        && (stream->sm_qflags & SMQF_WANT_WRITE)
+        && !(stream->sm_qflags & SMQF_SEND_RST);
+    if (blocked)
+    {
+        lsquic_stream_dispatch_write_events(stream);
+        ok = ok && (stream->sm_qflags & SMQF_WT_RESET_PENDING)
+                && !(stream->sm_qflags & SMQF_SEND_RST)
+                && 0 == stream->tosend_off;
+        stream->max_send_off = sizeof(prefix);
+    }
+    lsquic_stream_dispatch_write_events(stream);
+    ok = ok && !(stream->sm_qflags & SMQF_WT_RESET_PENDING)
+            && (stream->sm_qflags & SMQF_SEND_RST)
+            && stream->tosend_off == sizeof(prefix);
+
+    stream->stream_if = orig_if;
+    stream->st_ctx = orig_ctx;
+    lsquic_stream_set_attachment(stream, orig_attachment);
+    stream->max_send_off = orig_max_send_off;
+    return ok ? 0 : -1;
+}
+#endif
 
 
 int

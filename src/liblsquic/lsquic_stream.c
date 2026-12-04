@@ -5125,7 +5125,8 @@ lsquic_stream_set_reliable_size (struct lsquic_stream *s, size_t sz)
 {
     const struct transport_params *params;
 
-    if (lsquic_stream_is_write_reset(s))
+    if (lsquic_stream_is_write_reset(s)
+        || (s->sm_qflags & SMQF_WT_RESET_PENDING))
         return -1;
     if (sz > ((1ULL << (sizeof(s->sm_reset_stream_at_sz) * 8)) - 1))
         return -1;
