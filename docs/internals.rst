@@ -2273,7 +2273,10 @@ State for outgoing HTTP/3 control stream.
 ifc_hcsi
 --------
 
-State for incoming HTTP/3 control stream.
+State for the incoming HTTP/3 control stream.  Payload varint reads are
+limited to the remaining bytes of the current frame.  If a varint or
+SETTINGS pair is incomplete at the frame boundary, the reader reports
+``H3_FRAME_ERROR``.
 
 ifc_qeh
 -------

@@ -84,6 +84,44 @@ static const struct test tests[] =
         "",
     },
 
+    {   /* A required varint is missing */
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            HQFT_GOAWAY,
+            0x00,
+        },
+        2,
+        -1,
+        "",
+    },
+
+    {   /* Incomplete push ID at the end of the frame and input */
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            HQFT_CANCEL_PUSH,
+            0x01,
+            0x40,
+        },
+        3,
+        -1,
+        "",
+    },
+
+    {   /* A SETTINGS identifier needs a value in the same frame */
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            HQFT_SETTINGS,
+            0x01,
+            0x06,
+        },
+        3,
+        -1,
+        "",
+    },
+
     {
         __LINE__,
         TEST_NO_FLAGS,
@@ -302,6 +340,7 @@ static void
 abort_error (struct lsquic_conn *conn, int is_app, unsigned error_code,
                                                     const char *format, ...)
 {
+    assert(is_app && error_code == HEC_FRAME_ERROR);
 }
 
 
