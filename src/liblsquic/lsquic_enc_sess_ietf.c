@@ -682,8 +682,8 @@ gen_trans_params (struct enc_sess_iquic *enc_sess, unsigned char *buf,
         set_tp_version_info(&params, settings->es_versions,
                             enc_sess->esi_conn->cn_version);
 
-    len = lsquic_tp_encode(
-                        &params, enc_sess->esi_flags & ESI_SERVER, buf, bufsz);
+    len = lsquic_tp_encode(&params, enc_sess->esi_flags & ESI_SERVER,
+                                                                buf, bufsz);
     if (len >= 0)
     {
         char str[MAX_TP_STR_SZ];
