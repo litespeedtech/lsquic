@@ -3459,9 +3459,13 @@ try_to_begin_migration (struct ietf_full_conn *conn,
 
 
 static void
-maybe_start_migration (struct ietf_full_conn *conn,
-                                        const struct transport_params *params)
+maybe_start_migration (struct ietf_full_conn *conn)
 {
+    struct lsquic_conn *const lconn = &conn->ifc_conn;
+    const struct transport_params *params;
+
+    params = lconn->cn_esf.i->esfi_get_peer_transport_params(
+                                                        lconn->cn_enc_session);
     if (params->tp_set & (1 << TPI_PREFERRED_ADDRESS))
         switch (try_to_begin_migration(conn, params))
         {
@@ -4939,9 +4943,7 @@ handshake_confirmed (struct ietf_full_conn *conn)
     if (!(conn->ifc_flags & (IFC_SERVER|IFC_MIGRA)))
     {
         conn->ifc_flags |= IFC_MIGRA;   /* Perform migration just once */
-        maybe_start_migration(conn,
-                        conn->ifc_conn.cn_esf.i->esfi_get_peer_transport_params(
-                                            conn->ifc_conn.cn_enc_session));
+        maybe_start_migration(conn);
     }
 }
 
@@ -11026,9 +11028,19 @@ lsquic_ietf_full_conn_test_repath (unsigned flags, unsigned old_mtu,
 }
 
 
+static struct transport_params *
+get_test_peer_transport_params (enc_session_t *session)
+{
+    return session;
+}
+
+
 void
 lsquic_ietf_full_conn_test_declined_preferred_address (void)
 {
+    static const struct enc_session_funcs_iquic esf = {
+        .esfi_get_peer_transport_params = get_test_peer_transport_params,
+    };
     struct ietf_full_conn conn = { 0 };
     struct lsquic_engine_public enpub = { 0 };
     struct transport_params params = { .tp_set = 1 << TPI_PREFERRED_ADDRESS };
@@ -11044,7 +11056,9 @@ lsquic_ietf_full_conn_test_declined_preferred_address (void)
     assert(enpub.enp_srst_hash);
     TAILQ_INIT(&conn.ifc_to_retire);
     params.tp_preferred_address.cid.len = 8;
-    maybe_start_migration(&conn, &params);
+    conn.ifc_conn.cn_esf.i = &esf;
+    conn.ifc_conn.cn_enc_session = &params;
+    maybe_start_migration(&conn);
     dce = find_unassigned_dcid(&conn);
     assert(dce && dce->de_seqno == 1);
     assert(LSQUIC_CIDS_EQ(&dce->de_cid, &params.tp_preferred_address.cid));
