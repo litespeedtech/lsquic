@@ -2934,7 +2934,7 @@ wt_on_write (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
                                     wctx->prefix_len - wctx->prefix_off);
         if (nw < 0)
         {
-            stream->sm_qflags &= ~SMQF_WT_RESET_PENDING;
+            lsquic_stream_set_wt_reset_pending(stream, 0);
             wt_close_stream_after_write_error(stream, "data");
             return;
         }
@@ -2949,8 +2949,7 @@ wt_on_write (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
 
     if (stream->sm_qflags & SMQF_WT_RESET_PENDING)
     {
-        stream->sm_qflags &= ~SMQF_WT_RESET_PENDING;
-        lsquic_stream_wantwrite(stream, 0);
+        lsquic_stream_set_wt_reset_pending(stream, 0);
         lsquic_stream_maybe_reset(stream, wctx->pending_reset_code, 1);
         return;
     }
@@ -5694,10 +5693,13 @@ lsquic_wt_stream_reset (struct lsquic_stream *stream, uint32_t error_code)
     {
         if (stream->sm_qflags & SMQF_WT_RESET_PENDING)
             return 0;
-        if (lsquic_stream_wantwrite(stream, 1) < 0)
+        if (stream->stream_flags & STREAM_U_WRITE_DONE)
+        {
+            errno = EBADF;
             return -1;
+        }
         wctx->pending_reset_code = h3_error_code;
-        stream->sm_qflags |= SMQF_WT_RESET_PENDING;
+        lsquic_stream_set_wt_reset_pending(stream, 1);
     }
     else
         lsquic_stream_maybe_reset(stream, h3_error_code, 1);
@@ -5735,10 +5737,14 @@ lsquic_wt_test_reset_before_write (struct lsquic_stream *stream, int blocked)
     stream->max_send_off = blocked ? 0 : sizeof(prefix);
     lsquic_stream_set_reset_stream_at_size(stream, sizeof(prefix));
 
+    lsquic_stream_wantwrite(stream, 1);
     ok = 0 == lsquic_wt_stream_reset(stream, 0)
         && (stream->sm_qflags & SMQF_WT_RESET_PENDING)
         && (stream->sm_qflags & SMQF_WANT_WRITE)
         && !(stream->sm_qflags & SMQF_SEND_RST);
+    lsquic_stream_wantwrite(stream, 0);
+    ok = ok && !(stream->sm_qflags & SMQF_WANT_WRITE)
+            && TAILQ_FIRST(&stream->conn_pub->write_streams) == stream;
     if (blocked)
     {
         lsquic_stream_dispatch_write_events(stream);
@@ -5750,7 +5756,8 @@ lsquic_wt_test_reset_before_write (struct lsquic_stream *stream, int blocked)
     lsquic_stream_dispatch_write_events(stream);
     ok = ok && !(stream->sm_qflags & SMQF_WT_RESET_PENDING)
             && (stream->sm_qflags & SMQF_SEND_RST)
-            && stream->tosend_off == sizeof(prefix);
+            && stream->tosend_off == sizeof(prefix)
+            && TAILQ_EMPTY(&stream->conn_pub->write_streams);
 
     stream->stream_if = orig_if;
     stream->st_ctx = orig_ctx;

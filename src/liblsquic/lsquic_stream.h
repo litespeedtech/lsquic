@@ -180,7 +180,7 @@ enum stream_q_flags
     SMQF_WANT_READ    = 1 << 0,
 
     /* write_streams: */
-#define SMQF_WRITE_Q_FLAGS (SMQF_WANT_FLUSH|SMQF_WANT_WRITE)
+#define SMQF_WRITE_Q_FLAGS (SMQF_WANT_FLUSH|SMQF_WANT_WRITE|SMQF_WT_RESET_PENDING)
     SMQF_WANT_WRITE   = 1 << 1,
     SMQF_WANT_FLUSH   = 1 << 2,     /* Flush until sm_flush_to is hit */
 
@@ -617,6 +617,9 @@ lsquic_stream_dispatch_read_events (lsquic_stream_t *);
 
 void
 lsquic_stream_dispatch_write_events (lsquic_stream_t *);
+
+void
+lsquic_stream_set_wt_reset_pending (lsquic_stream_t *, int);
 
 void
 lsquic_stream_blocked_frame_sent (lsquic_stream_t *);

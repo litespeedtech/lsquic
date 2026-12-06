@@ -852,6 +852,8 @@ is possible.
 
 Calling ``lsquic_stream_wantwrite`` and ``lsquic_stream_wantread`` places
 the stream on the corresponding "want to write" and "want to read" list.
+Pending WebTransport prefix/reset work also keeps the stream on the write
+list, independently of application write interest.
 These lists are processed by a connection when it's ticked. For each
 stream on the list, the internal function
 ``lsquic_stream_dispatch_read_events`` or

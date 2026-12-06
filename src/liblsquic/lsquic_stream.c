@@ -2433,6 +2433,19 @@ stream_wantwrite (struct lsquic_stream *stream, int new_val)
     return old_val;
 }
 
+
+void
+lsquic_stream_set_wt_reset_pending (struct lsquic_stream *stream, int pending)
+{
+    if (pending)
+    {
+        maybe_put_onto_write_q(stream, SMQF_WT_RESET_PENDING);
+        maybe_conn_to_tickable_if_writeable(stream, 1);
+    }
+    else
+        maybe_remove_from_write_q(stream, SMQF_WT_RESET_PENDING);
+}
+
 static int
 stream_want_http_dg (struct lsquic_stream *stream, int is_want)
 {
@@ -2947,7 +2960,7 @@ stream_dispatch_write_events_loop (lsquic_stream_t *stream)
 
     no_progress_count = 0;
     stream->stream_flags |= STREAM_LAST_WRITE_OK;
-    while ((stream->sm_qflags & SMQF_WANT_WRITE)
+    while ((stream->sm_qflags & (SMQF_WANT_WRITE|SMQF_WT_RESET_PENDING))
            && (stream->stream_flags & STREAM_LAST_WRITE_OK)
            && !(stream->stream_flags & STREAM_ONCLOSE_DONE)
            && stream_writeable(stream))
@@ -3083,7 +3096,7 @@ lsquic_stream_dispatch_write_events (lsquic_stream_t *stream)
 
     if (stream->sm_bflags & SMBF_RW_ONCE)
     {
-        if ((stream->sm_qflags & SMQF_WANT_WRITE)
+        if ((stream->sm_qflags & (SMQF_WANT_WRITE|SMQF_WT_RESET_PENDING))
             && !(stream->stream_flags & STREAM_ONCLOSE_DONE)
             && stream_writeable(stream))
         {
