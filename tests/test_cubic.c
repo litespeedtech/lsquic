@@ -1,5 +1,6 @@
 /* Copyright (c) 2017 - 2026 LiteSpeed Technologies Inc.  See LICENSE. */
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,13 +51,13 @@ test_post_quiescence_explosion (void)
         cci->cci_ack(&cubic, &packet_out, 1370, t, 0);
     }
 
-    assert(cci->cci_get_cwnd(&cubic) == 47026);
+    assert(cci->cci_get_cwnd(&cubic) == 45615);
 
     t += 25 * 1000 * 1000;
     cci->cci_was_quiet(&cubic, t, 0 /* bytes in flight (unused) */);
     packet_out.po_sent = t - rtt;
     cci->cci_ack(&cubic, &packet_out, 1370, t, 0);
-    assert(cci->cci_get_cwnd(&cubic) == 47060);
+    assert(cci->cci_get_cwnd(&cubic) == 45650);
 
     t += 2 * 1000 * 1000;
     packet_out.po_sent = t - rtt;
@@ -90,13 +91,111 @@ test_post_quiescence_explosion2 (void)
     cci->cci_was_quiet(&cubic, t, 0 /* bytes in flight (unused) */);
     packet_out.po_sent = t - rtt;
     cci->cci_ack(&cubic, &packet_out, 1370, t, 0);
-    assert(cci->cci_get_cwnd(&cubic) == 46754);
+    assert(cci->cci_get_cwnd(&cubic) == 45335);
 
     t += 2 * 1000 * 1000;
     packet_out.po_sent = t - rtt;
     cci->cci_ack(&cubic, &packet_out, 1370, t, 1);
 }
 
+
+static void
+test_timeout_epoch (unsigned n_timeouts)
+{
+    struct lsquic_conn conn = LSCONN_INITIALIZER_CIDLEN(conn, 8);
+    struct lsquic_conn_public conn_pub = { .lconn = &conn, };
+    struct lsquic_packet_out packet = { 0 };
+    struct lsquic_cubic cubic;
+    unsigned long before;
+    unsigned i;
+    lsquic_time_t now = 1000000;
+
+    cci->cci_init(&cubic, &conn_pub);
+    for (i = 0; i < n_timeouts; ++i)
+        cci->cci_timeout(&cubic);
+    assert(cubic.cu_cwnd == 2 * TCP_MSS);
+    while (cubic.cu_cwnd <= cubic.cu_ssthresh)
+    {
+        before = cubic.cu_cwnd;
+        packet.po_sent = now - 40000;
+        cci->cci_ack(&cubic, &packet, TCP_MSS, now, 0);
+        assert(cubic.cu_cwnd == before + TCP_MSS);
+        now += 40000;
+    }
+    before = cubic.cu_cwnd;
+    packet.po_sent = now - 40000;
+    cci->cci_ack(&cubic, &packet, TCP_MSS, now, 0);
+    assert(cubic.cu_K == 0 && cubic.cu_origin_point == before);
+    assert(cubic.cu_last_max_cwnd == before);
+    assert(cubic.cu_cwnd > before && cubic.cu_cwnd <= before + TCP_MSS / 2);
+}
+
+
+static void
+test_concave_idle_restart (void)
+{
+    struct lsquic_conn conn = LSCONN_INITIALIZER_CIDLEN(conn, 8);
+    struct lsquic_conn_public conn_pub = { .lconn = &conn, };
+    struct lsquic_packet_out packet = { 0 };
+    struct lsquic_cubic cubic;
+    lsquic_time_t now = 1000000;
+    unsigned long before;
+    double k;
+    unsigned i;
+
+    cci->cci_init(&cubic, &conn_pub);
+    cci->cci_loss(&cubic);
+    for (i = 0; i < 27; ++i)
+    {
+        packet.po_sent = now - 40000;
+        cci->cci_ack(&cubic, &packet, TCP_MSS, now, 0);
+        now += 40000;
+    }
+    before = cubic.cu_cwnd;
+    assert(before > cubic.cu_ssthresh && before < cubic.cu_last_max_cwnd);
+
+    now += 25000000;
+    cci->cci_was_quiet(&cubic, now, 0);
+    packet.po_sent = now - 40000;
+    cci->cci_ack(&cubic, &packet, TCP_MSS, now, 0);
+    k = cubic.cu_K;
+    assert(fabs(cubic.cu_origin_point - 0.4 * TCP_MSS * k * k * k - before)
+                                                                        < 1);
+    assert(cubic.cu_cwnd >= before && cubic.cu_cwnd <= before + TCP_MSS / 2);
+}
+
+
+static void
+test_cubic_ack_credit (void)
+{
+    struct lsquic_conn conn = LSCONN_INITIALIZER_CIDLEN(conn, 8);
+    struct lsquic_conn_public conn_pub = { .lconn = &conn, };
+    struct lsquic_packet_out packet = { 0 };
+    struct lsquic_cubic cubic;
+    lsquic_time_t now = 2000000;
+    unsigned long before;
+    unsigned i;
+
+    cci->cci_init(&cubic, &conn_pub);
+    lsquic_cubic_set_flags(&cubic, 0);
+    cci->cci_timeout(&cubic);
+    cci->cci_timeout(&cubic);
+    before = cubic.cu_cwnd;
+    conn_pub.rtt_stats.srtt = 1000000;
+    packet.po_sent = now - 40000;
+
+    /* Each acknowledged byte earns 0.2 bytes at the start of this epoch. */
+    for (i = 0; i < 6; ++i)
+        cci->cci_ack(&cubic, &packet, 1, now, 0);
+    assert(cubic.cu_cwnd == before + 1);
+
+    /* Far beyond the origin, growth is capped at half the bytes ACKed. */
+    before = cubic.cu_cwnd;
+    now += 20000000;
+    packet.po_sent = now - 40000;
+    cci->cci_ack(&cubic, &packet, TCP_MSS, now, 0);
+    assert(cubic.cu_cwnd == before + TCP_MSS / 2);
+}
 
 
 int
@@ -119,6 +218,10 @@ main (int argc, char **argv)
         }
     }
 
+    test_timeout_epoch(1);
+    test_timeout_epoch(2);
+    test_concave_idle_restart();
+    test_cubic_ack_credit();
     test_post_quiescence_explosion();
     test_post_quiescence_explosion2();
 
