@@ -546,7 +546,7 @@ test_bbr3_probe_wait_randomization (void)
 
 
 static void
-test_bbr3_probe_rtt (void)
+test_bbr3_probe_rtt (int ce)
 {
     struct lsquic_bbr3 bbr3;
     struct lsquic_conn lconn = LSCONN_INITIALIZER_CIDLEN(lconn, 8);
@@ -569,6 +569,8 @@ test_bbr3_probe_rtt (void)
     ack_rate_sample(&bbr3, malo, 6, 1130000, 10000, 1000, 0);
     assert(bbr3.bbr3_state == BBR3_STATE_PROBE_BW_CRUISE);
 
+    if (ce)
+        bbr3.bbr3_cwnd = 16000;
     prior_cwnd = bbr3.bbr3_cwnd;
     bbr3.bbr3_probe_rtt_min_delay = 10000;
     bbr3.bbr3_probe_rtt_min_stamp = 1;
@@ -585,14 +587,28 @@ test_bbr3_probe_rtt (void)
     assert(lsquic_cong_bbr3_if.cci_get_cwnd(&bbr3)
                                             <= bbr3.bbr3_max_inflight);
 
-    ack_rate_sample_at(&bbr3, malo, 101, 1130000, 12000, 1000,
-                                                        6100000, 0);
+    begin_ack_rate_sample(&bbr3, malo, 101, 1130000, 12000, 1000,
+                                                            6100000, 0, 1, 0);
+    if (ce)
+    {
+        assert(bbr3.bbr3_cwnd < 11200);
+        lsquic_cong_bbr3_if.cci_ecn(&bbr3, 101, CC_ECN_CE);
+    }
+    lsquic_cong_bbr3_if.cci_end_ack(&bbr3, 1000);
+    if (ce)
+    {
+        assert(bbr3.bbr3_prior_cwnd == 11200);
+        assert(bbr3.bbr3_ecn_cwnd == 11200);
+        assert(bbr3.bbr3_cwnd < 11200);
+    }
     assert(bbr3.bbr3_state == BBR3_STATE_PROBE_RTT);
     assert(bbr3.bbr3_probe_rtt_round_done);
 
     ack_rate_sample_at(&bbr3, malo, 102, 1130000, 12000, 1000,
                                                         6250000, 0);
     assert(bbr3.bbr3_state == BBR3_STATE_PROBE_BW_CRUISE);
+    if (ce)
+        assert(lsquic_cong_bbr3_if.cci_get_cwnd(&bbr3) == 11200);
     assert(bbr3.bbr3_probe_rtt_done_stamp == 0);
     assert(!(bbr3.bbr3_flags & BBR3_FLAG_IDLE_RESTART));
 
@@ -3587,7 +3603,8 @@ main (void)
     test_bbr3_pack_size_change_refreshes_smss();
     test_bbr3_probe_bw_cycle();
     test_bbr3_probe_wait_randomization();
-    test_bbr3_probe_rtt();
+    test_bbr3_probe_rtt(0);
+    test_bbr3_probe_rtt(1);
     test_bbr3_probe_rtt_batched_ack();
     test_bbr3_probe_bw_up_loss_caps_inflight();
     test_bbr3_probe_rtt_bounds_cwnd_for_model();

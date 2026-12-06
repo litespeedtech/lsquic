@@ -1544,9 +1544,12 @@ test_bbr3_ecn_edge_cases (void)
         t.send_ctl.sc_flags |= SC_ECN;
         t.send_ctl.sc_ecn = ECN_ECT0;
         bbr3 = &t.send_ctl.sc_cc.bbr3;
-        if (i == 1)
-            t.send_ctl.sc_ci->cci_timeout(bbr3);
         cwnd = bbr3->bbr3_cwnd;
+        if (i == 1)
+        {
+            t.send_ctl.sc_ci->cci_timeout(bbr3);
+            assert(bbr3->bbr3_cwnd == bbr3->bbr3_min_cwnd);
+        }
         rate = bbr3->bbr3_pacing_rate;
         /* A zero send timestamp makes the sampler discard this sample. */
         packet_out = new_packet(&t, 1, 0);
@@ -1571,7 +1574,11 @@ test_bbr3_ecn_edge_cases (void)
                         || bbr3->bbr3_cwnd == bbr3->bbr3_min_cwnd);
             assert(bbr3->bbr3_pacing_rate <= rate * 7 / 10);
             if (i == 1)
-                assert(bbr3->bbr3_prior_cwnd == bbr3->bbr3_min_cwnd);
+            {
+                assert(bbr3->bbr3_prior_cwnd == cwnd * 7 / 10);
+                assert(bbr3->bbr3_ecn_cwnd == bbr3->bbr3_prior_cwnd);
+                assert(bbr3->bbr3_cwnd == bbr3->bbr3_prior_cwnd);
+            }
 
             /* Missing counters on a non-ECT packet do not prove that the
              * marked flight has recovered, nor do they fail validation.

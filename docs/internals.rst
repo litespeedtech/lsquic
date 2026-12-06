@@ -3391,7 +3391,10 @@ report losses of excluded packets, such as ACK-only packets.
 Validated ECN feedback has a separate ``cci_ecn()`` notification and is
 not subject to the random-loss thresholds.  New CE feedback can cut the
 current window and effective bandwidth by 30% once per recovery flight,
-respecting the minimum window and any stronger existing bounds.  The CE
+respecting the minimum window and any stronger existing bounds.  During
+ProbeRTT or while post-RTO window restoration is pending, CE applies the
+cutback to the larger of the current and saved windows.  This lets the
+temporary drain end with a window that still reflects the CE signal.  The CE
 bandwidth bound is separate from the packet-loss bound; it does not include
 the current phase's pacing gain.  DOWN may pace below this bound while
 draining, without carrying that gain into later CE reductions or CRUISE.

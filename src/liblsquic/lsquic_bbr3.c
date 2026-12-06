@@ -1524,7 +1524,12 @@ lsquic_bbr3_ecn (void *cong_ctl, lsquic_packno_t largest_acked,
     bbr3->bbr3_ack_state.ecn = 1;
     if (bbr3->bbr3_flags & BBR3_FLAG_PREV_PROBE_PRECAUTIONARY)
         bbr3->bbr3_flags |= BBR3_FLAG_PREV_PROBE_TOO_HIGH;
-    cwnd = bbr3_max_uint64(bbr3_beta(bbr3->bbr3_cwnd), bbr3->bbr3_min_cwnd);
+    /* Apply CE to the window we would restore after ProbeRTT or RTO. */
+    cwnd = bbr3->bbr3_cwnd;
+    if (bbr3->bbr3_state == BBR3_STATE_PROBE_RTT
+                            || (bbr3->bbr3_flags & BBR3_FLAG_RESTORE_CWND))
+        cwnd = bbr3_max_uint64(cwnd, bbr3->bbr3_prior_cwnd);
+    cwnd = bbr3_max_uint64(bbr3_beta(cwnd), bbr3->bbr3_min_cwnd);
     /* Reduce the effective bandwidth once, independently of phase pacing
      * gains.  In particular, do not carry DOWN's gain into the next cutback
      * or keep a CE reduction in the packet-loss model after CE recovery.
