@@ -2562,6 +2562,49 @@ test_reliable_reset_http_headers (struct test_objs *tobjs)
 }
 
 
+static void
+test_reset_with_queued_http_headers (struct test_objs *tobjs)
+{
+    const enum stream_ctor_flags saved_flags = tobjs->ctor_flags;
+    struct lsquic_stream *stream;
+    struct uncompressed_headers *uh;
+    struct qpack_dec_hdl qdh;
+
+    memset(&qdh, 0, sizeof(qdh));
+    tobjs->conn_pub.u.ietf.qdh = &qdh;
+    tobjs->ctor_flags |= SCF_HTTP;
+    stream = new_stream(tobjs, 4);
+    tobjs->ctor_flags = saved_flags;
+    uh = calloc(1, sizeof(*uh));
+    assert(uh);
+    assert(0 == lsquic_stream_uh_in(stream, uh));
+
+    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    assert(0 == lsquic_stream_rst_in(stream, 2, 42));
+    assert(stream->stream_flags & STREAM_RST_RECVD);
+    assert(s_onreset_called.stream == stream);
+    assert(tobjs->conn_pub.cfcw.cf_read_off == 2);
+    lsquic_stream_destroy(stream);
+
+    tobjs->ctor_flags |= SCF_HTTP;
+    stream = new_stream(tobjs, 8);
+    tobjs->ctor_flags = saved_flags;
+    assert(0 == lsquic_stream_reset_stream_at_in(stream, 2, 2, 42));
+    uh = calloc(1, sizeof(*uh));
+    assert(uh);
+    assert(0 == lsquic_stream_uh_in(stream, uh));
+    stream->read_offset = 2;
+    assert(0 == lsquic_stream_shutdown(stream, 0));
+
+    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    assert(lsquic_stream_readable(stream) == 0);
+    assert(stream->stream_flags & STREAM_RST_RECVD);
+    assert(s_onreset_called.stream == stream);
+    lsquic_stream_destroy(stream);
+    tobjs->conn_pub.u.ietf.qdh = NULL;
+}
+
+
 /* In this function, we test stream termination conditions.  In particular,
  * we are interested in when the stream becomes finished (this is when
  * connection closes it and starts ignoring frames that come after this):
@@ -2594,6 +2637,7 @@ test_termination (void)
         { 0, 1, test_reliable_reset_http, },
         { 0, 1, test_reliable_reset_http_read, },
         { 0, 1, test_reliable_reset_http_headers, },
+        { 0, 1, test_reset_with_queued_http_headers, },
         { 0, 1, test_reset_stream_at_updates_and_errors, },
         { 0, 1, test_reset_stream_at_error_code_mismatch, },
         { 0, 1, test_reset_stream_at_send_gate, },

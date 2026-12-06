@@ -1294,7 +1294,9 @@ maybe_finish_reset_at (struct lsquic_stream *stream)
     if (!(stream->stream_flags & STREAM_RESET_AT_RECVD)
                                     || (stream->stream_flags & STREAM_RST_RECVD)
                                     || stream->read_offset < stream->sm_reset_at
-                                    || !STAILQ_EMPTY(&stream->uh))
+                                    || (stream->sm_reset_at > 0
+                                        && !(stream->stream_flags & STREAM_U_READ_DONE)
+                                        && !STAILQ_EMPTY(&stream->uh)))
         return;
 
     stream->stream_flags |= STREAM_RST_RECVD;
