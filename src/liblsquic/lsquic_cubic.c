@@ -4,6 +4,7 @@
  */
 
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -34,35 +35,49 @@
 #include "lsquic_logger.h"
 
 #define FAST_CONVERGENCE        1
-#define BETA                    205     /* 205/1024 */
-#define C                       410     /* 410/1024 */
+#define CUBIC_SCALE             (0.4 * TCP_MSS) /* Bytes per second cubed */
 #define TWO_MINUS_BETA_OVER_TWO 922     /* 922/1024 */
 #define ONE_MINUS_BETA          819     /* 819/1024 */
-#define ONE_OVER_C              2560    /* 2560/1024 */
 
 static void
 cubic_reset (struct lsquic_cubic *cubic)
 {
     memset(cubic, 0, offsetof(struct lsquic_cubic, cu_conn));
-    cubic->cu_cwnd          = 32 * TCP_MSS;
-    cubic->cu_last_max_cwnd = 32 * TCP_MSS;
-    cubic->cu_tcp_cwnd      = 32 * TCP_MSS;
+    cubic->cu_cwnd = 32 * TCP_MSS;
+}
+
+
+static unsigned long
+add_cwnd (unsigned long cwnd, uint64_t increase)
+{
+    if (increase > ULONG_MAX - cwnd)
+        return ULONG_MAX;
+    else
+        return cwnd + increase;
 }
 
 
 static void
 cubic_update (struct lsquic_cubic *cubic, lsquic_time_t now, unsigned n_bytes)
 {
-    double delta_t, t;
-    lsquic_time_t target;
+    double t, target, gap, credit;
+    lsquic_time_t rtt;
+    uint64_t increase;
 
     if (0 == cubic->cu_epoch_start)
     {
         cubic->cu_epoch_start = now;
+        cubic->cu_tcp_cwnd = cubic->cu_cwnd;
+        /* After a timeout the first congestion avoidance window is W_max.
+         * [RFC 9438], Section 4.8.
+         */
+        if (cubic->cu_last_max_cwnd == 0)
+            cubic->cu_last_max_cwnd = cubic->cu_cwnd;
         if (cubic->cu_cwnd < cubic->cu_last_max_cwnd)
         {
-            cubic->cu_K = cbrt(cubic->cu_last_max_cwnd / TCP_MSS / 2);
             cubic->cu_origin_point = cubic->cu_last_max_cwnd;
+            cubic->cu_K = cbrt((cubic->cu_last_max_cwnd - cubic->cu_cwnd)
+                                                                / CUBIC_SCALE);
         }
         else
         {
@@ -73,36 +88,36 @@ cubic_update (struct lsquic_cubic *cubic, lsquic_time_t now, unsigned n_bytes)
             cubic->cu_cwnd, cubic->cu_last_max_cwnd, cubic->cu_K, cubic->cu_origin_point);
     }
 
-    delta_t = (double) (now + cubic->cu_min_delay - cubic->cu_epoch_start) / 1000000;
-    if (delta_t < cubic->cu_K)
+    rtt = lsquic_rtt_stats_get_srtt(cubic->cu_rtt_stats);
+    if (rtt == 0)
+        rtt = cubic->cu_min_delay;
+    t = ((now - cubic->cu_epoch_start) + (double) rtt) / 1000000 - cubic->cu_K;
+    target = cubic->cu_origin_point + t * t * t * CUBIC_SCALE;
+
+    /* Approach the next RTT's target over a window of acknowledged bytes.
+     * [RFC 9438], Sections 4.2, 4.4, and 4.5.
+     */
+    gap = target - cubic->cu_cwnd;
+    if (gap > 0)
     {
-        t = cubic->cu_K - delta_t;
-        target = cubic->cu_origin_point - t * t * t * 0.4 * TCP_MSS;
-        LSQ_DEBUG("delta_t: %lf; t: %lf; target 1: %"PRIu64, delta_t, t, target);
-    }
-    else
-    {
-        t = delta_t - cubic->cu_K;
-        target = cubic->cu_origin_point + t * t * t * 0.4 * TCP_MSS;
-        LSQ_DEBUG("target 2: %"PRIu64, target);
+        if (gap > 0.5 * cubic->cu_cwnd)
+            gap = 0.5 * cubic->cu_cwnd;
+        credit = cubic->cu_cwnd_credit + gap * n_bytes / cubic->cu_cwnd;
+        increase = (unsigned) credit;
+        cubic->cu_cwnd_credit = credit - increase;
+        cubic->cu_cwnd = add_cwnd(cubic->cu_cwnd, increase);
     }
 
     if (cubic->cu_flags & CU_TCP_FRIENDLY)
     {
-        cubic->cu_tcp_cwnd += n_bytes * TCP_MSS * ONE_MINUS_BETA / 1024
-                            / cubic->cu_tcp_cwnd;
-        LSQ_DEBUG("delta_t: %lf; last_max: %lu; cu_tcp_cwnd: %lu; target: "
-            "%"PRIu64"; over: %d; left: %d", delta_t, cubic->cu_last_max_cwnd,
-            cubic->cu_tcp_cwnd, target, cubic->cu_tcp_cwnd > target,
-            delta_t < cubic->cu_K);
-        if (cubic->cu_tcp_cwnd > target)
-            target = cubic->cu_tcp_cwnd;
+        increase = (uint64_t) n_bytes * TCP_MSS * ONE_MINUS_BETA / 1024
+                                                        / cubic->cu_tcp_cwnd;
+        cubic->cu_tcp_cwnd = add_cwnd(cubic->cu_tcp_cwnd, increase);
+        if (cubic->cu_tcp_cwnd > cubic->cu_cwnd)
+            cubic->cu_cwnd = cubic->cu_tcp_cwnd;
     }
-
-    if (target == 0)
-        target = TCP_MSS;
-
-    cubic->cu_cwnd = target;
+    LSQ_DEBUG("target: %lf; cu_tcp_cwnd: %lu; cwnd: %lu",
+                                target, cubic->cu_tcp_cwnd, cubic->cu_cwnd);
 }
 
 
@@ -209,7 +224,7 @@ lsquic_cubic_loss (void *cong_ctl)
     else
         cubic->cu_last_max_cwnd = cubic->cu_cwnd;
     cubic->cu_cwnd = (uint64_t) cubic->cu_cwnd * ONE_MINUS_BETA / 1024;
-    cubic->cu_tcp_cwnd = cubic->cu_cwnd;
+    cubic->cu_cwnd_credit = 0;
     cubic->cu_ssthresh = cubic->cu_cwnd;
     LSQ_INFO("loss detected, last_max_cwnd: %lu, cwnd: %lu",
         cubic->cu_last_max_cwnd, cubic->cu_cwnd);
@@ -227,7 +242,6 @@ lsquic_cubic_timeout (void *cong_ctl)
     LSQ_DEBUG("%s(cubic)", __func__);
     cubic_reset(cubic);
     cubic->cu_ssthresh = cwnd / 2;
-    cubic->cu_tcp_cwnd = 2 * TCP_MSS;
     cubic->cu_cwnd = 2 * TCP_MSS;
     LSQ_INFO("timeout, cwnd: %lu", cubic->cu_cwnd);
     LOG_CWND(cubic);

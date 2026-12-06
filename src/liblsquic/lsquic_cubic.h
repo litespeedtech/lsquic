@@ -14,6 +14,7 @@ struct lsquic_cubic {
     lsquic_time_t   cu_min_delay;
     lsquic_time_t   cu_epoch_start;
     double          cu_K;
+    double          cu_cwnd_credit; /* Fractional byte of cubic growth */
     unsigned long   cu_origin_point;
     unsigned long   cu_last_max_cwnd;
     unsigned long   cu_cwnd;
