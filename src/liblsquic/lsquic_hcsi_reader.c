@@ -42,7 +42,7 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
     const unsigned char *p = buf;
     const unsigned char *const end = p + bufsz;
 
-    const unsigned char *orig_p;
+    const unsigned char *orig_p, *payload_end;
     uint64_t len;
     int s;
 
@@ -75,10 +75,7 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
             case HQFT_SETTINGS:
                 reader->hr_flag |= HR_FLAG_RCVD_SETTING;
                 if (reader->hr_frame_length)
-                {
                     reader->hr_state = HR_READ_SETTING_BEGIN;
-                    reader->hr_nread = 0;
-                }
                 else
                 {
                     reader->hr_cb->on_settings_frame(reader->hr_ctx);
@@ -86,16 +83,12 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
                 }
                 break;
             case HQFT_GOAWAY:
-                reader->hr_state = HR_READ_VARINT;
-                break;
             case HQFT_CANCEL_PUSH:
-                reader->hr_state = HR_READ_VARINT;
-                break;
             case HQFT_MAX_PUSH_ID:
-                reader->hr_state = HR_READ_VARINT;
-                break;
             case HQFT_PRIORITY_UPDATE_PUSH:
             case HQFT_PRIORITY_UPDATE_STREAM:
+                if (reader->hr_frame_length == 0)
+                    goto bad_frame_length;
                 reader->hr_state = HR_READ_VARINT;
                 break;
             case HQFT_DATA:
@@ -129,12 +122,13 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
         case HR_READ_VARINT:
             reader->hr_u.vint_state.pos = 0;
             reader->hr_state = HR_READ_VARINT_CONTINUE;
-            reader->hr_nread = 0;
             /* fall-through */
         case HR_READ_VARINT_CONTINUE:
             orig_p = p;
-            s = lsquic_varint_read_nb(&p, end, &reader->hr_u.vint_state);
-            reader->hr_nread += p - orig_p;
+            payload_end = p + MIN((size_t) (end - p), reader->hr_frame_length);
+            s = lsquic_varint_read_nb(&p, payload_end,
+                                                     &reader->hr_u.vint_state);
+            reader->hr_frame_length -= p - orig_p;
             if (0 == s)
             {
                 switch (reader->hr_frame_type)
@@ -142,14 +136,8 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
                 case HQFT_GOAWAY:
                 case HQFT_CANCEL_PUSH:
                 case HQFT_MAX_PUSH_ID:
-                    if (reader->hr_nread != reader->hr_frame_length)
-                    {
-                        reader->hr_conn->cn_if->ci_abort_error(reader->hr_conn, 1,
-                            HEC_FRAME_ERROR,
-                            "Frame length does not match actual payload length");
-                        reader->hr_state = HR_ERROR;
-                        return -1;
-                    }
+                    if (reader->hr_frame_length != 0)
+                        goto bad_frame_length;
                     break;
                 }
                 switch (reader->hr_frame_type)
@@ -168,7 +156,7 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
                     break;
                 case HQFT_PRIORITY_UPDATE_PUSH:
                 case HQFT_PRIORITY_UPDATE_STREAM:
-                    len = reader->hr_frame_length - reader->hr_nread;
+                    len = reader->hr_frame_length;
                     if (len > sizeof(reader->hr_u.prio_state.buf))
                     {
                         /* 16 bytes is more than enough for a PRIORITY_UPDATE
@@ -176,7 +164,6 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
                          */
                         LSQ_INFO("skip PRIORITY_UPDATE frame that's too "
                                 "long (%"PRIu64" bytes)", len);
-                        reader->hr_frame_length = len;
                         reader->hr_state = HR_SKIPPING;
                         goto continue_reading;
                     }
@@ -189,7 +176,6 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
                     }
                     else if (len <= sizeof(reader->hr_u.prio_state.buf))
                     {
-                        reader->hr_frame_length = len;
                         reader->hr_nread = 0;
                         reader->hr_state = HR_READ_PRIORITY_UPDATE;
                         goto continue_reading;
@@ -203,6 +189,8 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
             }
             else
             {
+                if (reader->hr_frame_length == 0)
+                    goto bad_frame_length;
                 assert(p == end);
                 return 0;
             }
@@ -219,21 +207,20 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
             /* fall-through */
         case HR_READ_SETTING_CONTINUE:
             orig_p = p;
-            s = lsquic_varint_read_two(&p, end, &reader->hr_u.vint2_state);
-            reader->hr_nread += p - orig_p;
-            if (reader->hr_nread > reader->hr_frame_length)
-            {
-                reader->hr_conn->cn_if->ci_abort_error(reader->hr_conn, 1,
-                    HEC_FRAME_ERROR, "SETTING frame contents too long");
-                reader->hr_state = HR_ERROR;
-                return -1;
-            }
+            payload_end = p + MIN((size_t) (end - p), reader->hr_frame_length);
+            s = lsquic_varint_read_two(&p, payload_end,
+                                                    &reader->hr_u.vint2_state);
+            reader->hr_frame_length -= p - orig_p;
             if (s < 0)
+            {
+                if (reader->hr_frame_length == 0)
+                    goto bad_frame_length;
                 break;
+            }
             reader->hr_cb->on_setting(reader->hr_ctx,
                     reader->hr_u.vint2_state.vr2s_one,
                     reader->hr_u.vint2_state.vr2s_two);
-            if (reader->hr_nread >= reader->hr_frame_length)
+            if (reader->hr_frame_length == 0)
             {
                 reader->hr_state = HR_READ_FRAME_BEGIN;
                 reader->hr_cb->on_settings_frame(reader->hr_ctx);
@@ -264,4 +251,10 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
     }
 
     return 0;
+
+  bad_frame_length:
+    reader->hr_conn->cn_if->ci_abort_error(reader->hr_conn, 1, HEC_FRAME_ERROR,
+            "Invalid length for frame type 0x%"PRIX64, reader->hr_frame_type);
+    reader->hr_state = HR_ERROR;
+    return -1;
 }

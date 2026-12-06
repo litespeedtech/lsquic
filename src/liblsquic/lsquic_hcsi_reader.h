@@ -39,9 +39,10 @@ struct hcsi_reader
     enum {
         HR_FLAG_RCVD_SETTING = 1,
     }                               hr_flag:8;
-    unsigned                        hr_nread;  /* Used for PRIORITY_UPDATE and SETTINGS frames */
+    unsigned                        hr_nread;  /* Buffered priority bytes */
     struct lsquic_conn             *hr_conn;
     uint64_t                        hr_frame_type;
+    /* Remaining payload length, or total length of the buffered priority. */
     uint64_t                        hr_frame_length;
     union
     {

@@ -84,6 +84,44 @@ static const struct test tests[] =
         "",
     },
 
+    {   /* A required varint is missing */
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            HQFT_GOAWAY,
+            0x00,
+        },
+        2,
+        -1,
+        "",
+    },
+
+    {   /* Incomplete push ID at the end of the frame and input */
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            HQFT_CANCEL_PUSH,
+            0x01,
+            0x40,
+        },
+        3,
+        -1,
+        "",
+    },
+
+    {   /* A SETTINGS identifier needs a value in the same frame */
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            HQFT_SETTINGS,
+            0x01,
+            0x06,
+        },
+        3,
+        -1,
+        "",
+    },
+
     {
         __LINE__,
         TEST_NO_FLAGS,
@@ -180,6 +218,55 @@ static const struct test tests[] =
         "on_max_push_id: 291\n",
     },
 
+    /* PRIORITY_UPDATE frame length is smaller than its element ID */
+    {
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            0x80, 0x0F, 0x07, 0x00, /* HQFT_PRIORITY_UPDATE_STREAM */
+            0x01,
+            0x40, 0x00,
+            HQFT_MAX_PUSH_ID,
+            0x02,
+            0x41, 0x23,
+        },
+        11,
+        -1,
+        "",
+    },
+
+    /* Zero-length PRIORITY_UPDATE frame at the end of input */
+    {
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            0x80, 0x0F, 0x07, 0x01, /* HQFT_PRIORITY_UPDATE_PUSH */
+            0x00,
+        },
+        5,
+        -1,
+        "",
+    },
+
+    /* 8-byte element ID in a 1-byte PRIORITY_UPDATE: GOAWAY must not be
+     * read as part of the element ID
+     */
+    {
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            0x80, 0x0F, 0x07, 0x00, /* HQFT_PRIORITY_UPDATE_STREAM */
+            0x01,
+            0xC0,
+            HQFT_GOAWAY,
+            0x01,
+            0x00,
+        },
+        9,
+        -1,
+        "",
+    },
+
 };
 
 
@@ -253,6 +340,7 @@ static void
 abort_error (struct lsquic_conn *conn, int is_app, unsigned error_code,
                                                     const char *format, ...)
 {
+    assert(is_app && error_code == HEC_FRAME_ERROR);
 }
 
 
