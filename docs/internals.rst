@@ -3196,13 +3196,6 @@ the Send Controller.  The controller remains selected for the lifetime
 of the connection, regardless of RTT, unless it is changed using
 ``LSQCP_CC_ALGO``.
 
-CUBIC anchors each congestion avoidance epoch at the current window.
-An idle restart retains the previous maximum, while a retransmission
-timeout clears it.  The window at entry to congestion avoidance after a
-timeout becomes the new maximum.  The cubic curve supplies a target one RTT ahead.
-Each ACK advances the window toward that target in proportion to the bytes
-acknowledged, carrying fractional bytes forward between ACKs.
-
 BBR-Copilot is a BBRv1 variant that must be selected explicitly.  When
 it probes for bandwidth but the
 application is idle, the Send Controller fills the congestion window
