@@ -1104,6 +1104,56 @@ test_hq_filter_error_is_readable (void)
 }
 
 
+/* A rejected frame type stops reading even when buffered data follows a
+ * gap in the hash data_in.
+ */
+static void
+test_hq_filter_error_with_gap (void)
+{
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+    struct stream_frame *frame;
+    const unsigned char contiguous[] = {
+        0x01, 0x03, 0x00, 0x00, 0xC0 | 25,  /* HEADERS: :status 200 */
+        0x00, 0x04, 'a', 'b', 'c', 'd',     /* DATA */
+        0x08, 0x10, 'X', 'X',               /* Reserved type 0x08, truncated */
+    };
+    const char expected[] = "HTTP/1.1 200 OK\r\n\r\nabcd";
+    unsigned char buf[0x100];
+    ssize_t nr;
+    int s;
+
+    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+
+    stream = new_stream(&tobjs, 0, 0x1000);
+    stream->data_in->di_if->di_destroy(stream->data_in);
+    stream->data_in = lsquic_data_in_hash_new(&tobjs.conn_pub, stream->id, 0);
+    assert(stream->data_in);
+
+    frame = new_frame_in(&tobjs, 0, sizeof(contiguous), 0);
+    memcpy((unsigned char *) frame->data_frame.df_data, contiguous,
+                                                        sizeof(contiguous));
+    s = lsquic_stream_frame_in(stream, frame);
+    assert(0 == s);
+
+    frame = new_frame_in(&tobjs, sizeof(contiguous) + 20, 10, 0);
+    s = lsquic_stream_frame_in(stream, frame);
+    assert(0 == s);
+
+    nr = lsquic_stream_read(stream, buf, sizeof(buf));
+    assert(nr == (ssize_t) strlen(expected));
+    assert(0 == memcmp(buf, expected, nr));
+    assert(stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
+
+    nr = lsquic_stream_read(stream, buf, sizeof(buf));
+    assert(-1 == nr);
+    assert(EWOULDBLOCK == errno);
+
+    lsquic_stream_destroy(stream);
+    deinit_test_objs(&tobjs);
+}
+
+
 int
 main (int argc, char **argv)
 {
@@ -1143,6 +1193,7 @@ main (int argc, char **argv)
     test_gquic_hset_limit();
     test_read_headers_http1x();
     test_hq_filter_error_is_readable();
+    test_hq_filter_error_with_gap();
 
     return 0;
 }

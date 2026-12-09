@@ -1,3 +1,25 @@
+2026-12-08
+    - 4.13.0
+    - [API] Remove IETF QUIC Draft-27 support (#746).  Rebuild applications
+      against the new headers and regenerate stored numeric QUIC version
+      values and masks because later enum entries have been renumbered.
+    - [FIX] Encode Retry packets with the QUIC v2 packet type so clients
+      can recognize them and return the address-validation token (#748).
+    - [FIX] Stop HTTP/3 reads when frame filtering fails so buffered
+      stream data cannot stall the event loop.
+    - [FIX] Reject incomplete HTTP/3 control-frame fields without
+      consuming bytes from the next frame (#747).
+    - [FIX] Apply BBRv3 ECN reductions to the congestion window saved
+      for recovery during ProbeRTT and after a retransmission timeout
+      (#751).
+    - [FIX] Start CUBIC epochs from the current congestion window,
+      preserving timeout backoff and avoiding window drops after idle
+      periods (#752).
+    - [FIX] Honor custom include directories in the installed CMake
+      package configuration.
+    - [DOCS] Move the developer and fuzzing guides into the Sphinx
+      documentation.
+
 2026-11-27
     - 4.12.1
     - [FIX] Prevent oversized ACK-range merges in the compact receive

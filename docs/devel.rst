@@ -25,6 +25,37 @@ The wrapper is ``tools/gen-tags.pl``.  Run it in the source directory:
     sh$ cd lsquic
     sh$ ./tools/gen-tags.pl
 
+Fuzzing
+-------
+
+On non-Windows systems, the HTTP/3 framing test can take its write size,
+packet size, and other test parameters from a file.  Its ``-f`` mode reads
+exactly eight bytes.  AFL++ can vary these bytes to exercise different
+ways of splitting writes across packets.
+
+With AFL++ installed, configure a fresh Debug build from the repository
+root.  Set ``LIBSSL_DIR`` to the location of your built TLS library::
+
+    cmake -S . -B build-afl -DCMAKE_C_COMPILER=afl-cc \
+        -DCMAKE_CXX_COMPILER=afl-c++ -DCMAKE_BUILD_TYPE=Debug \
+        -DLSQUIC_TESTS=ON -DLSQUIC_BIN=OFF -DLIBSSL_DIR="$LIBSSL_DIR"
+    cmake --build build-afl --target test_h3_framing
+
+Create an eight-byte seed and run it once.  In the AFL++ command,
+``@@`` stands for the file containing the current test case::
+
+    mkdir -p build-afl/seeds
+    printf '\000\000\000\000\000\000\000\000' > build-afl/seeds/zeros
+    build-afl/tests/test_h3_framing -f build-afl/seeds/zeros
+    afl-fuzz -i build-afl/seeds -o build-afl/results -- \
+        build-afl/tests/test_h3_framing -f @@
+
+The enterprise source tree also includes standalone parser drivers in
+``fuzz/bin/`` and seed corpora in ``fuzz/inputs/``.  Enable
+``LSQUIC_ENTERPRISE`` to build these drivers on non-MSVC builds.
+If compiler warnings stop a Debug build in the enterprise tree, configure
+with ``-DLSQUIC_DEVEL=ON`` to keep them as warnings.
+
 Maintaining Documentation
 -------------------------
 

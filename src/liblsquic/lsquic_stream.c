@@ -1602,7 +1602,8 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
             else
             {
                 short_read = 0;
-                hqfi_error = 0;
+                hqfi_error = stream->sm_sfi
+                    && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
             }
 
             if (data_frame->df_read_off == data_frame->df_size)

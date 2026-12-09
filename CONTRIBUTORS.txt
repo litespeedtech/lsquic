@@ -58,6 +58,7 @@ to the LiteSpeed QUIC and HTTP/3 Library:
     - Lucas Schnack -- Vulnerability reports
     - Etan Kissling -- Vulnerability reports
     - Thomas Coratger -- Spec compliance fix
+    - Ankit Rawat -- Bug fixes
 
 Thank you!
 
