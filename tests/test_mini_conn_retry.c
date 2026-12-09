@@ -30,6 +30,9 @@
 #include "lsquic_version.h"
 
 
+extern const struct crypto_stream_if lsquic_mini_crypto_stream_if;
+
+
 #define RECEIVED 1234567890
 
 

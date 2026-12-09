@@ -541,6 +541,9 @@ imico_stream_enc_level (void *stream)
 }
 
 
+#ifdef NDEBUG
+static
+#endif
 const struct crypto_stream_if lsquic_mini_crypto_stream_if =
 {
     .csi_write      = imico_stream_write,
