@@ -12,6 +12,8 @@ struct lsquic_conn;
 struct lsquic_engine_public;
 struct lsquic_packet_in;
 
+extern const struct crypto_stream_if lsquic_mini_crypto_stream_if;
+
 enum { MCSBIT_WANTREAD, MCSBIT_WANTWRITE, };
 
 struct mini_crypto_stream
