@@ -99,6 +99,49 @@ test_post_quiescence_explosion2 (void)
 
 
 
+static void
+ack (struct lsquic_cubic *cubic, lsquic_time_t now)
+{
+    struct lsquic_packet_out packet = { 0 };
+    packet.po_sent = now - 40000;
+    cci->cci_ack(cubic, &packet, TCP_MSS, now, 0);
+}
+
+
+static void
+test_epoch_restart (void)
+{
+    struct lsquic_conn conn = LSCONN_INITIALIZER_CIDLEN(conn, 8);
+    struct lsquic_conn_public pub = { .lconn = &conn };
+    struct lsquic_cubic cubic;
+    unsigned long before;
+    lsquic_time_t t = 1000000;
+    unsigned i;
+
+    cci->cci_init(&cubic, &pub);
+    cci->cci_timeout(&cubic);
+    cci->cci_timeout(&cubic);
+    before = cubic.cu_cwnd;
+    ack(&cubic, t);
+    assert(cubic.cu_K == 0 && cubic.cu_origin_point == before);
+    assert(cubic.cu_cwnd >= before && cubic.cu_cwnd <= before + TCP_MSS);
+
+    cci->cci_init(&cubic, &pub);
+    cci->cci_loss(&cubic);
+    for (i = 0; i < 27; ++i)
+    {
+        ack(&cubic, t);
+        t += 40000;
+    }
+    before = cubic.cu_cwnd;
+    t += 25000000;
+    cci->cci_was_quiet(&cubic, t, 0);
+    ack(&cubic, t);
+    assert(before < cubic.cu_last_max_cwnd);
+    assert(cubic.cu_cwnd >= before && cubic.cu_cwnd <= before + TCP_MSS);
+}
+
+
 int
 main (int argc, char **argv)
 {
@@ -119,6 +162,7 @@ main (int argc, char **argv)
         }
     }
 
+    test_epoch_restart();
     test_post_quiescence_explosion();
     test_post_quiescence_explosion2();
 
