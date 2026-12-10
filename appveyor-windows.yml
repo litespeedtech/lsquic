@@ -18,12 +18,20 @@ install:
 
     vcpkg install pcre:x64-windows-static
 
-    vcpkg install getopt:x64-windows
+    rem The VS 2019 image's getopt-win32 port references a deleted archive.
+
+    set VCPKG_PORTS_REV=b6ebb6b65b9d2c388582c2d252963f37b1aad18a
+
+    curl.exe -fsSL https://github.com/microsoft/vcpkg/archive/%VCPKG_PORTS_REV%.tar.gz -o "%TEMP%\vcpkg-ports.tar.gz"
+
+    tar -xzf "%TEMP%\vcpkg-ports.tar.gz" -C "%TEMP%" vcpkg-%VCPKG_PORTS_REV%/ports/getopt-win32
+
+    vcpkg install getopt-win32:x64-windows --overlay-ports="%TEMP%\vcpkg-%VCPKG_PORTS_REV%\ports\getopt-win32"
 
     vcpkg integrate install
 
 cache:
-- c:\tools\vcpkg\installed
+- c:\tools\vcpkg\installed -> appveyor-windows.yml
 - boringssl -> appveyor-windows.yml, appveyor-windows.cmd # we define the commit in here
 
 build_script:
