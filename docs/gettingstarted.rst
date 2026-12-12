@@ -29,7 +29,8 @@ What's in the box
 Building
 --------
 
-To build the library, follow instructions in the README_ file.
+See :doc:`build` for Linux, Windows, Docker, library-only, and shared-library
+instructions.
 
 Demo Examples
 -------------
@@ -74,5 +75,4 @@ the :doc:`apiref`.
 .. _`ls-hpack`: https://github.com/litespeedtech/ls-hpack
 .. _`ls-qpack`: https://github.com/litespeedtech/ls-qpack
 .. _libevent: https://libevent.org/
-.. _README: https://github.com/litespeedtech/lsquic/blob/master/README.md
 .. _presentation: https://www.youtube.com/watch?v=kDwyGNsQXds
