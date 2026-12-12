@@ -1518,6 +1518,12 @@ A set of functions to drive reading and writing CRYPTO frames to move
 the handshake along is specified. It is passed to the crypto session.
 After promotion, the full connection installs its own function pointers.
 
+The mini connection reads directly from the incoming packet when possible.
+Retransmission can change CRYPTO frame boundaries, so the read offset for
+each encryption level determines which bytes TLS still needs. A read can
+also cover bytes in a stashed frame. Once it covers the whole frame, the
+mini connection releases the packet reference and the frame's stash budget.
+
 imico_read_chlo_size
 --------------------
 

@@ -4,6 +4,7 @@
 #undef LSQUIC_TEST
 
 #include <assert.h>
+#include <errno.h>
 #include <string.h>
 #include <sys/queue.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@
 #include "lsquic_int_types.h"
 #include "lsquic_types.h"
 #include "lsquic_mm.h"
+#include "lsquic_malo.h"
 #include "lsquic_hash.h"
 #include "lsquic_engine_public.h"
 #include "lsquic_trechist.h"
@@ -26,6 +28,9 @@
 #include "lsquic_packet_in.h"
 #include "lsquic_packet_out.h"
 #include "lsquic_version.h"
+
+
+extern const struct crypto_stream_if lsquic_mini_crypto_stream_if;
 
 
 #define RECEIVED 1234567890
@@ -185,6 +190,121 @@ test_chlo_stashed (int srej)
 }
 
 
+struct read_ctx
+{
+    unsigned char   rc_buf[16];
+    size_t          rc_len;
+    size_t          rc_limit;
+};
+
+
+static size_t
+collect_bytes (void *ctx, const unsigned char *buf, size_t len, int fin)
+{
+    struct read_ctx *reader = ctx;
+
+    assert(!fin);
+    if (len > reader->rc_limit - reader->rc_len)
+        len = reader->rc_limit - reader->rc_len;
+    memcpy(reader->rc_buf + reader->rc_len, buf, len);
+    reader->rc_len += len;
+    return len;
+}
+
+
+static void
+stash_frame (struct ietf_mini_conn *conn, struct lsquic_packet_in *packet,
+        enum enc_level level, const unsigned char *data, unsigned off,
+        unsigned size)
+{
+    struct stream_frame *frame;
+
+    frame = lsquic_malo_get(conn->imc_enpub->enp_mm.malo.stream_frame);
+    assert(frame);
+    memset(frame, 0, sizeof(*frame));
+    frame->stream_id = level;
+    frame->packet_in = lsquic_packet_in_get(packet);
+    frame->data_frame.df_data = data;
+    frame->data_frame.df_offset = off;
+    frame->data_frame.df_size = size;
+    TAILQ_INSERT_TAIL(&conn->imc_crypto_frames, frame, next_frame);
+    ++conn->imc_n_crypto_frames;
+    conn->imc_crypto_frames_sz += size;
+}
+
+
+static void
+test_overlapping_reads (void)
+{
+    static const unsigned char chlo[] = {
+        1, 0, 0, 8, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
+    };
+    static const unsigned char hsk[] = { 'x', 'y' };
+    struct lsquic_packet_in packet = { .pi_refcnt = 1 };
+    struct stream_frame incoming = { .data_frame = {
+        .df_data = chlo, .df_size = 2,
+    } };
+    struct read_ctx reader = { .rc_limit = sizeof(reader.rc_buf) };
+    struct ietf_mini_conn *conn;
+    struct mini_crypto_stream *init;
+    struct test_ctx ctx;
+    enum tick_st tick_st;
+
+    conn = new_mini_conn(&ctx);
+    init = &conn->imc_streams[ENC_LEV_INIT];
+    conn->imc_last_in.enc_level = ENC_LEV_INIT;
+    conn->imc_last_in.frame = &incoming;
+    assert(2 == lsquic_mini_crypto_stream_if.csi_readf(init, collect_bytes,
+                                                                    &reader));
+
+    stash_frame(conn, &packet, ENC_LEV_INIT, chlo + 3, 3, 2);
+    stash_frame(conn, &packet, ENC_LEV_INIT, chlo + 7, 7, 5);
+    stash_frame(conn, &packet, ENC_LEV_HSK, hsk, 0, 2);
+
+    /* A short read of the incoming overlap finishes the ClientHello header
+     * and covers the first stashed Initial.  The Handshake stash survives.
+     */
+    incoming.data_frame = (struct data_frame) {
+        .df_offset = 1, .df_data = chlo + 1, .df_size = 8,
+    };
+    conn->imc_last_in.frame = &incoming;
+    reader.rc_limit = 5;
+    assert(3 == lsquic_mini_crypto_stream_if.csi_readf(init, collect_bytes,
+                                                                    &reader));
+    assert(init->mcs_read_off == 5 && DF_ROFF(&incoming) == 5);
+    assert(conn->imc_ch_len == 8 && !(conn->imc_flags & IMC_ERROR));
+    assert(conn->imc_n_crypto_frames == 2 && conn->imc_crypto_frames_sz == 7);
+    assert(packet.pi_refcnt == 3);
+    tick_st = tick(conn);
+    assert(!(tick_st & (TICK_RETRY|TICK_CLOSE|TICK_SEND)));
+    assert(conn->imc_flags & IMC_QUEUED_ACK_INIT);
+
+    /* Resume the short read, then take the tail of the stashed overlap. */
+    reader.rc_limit = sizeof(reader.rc_buf);
+    assert(7 == lsquic_mini_crypto_stream_if.csi_readf(init, collect_bytes,
+                                                                    &reader));
+    assert(init->mcs_read_off == sizeof(chlo) && reader.rc_len == sizeof(chlo));
+    assert(0 == memcmp(reader.rc_buf, chlo, sizeof(chlo)));
+    assert(conn->imc_n_crypto_frames == 1 && conn->imc_crypto_frames_sz == 2);
+    assert(packet.pi_refcnt == 2);
+
+    /* Leave a gap on Initial and read from the independent Handshake level. */
+    stash_frame(conn, &packet, ENC_LEV_INIT, chlo, sizeof(chlo) + 1, 1);
+    assert(-1 == lsquic_mini_crypto_stream_if.csi_readf(init, collect_bytes,
+                                                                    &reader));
+    assert(errno == EWOULDBLOCK && init->mcs_read_off == sizeof(chlo));
+    reader.rc_len = 0;
+    assert(2 == lsquic_mini_crypto_stream_if.csi_readf(
+            &conn->imc_streams[ENC_LEV_HSK], collect_bytes, &reader));
+    assert(0 == memcmp(reader.rc_buf, hsk, sizeof(hsk)));
+    assert(conn->imc_n_crypto_frames == 1 && conn->imc_crypto_frames_sz == 1);
+    conn->imc_flags |= IMC_HAVE_TP;
+    assert(tick(conn) & TICK_SEND);
+    destroy(&ctx, conn);
+    assert(packet.pi_refcnt == 1);
+}
+
+
 /* With stateless retries off, there is no Retry in any case */
 static void
 test_srej_off (void)
@@ -277,6 +397,7 @@ main (void)
         test_chlo_partly_read(srej);
         test_chlo_stashed(srej);
     }
+    test_overlapping_reads();
     test_srej_off();
     test_unsent_initial();
     return 0;
