@@ -1339,6 +1339,12 @@ server from a potential DoS attack. The mini connection's job is to get
 the handshake to succeed, after which the connection is
 `promoted <#connection-promotion>`__.
 
+In gQUIC, a stateless reject (``SREJ``) lets the server discard the first
+client hello.  The reply carries a fresh connection ID in the ``RCID`` tag.
+The LSQUIC client generates its own fresh ID when it restarts the handshake
+and resets the handshake stream offsets.  The next client hello therefore
+starts at offset zero and can be processed by a new mini connection.
+
 Mini/Full Differences
 =====================
 
@@ -1690,6 +1696,11 @@ packets received since the last ACK was sent.
 
 This counter is used to decide whether an ACK should be sent (or, more
 precisely, queued to be sent) immediately or whether to wait.
+
+The gQUIC receiver uses ``GQUIC_FRAME_ACKABLE_MASK`` to decide which packets
+increment this counter.  The sender uses ``GQUIC_FRAME_RETRANSMITTABLE_MASK``
+for loss recovery.  For example, PING appears in both masks, while
+CONNECTION_CLOSE appears only in the retransmission mask.
 
 fc_n_delayed_streams
 --------------------
@@ -3172,14 +3183,19 @@ warning is there.
 Loss Detection and Retransmission
 =================================
 
-The loss detection and retransmission logic in the Send Controller was
-taken from the Chromium code in the fall of 2016, in the beginning of
-the lsquic project. This logic has not changed much since then -- only
-some bugs have been fixed here and there. The code bears no resemblance
-to what is described in the QUIC Recovery Internet Draft. Instead, `the
-much earlier
-document <https://tools.ietf.org/html/draft-iyengar-quic-loss-recovery-01>`__,
-describing gQUIC, could be looked to for reference.
+LSQUIC's loss recovery originated in Chromium's gQUIC implementation in
+2016, before the IETF QUIC recovery specification.  The contemporary
+description of gQUIC's loss detection algorithm, including its reordering
+threshold and loss detection alarm, is in
+`[draft-iyengar-quic-loss-recovery-01], Section 3`_.
+
+.. _[draft-iyengar-quic-loss-recovery-01], Section 3: https://datatracker.ietf.org/doc/html/draft-iyengar-quic-loss-recovery-01#section-3
+
+The Send Controller uses packet-number distance as one signal of loss.
+When the largest acknowledged packet number exceeds an outstanding packet's
+number by more than the reordering threshold, the controller declares the
+older packet lost.  A single ACK can establish that distance.  Receiving
+the same ACK repeatedly does not increase it.
 
 Congestions Controllers
 =======================

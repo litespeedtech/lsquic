@@ -20,6 +20,8 @@ IF(MSVC)
     ENDIF()
     LIST(APPEND LIBS ws2_32)
     LIST(APPEND LIBS iphlpapi)
+    # Static libevent uses BCryptGenRandom on Windows.
+    LIST(APPEND LIBS bcrypt)
     LIST(APPEND LIBS ${GETOPT_LIB})
 ENDIF()
 
