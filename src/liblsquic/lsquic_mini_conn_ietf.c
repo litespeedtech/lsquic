@@ -370,18 +370,32 @@ imico_stream_flush (void *stream)
 }
 
 
+static void
+imico_drop_stashed_frame (struct ietf_mini_conn *conn,
+                                                struct stream_frame *frame)
+{
+    TAILQ_REMOVE(&conn->imc_crypto_frames, frame, next_frame);
+    --conn->imc_n_crypto_frames;
+    conn->imc_crypto_frames_sz -= DF_SIZE(frame);
+    lsquic_packet_in_put(&conn->imc_enpub->enp_mm, frame->packet_in);
+    lsquic_malo_put(frame);
+}
+
+
 static struct stream_frame *
 imico_find_stream_frame (const struct ietf_mini_conn *conn,
                                 enum enc_level enc_level, unsigned read_off)
 {
     struct stream_frame *frame;
 
-    if (conn->imc_last_in.frame && enc_level == conn->imc_last_in.enc_level
-            && read_off == DF_ROFF(conn->imc_last_in.frame))
-        return conn->imc_last_in.frame;
+    frame = conn->imc_last_in.frame;
+    if (frame && enc_level == conn->imc_last_in.enc_level
+            && DF_ROFF(frame) <= read_off && read_off < DF_END(frame))
+        return frame;
 
     TAILQ_FOREACH(frame, &conn->imc_crypto_frames, next_frame)
-        if (enc_level == frame->stream_id && read_off == DF_ROFF(frame))
+        if (enc_level == frame->stream_id && DF_ROFF(frame) <= read_off
+                                                && read_off < DF_END(frame))
             return frame;
 
     return NULL;
@@ -439,7 +453,7 @@ imico_stream_readf (void *stream,
 {
     struct mini_crypto_stream *const cryst = stream;
     struct ietf_mini_conn *const conn = cryst_get_conn(cryst);
-    struct stream_frame *frame;
+    struct stream_frame *frame, *next;
     const unsigned char *buf;
     size_t nread, total_read;
     unsigned avail;
@@ -448,6 +462,7 @@ imico_stream_readf (void *stream,
     while ((frame = imico_find_stream_frame(conn, cryst->mcs_enc_level,
                                                         cryst->mcs_read_off)))
     {
+        frame->data_frame.df_read_off = cryst->mcs_read_off - DF_OFF(frame);
         avail = DF_SIZE(frame) - frame->data_frame.df_read_off;
         buf = frame->data_frame.df_data + frame->data_frame.df_read_off;
         nread = readf(ctx, buf, avail, DF_FIN(frame));
@@ -463,21 +478,24 @@ imico_stream_readf (void *stream,
             if (frame == conn->imc_last_in.frame)
                 conn->imc_last_in.frame = NULL;
             else
-            {
-                TAILQ_REMOVE(&conn->imc_crypto_frames, frame, next_frame);
-                --conn->imc_n_crypto_frames;
-                conn->imc_crypto_frames_sz -= DF_SIZE(frame);
-                lsquic_packet_in_put(&conn->imc_enpub->enp_mm,
-                                                            frame->packet_in);
-                lsquic_malo_put(frame);
-            }
+                imico_drop_stashed_frame(conn, frame);
         }
         if (nread < avail)
             break;
     }
 
     if (total_read > 0)
+    {
+        /* Even a short read can consume all bytes of another stashed frame. */
+        for (frame = TAILQ_FIRST(&conn->imc_crypto_frames); frame; frame = next)
+        {
+            next = TAILQ_NEXT(frame, next_frame);
+            if (frame->stream_id == cryst->mcs_enc_level
+                                    && DF_END(frame) <= cryst->mcs_read_off)
+                imico_drop_stashed_frame(conn, frame);
+        }
         return total_read;
+    }
     else
     {
         /* CRYPTO streams never end, so zero bytes read always means
@@ -523,7 +541,10 @@ imico_stream_enc_level (void *stream)
 }
 
 
-static const struct crypto_stream_if crypto_stream_if =
+#ifdef NDEBUG
+static
+#endif
+const struct crypto_stream_if lsquic_mini_crypto_stream_if =
 {
     .csi_write      = imico_stream_write,
     .csi_flush      = imico_stream_flush,
@@ -640,7 +661,8 @@ lsquic_mini_conn_ietf_new (struct lsquic_engine_public *enpub,
 
     esfi = &lsquic_enc_session_iquic_ietf_v1;
     enc_sess = esfi->esfi_create_server(enpub, &conn->imc_conn,
-                    &packet_in->pi_dcid, conn->imc_stream_ps, &crypto_stream_if,
+                    &packet_in->pi_dcid, conn->imc_stream_ps,
+                    &lsquic_mini_crypto_stream_if,
                     odcid ? odcid : &conn->imc_cces[0].cce_cid,
                     &conn->imc_path.np_dcid,
                     odcid ? &conn->imc_cces[0].cce_cid : NULL);
@@ -725,11 +747,7 @@ ietf_mini_conn_ci_destroy (struct lsquic_conn *lconn)
         lsquic_packet_in_put(&conn->imc_enpub->enp_mm, packet_in);
     }
     while ((frame = TAILQ_FIRST(&conn->imc_crypto_frames)))
-    {
-        TAILQ_REMOVE(&conn->imc_crypto_frames, frame, next_frame);
-        lsquic_packet_in_put(&conn->imc_enpub->enp_mm, frame->packet_in);
-        lsquic_malo_put(frame);
-    }
+        imico_drop_stashed_frame(conn, frame);
     if (lconn->cn_enc_session)
         lconn->cn_esf.i->esfi_destroy(lconn->cn_enc_session);
     LSQ_DEBUG("ietf_mini_conn_ci_destroyed");
