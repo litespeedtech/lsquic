@@ -54,115 +54,15 @@ some compilation and run-time options.
 Requirements
 ------------
 
-To build LSQUIC, you need CMake, zlib, and BoringSSL.  The example program
-uses libevent to provide the event loop.
+To build LSQUIC, you need CMake, Perl, zlib, and BoringSSL.  The example
+programs use libevent to provide the event loop.
 
-Building BoringSSL
-------------------
+Building
+--------
 
-BoringSSL is not packaged; you have to build it yourself.  The process is
-straightforward.  You will need `go` installed.
-
-1. Clone BoringSSL by issuing the following command:
-
-```
-git clone https://boringssl.googlesource.com/boringssl
-cd boringssl
-```
-
-You may need to install pre-requisites like zlib and libevent.
-
-2. Use specific BoringSSL version
-
-```
-git checkout 0.20250807.0
-```
-Or, just try the latest master branch.
-
-3. Compile the library
-
-```
-cmake . &&  make
-```
-
-Remember where BoringSSL sources are:
-```
-BORINGSSL=$PWD
-```
-
-If you want to turn on optimizations, do
-
-```
-cmake -DCMAKE_BUILD_TYPE=Release . && make
-```
-
-If you want to build as a library, (necessary to build lsquic itself
-as as shared library) do:
-
-```
-cmake -DBUILD_SHARED_LIBS=1 . && make
-```
-
-Building LSQUIC Library
------------------------
-
-LSQUIC's `http_client`, `http_server`, and the tests link BoringSSL
-libraries statically.  Following previous section, you can build LSQUIC
-as follows:
-
-1. Get the source code
-
-```
-git clone https://github.com/litespeedtech/lsquic.git
-cd lsquic
-git submodule update --init
-```
-
-2. Compile the library
-
-Statically:
-
-
-```
-# $BORINGSSL is the top-level BoringSSL directory from the previous step
-cmake -DLIBSSL_DIR=$BORINGSSL .
-make
-```
-
-As a dynamic library:
-
-```
-cmake -DLSQUIC_SHARED_LIB=1 -DLIBSSL_DIR=$BORINGSSL .
-make
-```
-
-
-3. Run tests
-
-```
-make test
-```
-
-Building with Docker
----------
-The library and the example client and server can be built with Docker.
-
-Initialize Git submodules:
-```
-cd lsquic
-git submodule update --init
-```
-
-Build the Docker image:
-```
-docker build -t lsquic .
-```
-
-Then you can use the examples from the command line.  For example:
-```
-sudo docker run -it --rm lsquic http_client -s www.google.com  -p / -o version=h3
-sudo docker run -p 12345:12345/udp -v /path/to/certs:/mnt/certs -it --rm lsquic http_server -c www.example.com,/mnt/certs/chain,/mnt/certs/key
-```
+See the [build guide](https://lsquic.readthedocs.io/en/latest/build.html) for
+BoringSSL setup, Linux and Windows instructions, Docker builds, library-only
+builds, and shared-library configuration.
 
 Platforms
 ---------
