@@ -5239,6 +5239,27 @@ hq_filter_readable (struct lsquic_stream *stream)
 }
 
 
+/* The final size of the stream is known once FIN is received.  If it is
+ * smaller than the end of the current DATA frame, the frame is truncated.
+ */
+static int
+hq_data_frame_is_truncated (const struct lsquic_stream *stream)
+{
+    const struct hq_filter *const filter = &stream->sm_hq_filter;
+
+#if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
+    /* These streams carry no frames: hqfi_left is set to UINT64_MAX */
+    if (stream->sm_bflags & SMBF_WEBTRANSPORT_CLIENT_BIDI_STREAM)
+        return 0;
+#endif
+
+    return filter->hqfi_state == HQFI_STATE_READING_PAYLOAD
+        && filter->hqfi_type == HQFT_DATA
+        && (stream->stream_flags & STREAM_FIN_RECVD)
+        && stream->sm_fin_off - stream->read_offset < filter->hqfi_left;
+}
+
+
 static size_t
 hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame)
 {
@@ -5262,6 +5283,19 @@ hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame)
     }
     if (stream->sm_hset_queue_is_full(stream))
         return 0;
+
+    if (hq_data_frame_is_truncated(stream))
+    {
+        /* [RFC 9114], Section 7.1 */
+        filter->hqfi_flags |= HQFI_FLAG_ERROR;
+        LSQ_INFO("FIN at offset %"PRIu64" truncates DATA frame: %"PRIu64
+            " bytes of payload are missing", stream->sm_fin_off,
+            filter->hqfi_left - (stream->sm_fin_off - stream->read_offset));
+        stream->conn_pub->lconn->cn_if->ci_abort_error(
+            stream->conn_pub->lconn, 1, HEC_FRAME_ERROR,
+            "last HTTP/3 frame on stream %"PRIu64" was truncated", stream->id);
+        goto err;
+    }
 
     if (!(filter->hqfi_state == HQFI_STATE_READING_PAYLOAD
                                             && filter->hqfi_type == HQFT_DATA))

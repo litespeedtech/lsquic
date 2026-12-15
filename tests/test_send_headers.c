@@ -178,10 +178,14 @@ get_network_path (struct lsquic_conn *lconn, const struct sockaddr *sa)
     return &network_path;
 }
 
+static unsigned s_n_aborts, s_abort_code;
+
 static void
 abort_error (struct lsquic_conn *lconn, int is_app,
                                 unsigned error_code, const char *fmt, ...)
 {
+    ++s_n_aborts;
+    s_abort_code = error_code;
 }
 
 static void
@@ -1154,6 +1158,63 @@ test_hq_filter_error_with_gap (void)
 }
 
 
+/* FIN arrives before the DATA frame has all of its payload.  If
+ * `truncated' is false, FIN arrives at the end of the frame instead.
+ */
+static void
+test_hq_filter_truncated_data_frame (int truncated)
+{
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+    struct stream_frame *frame;
+    const unsigned char input[] = {
+        0x01, 0x03, 0x00, 0x00, 0xC0 | 25,  /* HEADERS: :status 200 */
+        0x00, 0x05, 'a', 'b', 'c', 'd', 'e',/* DATA, five bytes */
+    };
+    const size_t input_sz = sizeof(input) - (truncated ? 2 : 0);
+    const char headers[] = "HTTP/1.1 200 OK\r\n\r\n";
+    unsigned char buf[0x100];
+    ssize_t nr;
+    size_t total;
+    int s;
+
+    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    s_n_aborts = 0;
+    s_abort_code = 0;
+
+    stream = new_stream(&tobjs, 0, 0x1000);
+    frame = new_frame_in(&tobjs, 0, input_sz, 1);
+    memcpy((unsigned char *) frame->data_frame.df_data, input, input_sz);
+    s = lsquic_stream_frame_in(stream, frame);
+    assert(0 == s);
+
+    total = 0;
+    while ((nr = lsquic_stream_read(stream, buf + total,
+                                            sizeof(buf) - total)) > 0)
+        total += nr;
+
+    if (truncated)
+    {
+        /* The payload that did arrive is not delivered */
+        assert(total == strlen(headers));
+        assert(1 == s_n_aborts);
+        assert(HEC_FRAME_ERROR == s_abort_code);
+        assert(stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
+    }
+    else
+    {
+        assert(0 == nr);
+        assert(0 == s_n_aborts);
+        assert(total == strlen(headers) + 5);
+        assert(0 == memcmp(buf, headers, strlen(headers)));
+        assert(0 == memcmp(buf + strlen(headers), "abcde", 5));
+    }
+
+    lsquic_stream_destroy(stream);
+    deinit_test_objs(&tobjs);
+}
+
+
 int
 main (int argc, char **argv)
 {
@@ -1194,6 +1255,8 @@ main (int argc, char **argv)
     test_read_headers_http1x();
     test_hq_filter_error_is_readable();
     test_hq_filter_error_with_gap();
+    test_hq_filter_truncated_data_frame(0);
+    test_hq_filter_truncated_data_frame(1);
 
     return 0;
 }
