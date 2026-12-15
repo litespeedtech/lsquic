@@ -39,6 +39,10 @@ enum hq_setting_id
     HQSID_QPACK_MAX_TABLE_CAPACITY  = 1,
     HQSID_MAX_HEADER_LIST_SIZE      = 6,
     HQSID_QPACK_BLOCKED_STREAMS     = 7,
+    /* [RFC 9220], Section 5 */
+    HQSID_ENABLE_CONNECT_PROTOCOL   = 8,
+    /* [RFC 9297], Section 5.1 */
+    HQSID_H3_DATAGRAM               = 0x33,
 };
 
 /* As of 12/18/2018: */

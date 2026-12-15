@@ -9471,6 +9471,18 @@ on_setting (void *ctx, uint64_t setting_id, uint64_t value)
         LSQ_DEBUG("Peer's SETTINGS_MAX_HEADER_LIST_SIZE=%"PRIu64"; "
                                                         "we ignore it", value);
         break;
+    case HQSID_ENABLE_CONNECT_PROTOCOL:
+    case HQSID_H3_DATAGRAM:
+        /* [RFC 8441], Section 3; [RFC 9220], Section 3; and [RFC 9297],
+         * Section 2.1.1: the value is either 0 or 1.
+         */
+        if (value > 1)
+            ABORT_QUIETLY(1, HEC_SETTINGS_ERROR, "invalid value %"PRIu64
+                " of setting 0x%"PRIX64, value, setting_id);
+        else
+            LSQ_DEBUG("Peer's setting 0x%"PRIX64"=%"PRIu64"; we ignore it",
+                                                        setting_id, value);
+        break;
     default:
         LSQ_DEBUG("received unknown SETTING 0x%"PRIX64"=0x%"PRIX64
                                         "; ignore it", setting_id, value);
@@ -10095,6 +10107,33 @@ lsquic_ietf_full_conn_test_stop_sending_critical (unsigned results[4])
 
     lsquic_hash_destroy(conn.ifc_pub.all_streams);
     free(conn.ifc_errmsg);
+}
+
+
+/* Each result is the error code set by one setting: zero means that the
+ * setting is accepted.
+ */
+void
+lsquic_ietf_full_conn_test_boolean_settings (unsigned results[6])
+{
+    static const struct { uint64_t id, value; } settings[6] = {
+        { HQSID_ENABLE_CONNECT_PROTOCOL, 0, },
+        { HQSID_ENABLE_CONNECT_PROTOCOL, 1, },
+        { HQSID_ENABLE_CONNECT_PROTOCOL, 2, },
+        { HQSID_H3_DATAGRAM, 0, },
+        { HQSID_H3_DATAGRAM, 1, },
+        { HQSID_H3_DATAGRAM, 2, },
+    };
+    struct ietf_full_conn conn;
+    unsigned i;
+
+    for (i = 0; i < 6; ++i)
+    {
+        memset(&conn, 0, sizeof(conn));
+        on_setting(&conn, settings[i].id, settings[i].value);
+        results[i] = conn.ifc_error.u.err;
+        free(conn.ifc_errmsg);
+    }
 }
 
 
