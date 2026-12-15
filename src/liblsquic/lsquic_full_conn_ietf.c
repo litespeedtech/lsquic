@@ -505,6 +505,9 @@ struct ietf_full_conn
             enum {
                 IFCLI_HSK_SENT_OR_DEL = 1 << 0,
                 IFCLI_HSK_CRYPTO_SENT = 1 << 1,
+                /* Followed the server to the Negotiated Version after
+                 * version negotiation had ended (RFC 9368). */
+                IFCLI_VER_SWITCHED    = 1 << 2,
             }           ifcli_flags;
             unsigned    ifcli_packets_out;
         }                           cli;
@@ -7489,6 +7492,10 @@ holes_after (struct lsquic_rechist *rechist, lsquic_packno_t packno)
 
 
 static int
+switch_version (struct ietf_full_conn *, enum lsquic_version);
+
+
+static int
 process_regular_packet (struct ietf_full_conn *conn,
                                         struct lsquic_packet_in *packet_in)
 {
@@ -7500,6 +7507,10 @@ process_regular_packet (struct ietf_full_conn *conn,
     int is_rechist_empty;
     unsigned char saved_path_id;
     int is_dcid_changed;
+    /* Version in use before this packet made the client follow the server's
+     * version switch, or N_LSQVER if it did not.
+     */
+    enum lsquic_version prev_version = N_LSQVER;
     /* Decryption removes the authentication tag from pi_data_sz. */
     const unsigned packet_size = packet_in->pi_data_sz;
 
@@ -7518,6 +7529,40 @@ process_regular_packet (struct ietf_full_conn *conn,
         EV_LOG_CONN_EVENT(LSQUIC_LOG_CONN_ID, "ignore %s packet",
                                                         lsquic_pns2str[pns]);
         return 0;
+    }
+
+    /* [RFC 9368] Section 2.3: a server may send packets in the Original
+     * Version -- for example an ACK of a ClientHello that spans two
+     * datagrams, sent before the rest arrives -- and switch to the
+     * Negotiated Version once it has parsed the client's Version
+     * Information.  Version negotiation ended at the first server packet,
+     * so follow that switch here: once, before the handshake completes,
+     * and only to a version this client offered.  Long-header packets in
+     * any other version are ignored instead of failing decryption.
+     */
+    if (!(conn->ifc_flags & IFC_SERVER) && pns != PNS_APP
+        && !(conn->ifc_conn.cn_flags & LSCONN_HANDSHAKE_DONE)
+        && packet_in->pi_version != conn->ifc_conn.cn_version)
+    {
+        if (!(conn->ifc_u.cli.ifcli_flags & IFCLI_VER_SWITCHED)
+            && ((1 << packet_in->pi_version)
+                                & conn->ifc_u.cli.ifcli_ver_neg.vn_supp))
+        {
+            LSQ_DEBUG("version negotiation: server switched version from %s "
+                "to %s after the first packet",
+                lsquic_ver2str[conn->ifc_conn.cn_version],
+                lsquic_ver2str[packet_in->pi_version]);
+            prev_version = conn->ifc_conn.cn_version;
+            if (0 != switch_version(conn, packet_in->pi_version))
+                return -1;
+            conn->ifc_u.cli.ifcli_flags |= IFCLI_VER_SWITCHED;
+        }
+        else
+        {
+            LSQ_DEBUG("ignore %s packet in version %s", lsquic_pns2str[pns],
+                lsquic_ver2str[packet_in->pi_version]);
+            return 0;
+        }
     }
 
     /* If a client receives packets from an unknown server address, the client
@@ -7566,6 +7611,21 @@ process_regular_packet (struct ietf_full_conn *conn,
         dec_packin = conn->ifc_conn.cn_esf_c->esf_decrypt_packet(
                             conn->ifc_conn.cn_enc_session, conn->ifc_enpub,
                             &conn->ifc_conn, packet_in);
+        if (prev_version < N_LSQVER
+            && (dec_packin == DECPI_BADCRYPT || dec_packin == DECPI_TOO_SHORT))
+        {
+            /* The packet that made the client switch versions did not
+             * decrypt: it does not prove that the server switched.  Go back
+             * to the previous version, or one forged packet in another
+             * offered version would make the client drop the real ones.
+             */
+            LSQ_DEBUG("packet in version %s did not decrypt: go back to "
+                "version %s", lsquic_ver2str[packet_in->pi_version],
+                lsquic_ver2str[prev_version]);
+            if (0 != switch_version(conn, prev_version))
+                return -1;
+            conn->ifc_u.cli.ifcli_flags &= ~IFCLI_VER_SWITCHED;
+        }
         switch (dec_packin)
         {
         case DECPI_BADCRYPT:
@@ -7899,6 +7959,7 @@ process_incoming_packet_verneg (struct ietf_full_conn *conn,
         lsquic_ver2str[conn->ifc_u.cli.ifcli_ver_neg.vn_ver],
         lsquic_ver2str[packet_in->pi_version]);
         switch_version(conn, packet_in->pi_version);
+        conn->ifc_u.cli.ifcli_flags |= IFCLI_VER_SWITCHED;
     }
     else
         conn->ifc_conn.cn_version = conn->ifc_u.cli.ifcli_ver_neg.vn_ver;
