@@ -1832,6 +1832,11 @@ struct lsquic_http_headers
 /**
  * Send headers in @param headers.  This function must be called before
  * writing to the stream.  The value of @param eos is ignored in IETF QUIC.
+ *
+ * In HTTP/3, if the size of the field section is larger than the peer's
+ * SETTINGS_MAX_FIELD_SECTION_SIZE, -1 is returned and errno is set to
+ * EMSGSIZE.  Nothing is sent and the call can be repeated with a smaller
+ * set of headers.
  */
 int
 lsquic_stream_send_headers (lsquic_stream_t *s,
