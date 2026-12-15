@@ -121,7 +121,7 @@ int
 lsquic_hcso_write_settings (struct hcso_writer *writer,
                         unsigned max_header_list_size,
                         unsigned dyn_table_size, unsigned max_risked_streams,
-                        int is_server
+                        unsigned char grease, int is_server
 #if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
                         , int webtransport_server,
                         unsigned max_webtransport_server_streams
@@ -129,7 +129,7 @@ lsquic_hcso_write_settings (struct hcso_writer *writer,
                         )
 {
     unsigned char *p;
-    unsigned bits;
+    unsigned bits, grease_id;
     int was_empty;
 #ifdef NDEBUG
 #   define frame_size_len 1
@@ -140,10 +140,10 @@ lsquic_hcso_write_settings (struct hcso_writer *writer,
 #   define frame_size_len 2
 #endif
     unsigned char buf[1 /* Frame type */ + /* Frame size */ frame_size_len
-        /* There are maximum seven settings that need to be written out and
+        /* There are maximum eight settings that need to be written out and
          * each value can be encoded in maximum 8 bytes:
          */
-        + 7 * (
+        + 8 * (
 #ifdef NDEBUG
             1   /* Each setting needs 1-byte varint number, */
 #else
@@ -231,6 +231,17 @@ lsquic_hcso_write_settings (struct hcso_writer *writer,
         p += 1 << bits;
     }
 #endif
+
+    /* [RFC 9114], Section 7.2.4.1: setting identifiers of the format
+     * 0x1f * N + 0x21 are reserved and SHOULD be sent.  The peer ignores
+     * the setting.  The low nybble of `grease' selects N and the high
+     * nybble is the value.
+     */
+    grease_id = 0x1F * (grease & 0xF) + 0x21;
+    bits = hcso_setting_type2bits(writer, grease_id);
+    vint_write(p, grease_id, bits, 1 << bits);
+    p += 1 << bits;
+    *p++ = grease >> 4;
 
 #ifdef NDEBUG
     buf[1] = p - buf - 2;

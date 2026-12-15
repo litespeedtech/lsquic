@@ -103,6 +103,7 @@ IF (NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
     SET(TESTS ${TESTS} ack_merge)
     # No open_memstream() on Windows
     SET(TESTS ${TESTS} hcsi_reader)
+    SET(TESTS ${TESTS} hcso_writer)
     # h3_framing test is split into subsets for parallel execution
     # The main test is not added to TESTS list, but handled separately below
 ENDIF()

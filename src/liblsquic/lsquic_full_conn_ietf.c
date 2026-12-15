@@ -3726,7 +3726,9 @@ init_http (struct ietf_full_conn *conn)
                                                     &max_risked_streams);
     if (0 != lsquic_hcso_write_settings(&conn->ifc_hcso,
                 conn->ifc_settings->es_max_header_list_size, dyn_table_size,
-                max_risked_streams, conn->ifc_flags & IFC_SERVER
+                max_risked_streams,
+                lsquic_crand_get_byte(conn->ifc_enpub->enp_crand),
+                conn->ifc_flags & IFC_SERVER
 #if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
                 ,
                 conn->ifc_settings->es_webtransport_server,
