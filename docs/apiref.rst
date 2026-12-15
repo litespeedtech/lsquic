@@ -1957,6 +1957,11 @@ more information.
 
         0 on success or -1 on error.
 
+    In HTTP/3, if the size of the field section is larger than the peer's
+    ``SETTINGS_MAX_FIELD_SECTION_SIZE``, the function returns -1 and sets
+    ``errno`` to ``EMSGSIZE``.  Nothing is sent.  The call can be repeated
+    with a smaller set of headers.
+
     LSQUIC does not maintain a user-visible queue of header sets for this
     function.  A stream can have at most one encoded header block pending in
     the stream object.  If a previous call to this function produced a header

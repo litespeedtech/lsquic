@@ -18,6 +18,7 @@
 
 #include "fiu-local.h"
 
+#include "lsxpack_header.h"
 #include "lsquic.h"
 
 #include "lsquic_int_types.h"
@@ -4186,6 +4187,24 @@ stream_write_buf (struct lsquic_stream *stream, const void *buf, size_t sz)
 /* This limits the cumulative size of the compressed header fields */
 #define MAX_HEADERS_SIZE (64 * 1024)
 
+/* [RFC 9114], Section 4.2.2: the size of a field section is the sum of the
+ * uncompressed name and value lengths plus 32 bytes for each field.
+ */
+static uint64_t
+calc_field_section_size (const struct lsquic_http_headers *headers)
+{
+    uint64_t size;
+    int i;
+
+    size = 0;
+    for (i = 0; i < headers->count; ++i)
+        if (headers->headers[i].buf)
+            size += 32 + headers->headers[i].name_len
+                       + headers->headers[i].val_len;
+    return size;
+}
+
+
 static int
 send_headers_ietf (struct lsquic_stream *stream,
                             const struct lsquic_http_headers *headers, int eos)
@@ -4203,11 +4222,21 @@ send_headers_ietf (struct lsquic_stream *stream,
     enum lsqpack_enc_header_flags hflags;
     int rv;
     const size_t buf_sz = max_push_size + max_prefix_size + MAX_HEADERS_SIZE;
+    const uint64_t peer_max_size
+                    = stream->conn_pub->u.ietf.peer_max_header_list_size;
 
     if (stream->sm_send_headers_state != SSHS_BEGIN || stream->sm_header_block)
     {
         LSQ_INFO("cannot send headers while previous header block is pending");
         errno = EAGAIN;
+        return -1;
+    }
+    if (peer_max_size && calc_field_section_size(headers) > peer_max_size)
+    {
+        LSQ_INFO("field section size %"PRIu64" is larger than peer's "
+            "SETTINGS_MAX_FIELD_SECTION_SIZE (%"PRIu64")",
+            calc_field_section_size(headers), peer_max_size);
+        errno = EMSGSIZE;
         return -1;
     }
 #ifndef WIN32

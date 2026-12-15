@@ -44,6 +44,10 @@ struct lsquic_conn_public {
             struct qpack_enc_hdl *qeh;
             struct qpack_dec_hdl *qdh;
             struct hcso_writer   *hcso;
+            /* Peer's SETTINGS_MAX_FIELD_SECTION_SIZE.  Zero means that
+             * the peer did not set a limit.
+             */
+            uint64_t              peer_max_header_list_size;
         }                       ietf;
     }                               u;
     enum {
