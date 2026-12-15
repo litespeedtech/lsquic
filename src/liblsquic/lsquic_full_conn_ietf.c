@@ -9468,8 +9468,11 @@ on_setting (void *ctx, uint64_t setting_id, uint64_t value)
         conn->ifc_peer_hq_settings.header_table_size = value;
         break;
     case HQSID_MAX_HEADER_LIST_SIZE:
-        LSQ_DEBUG("Peer's SETTINGS_MAX_HEADER_LIST_SIZE=%"PRIu64"; "
-                                                        "we ignore it", value);
+        LSQ_DEBUG("Peer's SETTINGS_MAX_HEADER_LIST_SIZE=%"PRIu64, value);
+        /* Zero is stored as one: no field section is that small and zero
+         * means "no limit" in conn_pub.
+         */
+        conn->ifc_pub.u.ietf.peer_max_header_list_size = value ? value : 1;
         break;
     default:
         LSQ_DEBUG("received unknown SETTING 0x%"PRIX64"=0x%"PRIX64
