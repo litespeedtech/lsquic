@@ -1507,11 +1507,22 @@ read_uh (struct lsquic_stream *stream,
 }
 
 
+/* [RFC 9114], Section 4.1.2: a malformed message is a stream error of type
+ * H3_MESSAGE_ERROR.  Reset the stream and make reads fail, so that the user
+ * does not take the message for a complete one.
+ */
+static void
+stream_malformed_message (struct lsquic_stream *stream)
+{
+    stream->sm_bflags &= ~SMBF_VERIFY_CL;
+    stream->sm_hq_filter.hqfi_flags |= HQFI_FLAG_ERROR|HQFI_FLAG_MALFORMED;
+    lsquic_stream_maybe_reset(stream, HEC_MESSAGE_ERROR, 0);
+}
+
+
 static void
 verify_cl_on_fin (struct lsquic_stream *stream)
 {
-    struct lsquic_conn *lconn;
-
     /* HTTP/3 permits some responses that never have content to carry a
      * non-zero Content-Length.  This stream layer does not track those
      * response semantics, so tighten the zero-payload check only for
@@ -1520,11 +1531,10 @@ verify_cl_on_fin (struct lsquic_stream *stream)
     if ((stream->sm_data_in != 0 || (stream->sm_bflags & SMBF_SERVER))
                                     && stream->sm_cont_len != stream->sm_data_in)
     {
-        lconn = stream->conn_pub->lconn;
-        lconn->cn_if->ci_abort_error(lconn, 1, HEC_MESSAGE_ERROR,
-            "number of bytes in DATA frames of stream %"PRIu64" is %llu, "
-            "while content-length specified of %llu", stream->id,
-            stream->sm_data_in, stream->sm_cont_len);
+        LSQ_INFO("number of bytes in DATA frames is %llu, while "
+            "content-length specified of %llu", stream->sm_data_in,
+            stream->sm_cont_len);
+        stream_malformed_message(stream);
     }
 }
 
@@ -1708,6 +1718,12 @@ stream_readf (struct lsquic_stream *stream,
 
     if (total_nread)
         return total_nread;
+    else if (stream->sm_sfi
+                && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_MALFORMED))
+    {
+        errno = EBADMSG;
+        return -1;
+    }
     else if (stream->stream_flags & STREAM_FIN_REACHED)
         return 0;
     else
@@ -1738,6 +1754,12 @@ lsquic_stream_readf (struct lsquic_stream *stream,
     if (stream->stream_flags & STREAM_U_READ_DONE)
     {
         errno = EBADF;
+        return -1;
+    }
+    if (stream->sm_sfi
+                && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_MALFORMED))
+    {
+        errno = EBADMSG;
         return -1;
     }
     if (stream->stream_flags & STREAM_FIN_REACHED)
@@ -4939,17 +4961,12 @@ static void
 verify_cl_on_new_data_frame (struct lsquic_stream *stream,
                                                     struct hq_filter *filter)
 {
-    struct lsquic_conn *lconn;
-
     stream->sm_data_in += filter->hqfi_left;
     if (stream->sm_data_in > stream->sm_cont_len)
     {
-        lconn = stream->conn_pub->lconn;
-        filter->hqfi_flags |= HQFI_FLAG_ERROR;
-        stream->sm_bflags &= ~SMBF_VERIFY_CL;
-        lconn->cn_if->ci_abort_error(lconn, 1, HEC_MESSAGE_ERROR,
-            "number of bytes in DATA frames of stream %"PRIu64" exceeds "
-            "content-length limit of %llu", stream->id, stream->sm_cont_len);
+        LSQ_INFO("number of bytes in DATA frames exceeds content-length "
+            "limit of %llu", stream->sm_cont_len);
+        stream_malformed_message(stream);
     }
 }
 
