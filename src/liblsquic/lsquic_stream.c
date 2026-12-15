@@ -4390,6 +4390,18 @@ lsquic_stream_set_max_send_off (lsquic_stream_t *stream, uint64_t offset)
 }
 
 
+int
+lsquic_stream_reset (struct lsquic_stream *stream, uint64_t error_code)
+{
+    if (stream->stream_flags & STREAM_U_READ_DONE
+                            && stream->stream_flags & STREAM_U_WRITE_DONE)
+        return -1;
+    stream->sm_ss_code = error_code;
+    lsquic_stream_maybe_reset(stream, error_code, 1);
+    return 0;
+}
+
+
 void
 lsquic_stream_maybe_reset (struct lsquic_stream *stream, uint64_t error_code,
                            int do_close)

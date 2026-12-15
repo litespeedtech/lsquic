@@ -1861,6 +1861,16 @@ for both reading and writing,
     :param stream: Stream to close.
     :return: 0 on success or -1 on failure.
 
+.. function:: int lsquic_stream_reset (lsquic_stream_t *stream, uint64_t error_code)
+
+    :param stream: Stream to reset.
+    :param error_code: Application error code.
+    :return: 0 on success, -1 if the stream is already closed.
+
+    Abort the stream.  RESET_STREAM is sent with ``error_code``.
+    STOP_SENDING with the same code is sent if the peer can still write.
+    The stream is then closed.  Data written but not yet sent is discarded.
+
 Sending HTTP Headers
 --------------------
 

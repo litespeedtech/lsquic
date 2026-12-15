@@ -3211,6 +3211,39 @@ test_request_content_length_without_data (void)
 
 
 static void
+test_stream_reset_with_error_code (void)
+{
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+
+    init_test_ctl_settings(&g_ctl_settings);
+
+    stream_ctor_flags |= SCF_IETF;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
+    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    tobjs.lconn.cn_flags |= LSCONN_SERVER;
+
+    stream = new_stream(&tobjs, 0, 0x1000);
+
+    assert(0 == lsquic_stream_reset(stream, HEC_MESSAGE_ERROR));
+    /* RESET_STREAM and STOP_SENDING are scheduled with the given code: */
+    assert(stream->sm_qflags & SMQF_SEND_RST);
+    assert(stream->error_code == HEC_MESSAGE_ERROR);
+    assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
+    assert(stream->sm_ss_code == HEC_MESSAGE_ERROR);
+    /* The stream is closed: */
+    assert(stream->stream_flags & STREAM_U_READ_DONE);
+    assert(stream->stream_flags & STREAM_U_WRITE_DONE);
+    assert(-1 == lsquic_stream_reset(stream, HEC_MESSAGE_ERROR));
+
+    lsquic_stream_destroy(stream);
+    deinit_test_objs(&tobjs);
+
+    stream_ctor_flags &= ~SCF_IETF;
+}
+
+
+static void
 test_content_length_max_value_ignores_stale_errno (void)
 {
     struct lsxpack_header hdrs[] = {
@@ -3386,6 +3419,7 @@ main (int argc, char **argv)
             test_invalid_content_length_syntax_is_rejected();
             test_content_length_overrun_blocks_payload_delivery();
             test_request_content_length_without_data();
+            test_stream_reset_with_error_code();
             test_blocked_headers_leave_next_headers_unread();
             test_blocked_hset_stops_before_next_frame();
             test_blocked_trailers();
@@ -3425,6 +3459,7 @@ main (int argc, char **argv)
         test_invalid_content_length_syntax_is_rejected();
         test_content_length_overrun_blocks_payload_delivery();
         test_request_content_length_without_data();
+        test_stream_reset_with_error_code();
         test_blocked_headers_leave_next_headers_unread();
         test_blocked_hset_stops_before_next_frame();
         test_blocked_trailers();
