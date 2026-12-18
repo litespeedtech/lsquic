@@ -5678,11 +5678,26 @@ process_crypto_frame_server (struct ietf_full_conn *conn,
     parsed_len = conn->ifc_conn.cn_pf->pf_parse_crypto_frame(p, len,
                                                                 &stream_frame);
     if (parsed_len < 0)
+    {
+        ABORT_QUIETLY(0, TEC_FRAME_ENCODING_ERROR,
+                                            "cannot decode CRYPTO frame");
         return 0;
+    }
 
     enc_level = lsquic_packet_in_enc_level(packet_in);
     EV_LOG_CRYPTO_FRAME_IN(LSQUIC_LOG_CONN_ID, &stream_frame, enc_level);
     LSQ_DEBUG("Got CRYPTO frame for enc level #%u", enc_level);
+    /* A client sends no TLS message after its Finished: QUIC has no
+     * post-handshake client authentication (RFC 9001 Section 4.4) and
+     * forbids KeyUpdate (Section 6).  TLS treats such a message as
+     * unexpected_message.
+     */
+    if (enc_level == ENC_LEV_APP && DF_SIZE(&stream_frame) > 0)
+    {
+        ABORT_QUIETLY(0, 0x100 + 10 /* unexpected_message */,
+            "client sent a TLS message in a 1-RTT CRYPTO frame");
+        return 0;
+    }
     if (!(conn->ifc_flags & IFC_PROC_CRYPTO))
     {
         LSQ_DEBUG("discard %d-byte CRYPTO frame: handshake has been confirmed",
@@ -5702,7 +5717,10 @@ process_crypto_frame_server (struct ietf_full_conn *conn,
                     stream_frame.data_frame.df_data,
                     stream_frame.data_frame.df_size))
     {
-        LSQ_DEBUG("feeding CRYPTO frame to enc session failed");
+        /* Set the error here: parse_regular_packet() treats a handler that
+         * fails without one as a frame it could not parse.
+         */
+        ABORT_ERROR("feeding CRYPTO frame to enc session failed");
         return 0;
     }
 
@@ -5740,7 +5758,7 @@ process_crypto_frame_client (struct ietf_full_conn *conn,
     stream_frame = lsquic_malo_get(conn->ifc_pub.mm->malo.stream_frame);
     if (!stream_frame)
     {
-        LSQ_WARN("could not allocate stream frame: %s", strerror(errno));
+        ABORT_WARN("could not allocate stream frame: %s", strerror(errno));
         return 0;
     }
 
@@ -5834,7 +5852,7 @@ process_stream_frame (struct ietf_full_conn *conn,
     stream_frame = lsquic_malo_get(conn->ifc_pub.mm->malo.stream_frame);
     if (!stream_frame)
     {
-        LSQ_WARN("could not allocate stream frame: %s", strerror(errno));
+        ABORT_WARN("could not allocate stream frame: %s", strerror(errno));
         return 0;
     }
 
@@ -7107,7 +7125,15 @@ parse_regular_packet (struct ietf_full_conn *conn,
                 p += len;
             else
             {
-                ABORT_ERROR("Error parsing frame");
+                /* A frame handler that failed without choosing an error
+                 * could not parse its frame: RFC 9000 Section 12.4 makes a
+                 * malformed frame a FRAME_ENCODING_ERROR.
+                 */
+                if (!(conn->ifc_flags & IFC_ERROR))
+                    ABORT_QUIETLY(0, TEC_FRAME_ENCODING_ERROR,
+                                                    "cannot parse frame");
+                else
+                    ABORT_ERROR("Error parsing frame");
                 break;
             }
         }

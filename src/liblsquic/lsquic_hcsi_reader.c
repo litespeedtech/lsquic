@@ -143,6 +143,19 @@ lsquic_hcsi_reader_feed (struct hcsi_reader *reader, const void *buf,
                 switch (reader->hr_frame_type)
                 {
                 case HQFT_GOAWAY:
+                    if ((reader->hr_flag & HR_FLAG_RCVD_GOAWAY)
+                        && reader->hr_u.vint_state.val > reader->hr_last_goaway)
+                    {
+                        reader->hr_conn->cn_if->ci_abort_error(reader->hr_conn,
+                            1, HEC_ID_ERROR, "GOAWAY value %"PRIu64" is "
+                            "larger than the previous one, %"PRIu64,
+                            reader->hr_u.vint_state.val,
+                            reader->hr_last_goaway);
+                        reader->hr_state = HR_ERROR;
+                        return -1;
+                    }
+                    reader->hr_flag |= HR_FLAG_RCVD_GOAWAY;
+                    reader->hr_last_goaway = reader->hr_u.vint_state.val;
                     reader->hr_cb->on_goaway(reader->hr_ctx,
                                                 reader->hr_u.vint_state.val);
                     break;

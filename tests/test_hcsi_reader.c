@@ -28,6 +28,10 @@ struct test
 
     int             retval;
     char            output[0x1000];
+    /* With retval -1: the error passed to ci_abort_error, or 0 when the
+     * reader reports the error through on_frame_error instead.
+     */
+    unsigned        abort_code;
 };
 
 
@@ -44,6 +48,7 @@ static const struct test tests[] =
         6,
         0,
         "on_cancel_push: 1193029\n",
+        0,
     },
 
     {
@@ -57,6 +62,7 @@ static const struct test tests[] =
         4,
         0,
         "on_max_push_id: 291\n",
+        0,
     },
 
     {
@@ -69,6 +75,7 @@ static const struct test tests[] =
         2,
         0,
         "have SETTINGS frame\n",
+        0,
     },
 
     {   /* Frame contents do not match frame length */
@@ -82,6 +89,7 @@ static const struct test tests[] =
         4,
         -1,
         "",
+        HEC_FRAME_ERROR,
     },
 
     {   /* A required varint is missing */
@@ -94,6 +102,7 @@ static const struct test tests[] =
         2,
         -1,
         "",
+        HEC_FRAME_ERROR,
     },
 
     {   /* Incomplete push ID at the end of the frame and input */
@@ -107,6 +116,7 @@ static const struct test tests[] =
         3,
         -1,
         "",
+        HEC_FRAME_ERROR,
     },
 
     {   /* A SETTINGS identifier needs a value in the same frame */
@@ -120,6 +130,7 @@ static const struct test tests[] =
         3,
         -1,
         "",
+        HEC_FRAME_ERROR,
     },
 
     {
@@ -139,6 +150,7 @@ static const struct test tests[] =
         "on_setting: 0x1235=0x0\n"
         "have SETTINGS frame\n"
         ,
+        0,
     },
 
     {
@@ -158,6 +170,7 @@ static const struct test tests[] =
         "on_priority_update: stream=0x1234, [ABCDE]\n"
         "on_max_push_id: 291\n"
         ,
+        0,
     },
 
     {
@@ -173,6 +186,7 @@ static const struct test tests[] =
         0,
         "on_priority_update: push=0x8, [PQRST]\n"
         ,
+        0,
     },
 
     {
@@ -190,6 +204,7 @@ static const struct test tests[] =
         26,
         0,
         "",
+        0,
     },
 
     {
@@ -216,6 +231,60 @@ static const struct test tests[] =
         57,
         0,
         "on_max_push_id: 291\n",
+        0,
+    },
+
+    {   /* SETTINGS frame ends in the middle of a parameter */
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            HQFT_SETTINGS,
+            0x01,
+            0x01,
+        },
+        3,
+        -1,
+        "",
+        HEC_FRAME_ERROR,
+    },
+
+    {   /* GOAWAY may stay or go down */
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            HQFT_GOAWAY,
+            0x01,
+            0x04,
+            HQFT_GOAWAY,
+            0x01,
+            0x04,
+            HQFT_GOAWAY,
+            0x01,
+            0x00,
+        },
+        9,
+        0,
+        "on_goaway: 4\n"
+        "on_goaway: 4\n"
+        "on_goaway: 0\n",
+        0,
+    },
+
+    {   /* ... but not go up */
+        __LINE__,
+        TEST_NO_FLAGS,
+        {
+            HQFT_GOAWAY,
+            0x01,
+            0x00,
+            HQFT_GOAWAY,
+            0x01,
+            0x04,
+        },
+        6,
+        -1,
+        "on_goaway: 0\n",
+        HEC_ID_ERROR,
     },
 
     /* PRIORITY_UPDATE frame length is smaller than its element ID */
@@ -233,6 +302,7 @@ static const struct test tests[] =
         11,
         -1,
         "",
+        HEC_FRAME_ERROR,
     },
 
     /* Zero-length PRIORITY_UPDATE frame at the end of input */
@@ -246,6 +316,7 @@ static const struct test tests[] =
         5,
         -1,
         "",
+        HEC_FRAME_ERROR,
     },
 
     /* 8-byte element ID in a 1-byte PRIORITY_UPDATE: GOAWAY must not be
@@ -265,6 +336,7 @@ static const struct test tests[] =
         9,
         -1,
         "",
+        HEC_FRAME_ERROR,
     },
 
 };
@@ -336,11 +408,14 @@ static const struct hcsi_callbacks callbacks =
 };
 
 
+static unsigned s_abort_code;
+
 static void
 abort_error (struct lsquic_conn *conn, int is_app, unsigned error_code,
                                                     const char *format, ...)
 {
-    assert(is_app && error_code == HEC_FRAME_ERROR);
+    assert(is_app);
+    s_abort_code = error_code;
 }
 
 
@@ -366,6 +441,7 @@ run_test (const struct test *test)
         out_f = open_memstream(&output, &out_sz);
         lsquic_hcsi_reader_init(&reader, &lconn, &callbacks, out_f);
         reader.hr_flag |= HR_FLAG_RCVD_SETTING;
+        s_abort_code = 0;
 
         p = test->input;
         do
@@ -381,6 +457,8 @@ run_test (const struct test *test)
         while (p < test->input + test->input_sz);
 
         assert(s == test->retval);
+        if (test->retval != 0)
+            assert(s_abort_code == test->abort_code);
 
         fclose(out_f);
         if (test->retval == 0 && read_sz < test->input_sz
