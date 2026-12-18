@@ -128,10 +128,6 @@ struct ietf_mini_conn
  " constant during the life of the connection.
  */
 #define IMICO_MAX_BUFFERED_CRYPTO (6u * 1024u)
-/* How far past the read offset a CRYPTO frame may end; the full connection
- * buffers 16 KB per level.
- */
-#define IMICO_MAX_CRYPTO_AHEAD (16u * 1024u)
 
 struct lsquic_conn *
 lsquic_mini_conn_ietf_new (struct lsquic_engine_public *,

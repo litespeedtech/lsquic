@@ -1102,16 +1102,18 @@ imico_stash_stream_frame (struct ietf_mini_conn *conn,
     if (conn->imc_n_crypto_frames >=
                               conn->imc_enpub->enp_settings.es_max_crypto_stash)
     {
-        LSQ_INFO("cannot stash more CRYPTO frames, at %hhu already, while max "
-            "is %hhu", conn->imc_n_crypto_frames,
+        ietf_mini_conn_ci_abort_error(&conn->imc_conn, 0,
+            TEC_CRYPTO_BUFFER_EXCEEDED, "cannot stash more CRYPTO frames, "
+            "at %hhu already, while max is %hhu", conn->imc_n_crypto_frames,
             conn->imc_enpub->enp_settings.es_max_crypto_stash);
         return -1;
     }
 
     if (conn->imc_crypto_frames_sz + DF_SIZE(frame) > IMICO_MAX_BUFFERED_CRYPTO)
     {
-        LSQ_INFO("cannot stash more than %u bytes of CRYPTO frames",
-            IMICO_MAX_BUFFERED_CRYPTO);
+        ietf_mini_conn_ci_abort_error(&conn->imc_conn, 0,
+            TEC_CRYPTO_BUFFER_EXCEEDED, "cannot stash more than %u bytes of "
+            "CRYPTO frames", IMICO_MAX_BUFFERED_CRYPTO);
         return -1;
     }
 
@@ -1155,20 +1157,6 @@ imico_process_crypto_frame (IMICO_PROC_FRAME_ARGS)
         LSQ_DEBUG("Got CRYPTO frame for enc level #%u", enc_level);
     else if (conn->imc_streams[enc_level].mcs_read_off < DF_OFF(&stream_frame))
     {
-        /* CRYPTO data is outside flow control; RFC 9000 Section 7.5 lets an
-         * endpoint limit what it holds ahead of the read offset, and the
-         * error for exceeding that is CRYPTO_BUFFER_EXCEEDED.
-         */
-        if (DF_END(&stream_frame) - conn->imc_streams[enc_level].mcs_read_off
-                                                > IMICO_MAX_CRYPTO_AHEAD)
-        {
-            ietf_mini_conn_ci_abort_error(&conn->imc_conn, 0,
-                TEC_CRYPTO_BUFFER_EXCEEDED, "CRYPTO frame on level #%u ends "
-                "%"PRIu64" bytes past the read offset", enc_level,
-                DF_END(&stream_frame)
-                                - conn->imc_streams[enc_level].mcs_read_off);
-            return 0;
-        }
         LSQ_DEBUG("Can't read CRYPTO frame on enc level #%u at offset %"PRIu64
             " yet -- stash", enc_level, DF_OFF(&stream_frame));
         if (0 == imico_stash_stream_frame(conn, enc_level, packet_in,

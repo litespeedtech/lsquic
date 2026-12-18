@@ -40,12 +40,6 @@ struct hcsi_reader
         HR_FLAG_RCVD_SETTING = 1,
         HR_FLAG_RCVD_GOAWAY  = 2,
     }                               hr_flag:8;
-    /* Identifiers seen in the SETTINGS frame: a repeated one is an error
-     * (RFC 9114 Section 7.2.4).
-     */
-#define HR_MAX_SETTINGS 64
-    unsigned                        hr_n_settings;
-    uint64_t                        hr_setting_ids[HR_MAX_SETTINGS];
     /* The last GOAWAY value: a peer MUST NOT increase it (Section 5.2). */
     uint64_t                        hr_last_goaway;
     unsigned                        hr_nread;  /* Buffered priority bytes */
