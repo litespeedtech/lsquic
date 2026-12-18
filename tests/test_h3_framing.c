@@ -503,13 +503,13 @@ test_process_hset_header (void *hset_p, struct lsxpack_header *xhdr)
     if (xhdr)
     {
         if (s_test_hset_header_error)
-            return 1;
+            return s_test_hset_header_error;
         ++hset->count;
     }
     else
     {
         if (s_test_hset_finalize_error)
-            return 1;
+            return s_test_hset_finalize_error;
         hset->finalized = 1;
     }
 
@@ -2261,7 +2261,8 @@ test_blocked_trailers_with_late_fin (void)
 
 enum header_completion_error
 {
-    HCE_FINALIZE,
+    HCE_FINALIZE_STREAM_ERR,
+    HCE_FINALIZE_CONN_ERR,
     HCE_DELIVERY,
     HCE_DECODER_WRITE,
 };
@@ -2293,8 +2294,11 @@ test_header_completion_error (enum header_completion_error error, int fin)
 
     switch (error)
     {
-    case HCE_FINALIZE:
+    case HCE_FINALIZE_STREAM_ERR:
         s_test_hset_finalize_error = 1;
+        break;
+    case HCE_FINALIZE_CONN_ERR:
+        s_test_hset_finalize_error = -1;
         break;
     case HCE_DELIVERY:
         /* Force lsquic_stream_uh_in() to reject the completed set. */
@@ -2315,7 +2319,7 @@ test_header_completion_error (enum header_completion_error error, int fin)
     frame = new_frame_in_ext(&tobjs, 3, 2, fin, input + 3);
     assert(0 == lsquic_stream_frame_in(stream, frame));
     assert(lsquic_stream_readable(stream));
-    if (error == HCE_FINALIZE)
+    if (error == HCE_FINALIZE_CONN_ERR)
     {
         assert(s_abort_error.count == 1);
         assert(s_abort_error.is_app == 1);
@@ -2327,8 +2331,20 @@ test_header_completion_error (enum header_completion_error error, int fin)
     assert(stream->sm_hq_filter.hqfi_left == 0);
     assert(stream->sm_hq_filter.hqfi_state == HQFI_STATE_FRAME_HEADER_BEGIN);
     assert(stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
-    assert(stream->sm_qflags & SMQF_ABORT_CONN);
-    assert(TAILQ_FIRST(&tobjs.conn_pub.service_streams) == stream);
+    if (error == HCE_FINALIZE_STREAM_ERR)
+    {
+        assert(stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_MALFORMED);
+        assert(!(stream->sm_qflags & SMQF_ABORT_CONN));
+        assert(stream->sm_qflags & SMQF_SEND_RST);
+        assert(stream->error_code == HEC_MESSAGE_ERROR);
+        assert(!!(stream->sm_qflags & SMQF_SEND_STOP_SENDING) == !fin);
+        assert(stream->sm_ss_code == HEC_MESSAGE_ERROR);
+    }
+    else
+    {
+        assert(stream->sm_qflags & SMQF_ABORT_CONN);
+        assert(TAILQ_FIRST(&tobjs.conn_pub.service_streams) == stream);
+    }
     assert(!(stream->sm_qflags & SMQF_QPACK_DEC));
     assert(!stream->sm_hblock_ctx);
     assert(TAILQ_EMPTY(&tobjs.qdh.qdh_decoder.qpd_hbrcs));
@@ -2364,7 +2380,8 @@ test_header_completion_errors (void)
 
     for (fin = 0; fin <= 1; ++fin)
     {
-        test_header_completion_error(HCE_FINALIZE, fin);
+        test_header_completion_error(HCE_FINALIZE_STREAM_ERR, fin);
+        test_header_completion_error(HCE_FINALIZE_CONN_ERR, fin);
         test_header_completion_error(HCE_DELIVERY, fin);
         test_header_completion_error(HCE_DECODER_WRITE, fin);
     }
@@ -3009,12 +3026,17 @@ expect_header_block_result (struct lsxpack_header *hdrs, unsigned count,
     if (expect_abort)
     {
         assert(lsquic_stream_readable(recv_stream));
-        assert(s_abort_error.count == 1);
-        assert(s_abort_error.is_app == 1);
-        assert(s_abort_error.error_code == HEC_MESSAGE_ERROR);
+        assert(s_abort_error.count == 0);
+        assert(recv_stream->sm_qflags & SMQF_SEND_RST);
+        assert(recv_stream->error_code == HEC_MESSAGE_ERROR);
+        assert(recv_stream->sm_qflags & SMQF_SEND_STOP_SENDING);
+        assert(recv_stream->sm_ss_code == HEC_MESSAGE_ERROR);
 
+        errno = 0;
         hset = lsquic_stream_get_hset(recv_stream);
         assert(hset == NULL);
+        assert(errno == EBADMSG);
+        assert_initial_header_error(recv_stream);
     }
     else
     {
@@ -3210,34 +3232,83 @@ test_request_content_length_without_data (void)
 }
 
 
+/* Verify that a malformed HTTP/3 message reported by the header set
+ * interface (including the built-in HTTP/1.x converter) is handled as a
+ * stream error with H3_MESSAGE_ERROR (RFC 9114 Section 4.1.2) rather than
+ * aborting the connection, and sends STOP_SENDING with H3_MESSAGE_ERROR
+ * only if the peer has not yet sent FIN.
+ */
 static void
-test_stream_reset_with_error_code (void)
+test_malformed_h3_headers_stream_error (int with_fin)
 {
-    struct test_objs tobjs;
-    struct lsquic_stream *stream;
+    struct test_objs sender, receiver;
+    struct lsquic_stream *send_stream, *recv_stream;
+    struct stream_frame *frame;
+    size_t nw;
+    int fin, s;
+    unsigned char buf[0x1000];
+    /* Missing mandatory :path pseudo-header -> http1x_if returns +1 */
+    struct lsxpack_header req_hdrs_arr[] = {
+        { XHDR(":method", "GET") },
+        { XHDR(":scheme", "https") },
+        { XHDR(":authority", "example.com") },
+    };
+    struct lsquic_http_headers req_hdrs = {
+        .count = sizeof(req_hdrs_arr) / sizeof(req_hdrs_arr[0]),
+        .headers = req_hdrs_arr,
+    };
 
     init_test_ctl_settings(&g_ctl_settings);
+    g_ctl_settings.tcs_schedule_stream_packets_immediately = 1;
 
     stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
-    tobjs.lconn.cn_flags |= LSCONN_SERVER;
 
-    stream = new_stream(&tobjs, 0, 0x1000);
+    init_test_objs(&sender, 0x1000, 0x2000, 1252);
+    sender.ctor_flags |= SCF_HTTP|SCF_IETF;
+    send_stream = new_stream(&sender, 0, 0x1000);
+    s = lsquic_stream_send_headers(send_stream, &req_hdrs, 0);
+    assert(0 == s);
+    lsquic_stream_flush(send_stream);
 
-    assert(0 == lsquic_stream_reset(stream, HEC_MESSAGE_ERROR));
-    /* RESET_STREAM and STOP_SENDING are scheduled with the given code: */
-    assert(stream->sm_qflags & SMQF_SEND_RST);
-    assert(stream->error_code == HEC_MESSAGE_ERROR);
-    assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
-    assert(stream->sm_ss_code == HEC_MESSAGE_ERROR);
-    /* The stream is closed: */
-    assert(stream->stream_flags & STREAM_U_READ_DONE);
-    assert(stream->stream_flags & STREAM_U_WRITE_DONE);
-    assert(-1 == lsquic_stream_reset(stream, HEC_MESSAGE_ERROR));
+    nw = read_from_scheduled_packets(&sender.send_ctl, 0, buf, sizeof(buf),
+                                                                    0, &fin, 0);
+    assert(nw > 0);
 
-    lsquic_stream_destroy(stream);
-    deinit_test_objs(&tobjs);
+    init_test_objs(&receiver, 0x1000, 0x2000, 1252);
+    receiver.ctor_flags |= SCF_HTTP|SCF_IETF;
+    receiver.lconn.cn_flags |= LSCONN_SERVER;
+    lsquic_qdh_cleanup(&receiver.qdh);
+    receiver.eng_pub.enp_hsi_if = lsquic_http1x_if;
+    receiver.eng_pub.enp_hsi_ctx = NULL;
+    lsquic_qdh_init(&receiver.qdh, &receiver.lconn, 1, &receiver.eng_pub, 0, 0);
+    receiver.conn_pub.u.ietf.qdh = &receiver.qdh;
+    recv_stream = new_stream(&receiver, 0, 0x1000);
+
+    frame = new_frame_in_ext(&receiver, 0, nw, with_fin, buf);
+    s = lsquic_stream_frame_in(recv_stream, frame);
+    assert(0 == s);
+
+    assert(lsquic_stream_readable(recv_stream));
+    assert(s_abort_error.count == 0);
+    assert(!(recv_stream->sm_qflags & SMQF_ABORT_CONN));
+    assert(recv_stream->sm_qflags & SMQF_SEND_RST);
+    assert(recv_stream->error_code == HEC_MESSAGE_ERROR);
+    assert(!!(recv_stream->sm_qflags & SMQF_SEND_STOP_SENDING) == !with_fin);
+    assert(recv_stream->sm_ss_code == HEC_MESSAGE_ERROR);
+    assert_initial_header_error(recv_stream);
+
+    /* Closing after STOP_SENDING has already been sent must not resend it. */
+    if (!with_fin)
+    {
+        lsquic_stream_ss_frame_sent(recv_stream);
+        lsquic_stream_close(recv_stream);
+        assert(!(recv_stream->sm_qflags & SMQF_SEND_STOP_SENDING));
+    }
+
+    lsquic_stream_destroy(recv_stream);
+    deinit_test_objs(&receiver);
+    lsquic_stream_destroy(send_stream);
+    deinit_test_objs(&sender);
 
     stream_ctor_flags &= ~SCF_IETF;
 }
@@ -3275,7 +3346,7 @@ test_content_length_overflow_is_rejected (void)
 
 
 static void
-test_header_processing_error_stays_message_error (void)
+test_header_processing_error_stays_message_error (int header_err)
 {
     struct test_objs sender, receiver;
     struct lsquic_stream *send_stream, *recv_stream;
@@ -3316,15 +3387,27 @@ test_header_processing_error_stays_message_error (void)
     use_test_hset_if(&receiver);
     recv_stream = new_stream(&receiver, 0, 0x1000);
 
-    s_test_hset_header_error = 1;
+    s_test_hset_header_error = header_err;
     frame = new_frame_in_ext(&receiver, 0, nw, fin, buf);
     s = lsquic_stream_frame_in(recv_stream, frame);
     assert(0 == s);
 
     assert(lsquic_stream_readable(recv_stream));
-    assert(s_abort_error.count == 1);
-    assert(s_abort_error.is_app == 1);
-    assert(s_abort_error.error_code == HEC_MESSAGE_ERROR);
+    if (header_err > 0)
+    {
+        assert(s_abort_error.count == 0);
+        assert(recv_stream->sm_qflags & SMQF_SEND_RST);
+        assert(recv_stream->error_code == HEC_MESSAGE_ERROR);
+        assert(recv_stream->sm_qflags & SMQF_SEND_STOP_SENDING);
+        assert(recv_stream->sm_ss_code == HEC_MESSAGE_ERROR);
+        assert_initial_header_error(recv_stream);
+    }
+    else
+    {
+        assert(s_abort_error.count == 1);
+        assert(s_abort_error.is_app == 1);
+        assert(s_abort_error.error_code == HEC_MESSAGE_ERROR);
+    }
     s_test_hset_header_error = 0;
 
     lsquic_stream_destroy(recv_stream);
@@ -3419,7 +3502,8 @@ main (int argc, char **argv)
             test_invalid_content_length_syntax_is_rejected();
             test_content_length_overrun_blocks_payload_delivery();
             test_request_content_length_without_data();
-            test_stream_reset_with_error_code();
+            test_malformed_h3_headers_stream_error(0);
+            test_malformed_h3_headers_stream_error(1);
             test_blocked_headers_leave_next_headers_unread();
             test_blocked_hset_stops_before_next_frame();
             test_blocked_trailers();
@@ -3430,7 +3514,8 @@ main (int argc, char **argv)
             test_data_waits_for_hset_claim();
             test_content_length_max_value_ignores_stale_errno();
             test_content_length_overflow_is_rejected();
-            test_header_processing_error_stays_message_error();
+            test_header_processing_error_stays_message_error(1);
+            test_header_processing_error_stays_message_error(-1);
             break;
         default:
             fprintf(stderr, "Unknown test subset: %d\n", test_subset);
@@ -3459,7 +3544,8 @@ main (int argc, char **argv)
         test_invalid_content_length_syntax_is_rejected();
         test_content_length_overrun_blocks_payload_delivery();
         test_request_content_length_without_data();
-        test_stream_reset_with_error_code();
+        test_malformed_h3_headers_stream_error(0);
+        test_malformed_h3_headers_stream_error(1);
         test_blocked_headers_leave_next_headers_unread();
         test_blocked_hset_stops_before_next_frame();
         test_blocked_trailers();
@@ -3468,7 +3554,8 @@ main (int argc, char **argv)
         test_qpack_error_prevents_resume();
         test_content_length_max_value_ignores_stale_errno();
         test_content_length_overflow_is_rejected();
-        test_header_processing_error_stays_message_error();
+        test_header_processing_error_stays_message_error(1);
+        test_header_processing_error_stays_message_error(-1);
     }
 
     return 0;

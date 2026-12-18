@@ -106,7 +106,7 @@ struct hq_filter
 #define hqfi_type hqfi_vint2_state.vr2s_one
     struct varint_read_state    hqfi_vint1_state;
     enum {
-        HQFI_FLAG_UNUSED_0      = 1 << 0,
+        HQFI_FLAG_MALFORMED     = 1 << 0,   /* Message is malformed */
         HQFI_FLAG_ERROR         = 1 << 1,
         HQFI_FLAG_BEGIN         = 1 << 2,
         HQFI_FLAG_BLOCKED       = 1 << 3,
@@ -513,6 +513,9 @@ lsquic_stream_stream_frame_sent (lsquic_stream_t *);
 
 void
 lsquic_stream_maybe_reset (struct lsquic_stream *, uint64_t error_code, int);
+
+void
+lsquic_stream_h3_message_error (struct lsquic_stream *);
 
 void
 lsquic_stream_drain_read (struct lsquic_stream *);

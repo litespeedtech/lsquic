@@ -54,6 +54,7 @@ struct header_ctx
     enum ppc_flags           ppc_flags;
     struct lsquic_ext_http_prio ehp;
     struct cont_len          cont_len;
+    unsigned                 stream_err;
 };
 
 
@@ -572,7 +573,10 @@ qdh_maybe_set_user_agent (struct qpack_dec_hdl *qdh,
 
 
 /* Intercept header errors so that upper-layer errors do not get
- * misinterpreted as QPACK errors.
+ * misinterpreted as QPACK errors.  Per lsquic_hset_if.hsi_process_header():
+ * a positive return value indicates a header error (stream error of type
+ * H3_MESSAGE_ERROR, RFC 9114 Section 4.1.2); a negative return value aborts
+ * the connection.
  */
 static int
 qdh_hsi_process_wrapper (struct qpack_dec_hdl *qdh, void *hset,
@@ -581,7 +585,7 @@ qdh_hsi_process_wrapper (struct qpack_dec_hdl *qdh, void *hset,
     int retval;
 
     retval = qdh->qdh_enpub->enp_hsi_if->hsi_process_header(hset, xhdr);
-    if (0 != retval)
+    if (retval < 0)
         QDH_ABORT_CONN_ONCE(qdh, 1, HEC_MESSAGE_ERROR,
                                             "error processing headers");
 
@@ -595,6 +599,7 @@ qdh_process_header (void *stream_p, struct lsxpack_header *xhdr)
     struct lsquic_stream *const stream = stream_p;
     union hblock_ctx *const u = stream->sm_hblock_ctx;
     struct qpack_dec_hdl *const qdh = u->ctx.qdh;
+    int retval;
 
     if (is_content_length(xhdr))
     {
@@ -603,8 +608,9 @@ qdh_process_header (void *stream_p, struct lsxpack_header *xhdr)
                                                             xhdr->val_len);
         if (u->ctx.cont_len.has < 0)
         {
-            QDH_ABORT_CONN_ONCE(qdh, 1,
-                HEC_MESSAGE_ERROR, "invalid or ambiguous content-length");
+            LSQ_INFO("stream %"PRIu64": invalid or ambiguous content-length",
+                                                                    stream->id);
+            u->ctx.stream_err = HEC_MESSAGE_ERROR;
             return 1;
         }
         if (u->ctx.cont_len.has > 0)
@@ -631,7 +637,10 @@ qdh_process_header (void *stream_p, struct lsxpack_header *xhdr)
     else if ((qdh->qdh_flags & QDH_SAVE_UA) && !qdh->qdh_ua)
         qdh_maybe_set_user_agent(qdh, xhdr, &qdh->qdh_ua);
 
-    return qdh_hsi_process_wrapper(qdh, u->ctx.hset, xhdr);
+    retval = qdh_hsi_process_wrapper(qdh, u->ctx.hset, xhdr);
+    if (retval > 0)
+        u->ctx.stream_err = HEC_MESSAGE_ERROR;
+    return retval;
 }
 
 
@@ -666,6 +675,7 @@ qdh_header_read_results (struct qpack_dec_hdl *qdh,
     const struct lsqpack_dec_err *qerr;
     struct uncompressed_headers *uh;
     void *hset;
+    int s;
 
     if (rhs == LQRHS_DONE)
     {
@@ -694,11 +704,24 @@ qdh_header_read_results (struct qpack_dec_hdl *qdh,
             uh->uh_exclusive = -1;
             if (qdh->qdh_enpub->enp_hsi_if == lsquic_http1x_if)
                 uh->uh_flags    |= UH_H1H;
-            if (0 != qdh_hsi_process_wrapper(qdh, hset, NULL))
+            s = qdh_hsi_process_wrapper(qdh, hset, NULL);
+            if (0 != s)
             {
-                LSQ_DEBUG("finishing hset failed");
+                LSQ_DEBUG("finishing hset failed: %d", s);
                 free(uh);
                 qdh->qdh_enpub->enp_hsi_if->hsi_discard_header_set(hset);
+                if (s > 0)
+                {
+                    if (dec_buf_sz
+                        && 0 != qdh_write_decoder(qdh, dec_buf, dec_buf_sz))
+                        return LQRHS_ERROR;
+                    if (qdh->qdh_dec_sm_out
+                        && (dec_buf_sz
+                            || lsqpack_dec_ici_pending(&qdh->qdh_decoder)))
+                        lsquic_stream_wantwrite(qdh->qdh_dec_sm_out, 1);
+                    stream->sm_qflags &= ~SMQF_QPACK_DEC;
+                    lsquic_stream_h3_message_error(stream);
+                }
                 return LQRHS_ERROR;
             }
             uh->uh_hset = hset;
@@ -727,12 +750,22 @@ qdh_header_read_results (struct qpack_dec_hdl *qdh,
     }
     else if (rhs == LQRHS_ERROR)
     {
-        qdh_maybe_destroy_hblock_ctx(qdh, stream);
-        qerr = lsqpack_dec_get_err_info(&qdh->qdh_decoder);
-        QDH_ABORT_CONN_ONCE(qdh, 1,
-            HEC_QPACK_DECOMPRESSION_FAILED, "QPACK decompression error; "
-            "stream %"PRIu64", offset %"PRIu64", line %d", qerr->stream_id,
-            qerr->off, qerr->line);
+        if (stream->sm_hblock_ctx && stream->sm_hblock_ctx->ctx.stream_err)
+        {
+            qdh_maybe_destroy_hblock_ctx(qdh, stream);
+            stream->sm_qflags &= ~SMQF_QPACK_DEC;
+            lsquic_qdh_cancel_stream_id(qdh, stream->id);
+            lsquic_stream_h3_message_error(stream);
+        }
+        else
+        {
+            qdh_maybe_destroy_hblock_ctx(qdh, stream);
+            qerr = lsqpack_dec_get_err_info(&qdh->qdh_decoder);
+            QDH_ABORT_CONN_ONCE(qdh, 1,
+                HEC_QPACK_DECOMPRESSION_FAILED, "QPACK decompression error; "
+                "stream %"PRIu64", offset %"PRIu64", line %d", qerr->stream_id,
+                qerr->off, qerr->line);
+        }
     }
 
     return rhs;
@@ -780,6 +813,7 @@ lsquic_qdh_header_in_begin (struct qpack_dec_hdl *qdh,
     u->ctx.qdh    = qdh;
     u->ctx.ppc_flags = 0;
     u->ctx.cont_len = (struct cont_len) { 0, 0, };
+    u->ctx.stream_err = 0;
     u->ctx.ehp       = (struct lsquic_ext_http_prio) {
                             .urgency     = LSQUIC_DEF_HTTP_URGENCY,
                             .incremental = LSQUIC_DEF_HTTP_INCREMENTAL,

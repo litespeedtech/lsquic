@@ -1874,20 +1874,6 @@ int lsquic_stream_shutdown(lsquic_stream_t *s, int how);
 int lsquic_stream_close(lsquic_stream_t *s);
 
 /**
- * Abort the stream with an application error code: send RESET_STREAM and,
- * for a stream the peer can still write, STOP_SENDING, both carrying
- * @param error_code, then close the stream.  An HTTP/3 server uses this to
- * reject a malformed request with H3_MESSAGE_ERROR (RFC 9114 Section 4.1.2).
- *
- * Data written but not yet sent is discarded.  Once the stream has sent its
- * FIN or a reset, only the read side is shut down.
- *
- * @return 0 on success, -1 if the stream is already closed.
- */
-int
-lsquic_stream_reset (lsquic_stream_t *s, uint64_t error_code);
-
-/**
  * Return true if peer has not ACKed all data written to the stream.  This
  * includes both packetized and buffered data.
  */
