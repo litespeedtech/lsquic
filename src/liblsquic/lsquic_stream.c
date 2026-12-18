@@ -5284,19 +5284,6 @@ hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame)
     if (stream->sm_hset_queue_is_full(stream))
         return 0;
 
-    if (hq_data_frame_is_truncated(stream))
-    {
-        /* [RFC 9114], Section 7.1 */
-        filter->hqfi_flags |= HQFI_FLAG_ERROR;
-        LSQ_INFO("FIN at offset %"PRIu64" truncates DATA frame: %"PRIu64
-            " bytes of payload are missing", stream->sm_fin_off,
-            filter->hqfi_left - (stream->sm_fin_off - stream->read_offset));
-        stream->conn_pub->lconn->cn_if->ci_abort_error(
-            stream->conn_pub->lconn, 1, HEC_FRAME_ERROR,
-            "last HTTP/3 frame on stream %"PRIu64" was truncated", stream->id);
-        goto err;
-    }
-
     if (!(filter->hqfi_state == HQFI_STATE_READING_PAYLOAD
                                             && filter->hqfi_type == HQFT_DATA))
     {
@@ -5317,8 +5304,24 @@ hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame)
         data_frame->df_read_off += nr;
         if (filter->hqfi_state == HQFI_STATE_READING_PAYLOAD
                                         && filter->hqfi_type == HQFT_DATA)
+        {
+            if (hq_data_frame_is_truncated(stream))
+            {
+                /* [RFC 9114], Section 7.1 */
+                filter->hqfi_flags |= HQFI_FLAG_ERROR;
+                LSQ_INFO("FIN at offset %"PRIu64" truncates DATA frame: "
+                    "%"PRIu64" bytes of payload are missing",
+                    stream->sm_fin_off, filter->hqfi_left
+                                - (stream->sm_fin_off - stream->read_offset));
+                stream->conn_pub->lconn->cn_if->ci_abort_error(
+                    stream->conn_pub->lconn, 1, HEC_FRAME_ERROR,
+                    "last HTTP/3 frame on stream %"PRIu64" was truncated",
+                    stream->id);
+                goto err;
+            }
             return MIN(filter->hqfi_left,
                     (unsigned) data_frame->df_size - data_frame->df_read_off);
+        }
         else
         {
             if (!((filter->hqfi_type == HQFT_HEADERS
