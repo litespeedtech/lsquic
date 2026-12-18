@@ -1708,6 +1708,12 @@ stream_readf (struct lsquic_stream *stream,
 
     if (total_nread)
         return total_nread;
+    else if (stream->sm_sfi
+                && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_MALFORMED))
+    {
+        errno = EBADMSG;
+        return -1;
+    }
     else if (stream->stream_flags & STREAM_FIN_REACHED)
         return 0;
     else
@@ -1738,6 +1744,12 @@ lsquic_stream_readf (struct lsquic_stream *stream,
     if (stream->stream_flags & STREAM_U_READ_DONE)
     {
         errno = EBADF;
+        return -1;
+    }
+    if (stream->sm_sfi
+                && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_MALFORMED))
+    {
+        errno = EBADMSG;
         return -1;
     }
     if (stream->stream_flags & STREAM_FIN_REACHED)
@@ -1880,7 +1892,8 @@ stream_shutdown_read (lsquic_stream_t *stream)
             LSQ_DEBUG("read shut down before reading FIN.  (FIN received: %d)",
                 !!(stream->stream_flags & STREAM_FIN_RECVD));
             SM_HISTORY_APPEND(stream, SHE_EARLY_READ_STOP);
-            if (!(stream->stream_flags & (STREAM_FIN_RECVD|STREAM_RST_RECVD)))
+            if (!(stream->stream_flags
+                        & (STREAM_FIN_RECVD|STREAM_RST_RECVD|STREAM_SS_SENT)))
                 handle_early_read_shutdown(stream);
         }
         SM_HISTORY_APPEND(stream, SHE_SHUTDOWN_READ);
@@ -4390,6 +4403,28 @@ lsquic_stream_set_max_send_off (lsquic_stream_t *stream, uint64_t offset)
 }
 
 
+/* [RFC 9114], Section 4.1.2 and Section 8: a malformed HTTP/3 message is a
+ * stream error of type H3_MESSAGE_ERROR.  Reset the send side (if still open)
+ * and send STOP_SENDING on the receive side (if the peer has not finished),
+ * both with H3_MESSAGE_ERROR, without closing the connection.
+ */
+void
+lsquic_stream_h3_message_error (struct lsquic_stream *stream)
+{
+    stream->sm_bflags &= ~SMBF_VERIFY_CL;
+    stream->sm_hq_filter.hqfi_flags |= HQFI_FLAG_ERROR|HQFI_FLAG_MALFORMED;
+    stream->sm_ss_code = HEC_MESSAGE_ERROR;
+    lsquic_stream_maybe_reset(stream, HEC_MESSAGE_ERROR, 0);
+    if ((stream->sm_bflags & SMBF_IETF)
+        && !(stream->stream_flags
+                    & (STREAM_FIN_RECVD|STREAM_RST_RECVD|STREAM_SS_SENT)))
+    {
+        handle_early_read_shutdown_ietf(stream);
+        maybe_conn_to_tickable_if_writeable(stream, 1);
+    }
+}
+
+
 void
 lsquic_stream_maybe_reset (struct lsquic_stream *stream, uint64_t error_code,
                            int do_close)
@@ -4812,6 +4847,15 @@ lsquic_stream_get_hset (struct lsquic_stream *stream)
         return NULL;
     }
 
+    if (stream->sm_sfi
+                && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_MALFORMED))
+    {
+        LSQ_INFO("%s: HTTP/3 message is malformed, no headers returned",
+                                                                    __func__);
+        errno = EBADMSG;
+        return NULL;
+    }
+
     if (!((stream->sm_bflags & SMBF_USE_HEADERS)
                                 && (stream->stream_flags & STREAM_HAVE_UH)))
     {
@@ -5153,8 +5197,13 @@ hq_read (void *ctx, const unsigned char *buf, size_t sz, int fin)
                     assert(LQRHS_ERROR == rhs);
                     stream->sm_qflags &= ~SMQF_QPACK_DEC;
                     filter->hqfi_flags |= HQFI_FLAG_ERROR;
-                    LSQ_INFO("error processing header block");
-                    abort_connection(stream);   /* XXX Overkill? */
+                    if (filter->hqfi_flags & HQFI_FLAG_MALFORMED)
+                        LSQ_INFO("malformed HTTP/3 header block");
+                    else
+                    {
+                        LSQ_INFO("error processing header block");
+                        abort_connection(stream);   /* XXX Overkill? */
+                    }
                     goto end;
                 }
                 break;
@@ -5175,7 +5224,8 @@ hq_read (void *ctx, const unsigned char *buf, size_t sz, int fin)
     }
 
   end:
-    if (fin && p == end && filter->hqfi_state != HQFI_STATE_FRAME_HEADER_BEGIN)
+    if (fin && p == end && filter->hqfi_state != HQFI_STATE_FRAME_HEADER_BEGIN
+                                    && !(filter->hqfi_flags & HQFI_FLAG_ERROR))
     {
         LSQ_INFO("FIN at unexpected place in filter; state: %u",
                                                         filter->hqfi_state);
@@ -5231,7 +5281,7 @@ hq_filter_readable (struct lsquic_stream *stream)
                 abort_connection(stream);   /* XXX Overkill? */
                 return 1;   /* Collect error */
             }
-            return 0;
+            return hq_filter_readable_now(stream);
         }
     }
 
