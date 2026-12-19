@@ -1700,6 +1700,7 @@ Reading From Streams
 
     - ``EBADF``: The stream is closed.
     - ``ECONNRESET``: The stream has been reset.
+    - ``EBADMSG``: A truncated HTTP/3 DATA frame was received.
     - ``EWOULDBLOCK``: There is no data to be read.
 
 .. function:: ssize_t lsquic_stream_readv (lsquic_stream_t *stream, const struct iovec *vec, int iovcnt)

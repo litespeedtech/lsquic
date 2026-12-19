@@ -1709,6 +1709,7 @@ lsquic_stream_wantread (lsquic_stream_t *s, int is_want);
  *
  *  EBADF           The stream is closed.
  *  ECONNRESET      The stream has been reset.
+ *  EBADMSG         A truncated HTTP/3 DATA frame was received.
  *  EWOULDBLOCK     There is no data to be read.
  *
  * Return value of zero indicates EOF.
