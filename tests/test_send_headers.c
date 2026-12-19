@@ -1200,6 +1200,9 @@ test_hq_filter_truncated_data_frame (int truncated)
         assert(1 == s_n_aborts);
         assert(HEC_FRAME_ERROR == s_abort_code);
         assert(stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
+        assert(-1 == nr);
+        assert(EBADMSG == errno);
+        assert(!(stream->stream_flags & STREAM_FIN_REACHED));
     }
     else
     {
@@ -1261,6 +1264,9 @@ test_hq_filter_consecutive_truncated_data_frame (int truncated)
         assert(1 == s_n_aborts);
         assert(HEC_FRAME_ERROR == s_abort_code);
         assert(stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
+        assert(-1 == nr);
+        assert(EBADMSG == errno);
+        assert(!(stream->stream_flags & STREAM_FIN_REACHED));
     }
     else
     {
@@ -1270,6 +1276,127 @@ test_hq_filter_consecutive_truncated_data_frame (int truncated)
         assert(0 == memcmp(buf, headers, strlen(headers)));
         assert(0 == memcmp(buf + strlen(headers), "xyabcde", 7));
     }
+
+    lsquic_stream_destroy(stream);
+    deinit_test_objs(&tobjs);
+}
+
+
+static unsigned s_truncated_read_calls, s_truncated_fin_calls;
+
+
+static size_t
+read_truncated_data (void *ctx, const unsigned char *buf, size_t sz, int fin)
+{
+    s_truncated_fin_calls += !!fin;
+    return sz;
+}
+
+
+static void
+on_truncated_read (lsquic_stream_t *stream, lsquic_stream_ctx_t *ctx)
+{
+    ssize_t nr;
+
+    ++s_truncated_read_calls;
+    assert(s_truncated_read_calls <= 2);
+    nr = lsquic_stream_readf(stream, read_truncated_data, NULL);
+    if (nr < 0)
+    {
+        assert(EBADMSG == errno);
+        lsquic_stream_wantread(stream, 0);
+    }
+    else
+        assert(nr == strlen("HTTP/1.1 200 OK\r\n\r\n"));
+}
+
+
+/* The final size may be known from a later STREAM frame while the current
+ * frame has no FIN.  Read dispatch must report an error without spinning.
+ */
+static void
+test_hq_filter_truncated_data_frame_split (void)
+{
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+    struct stream_frame *frame;
+    struct lsquic_stream_if truncated_stream_if = stream_if;
+    const unsigned char input[] = {
+        0x01, 0x03, 0x00, 0x00, 0xC0 | 25,  /* HEADERS: :status 200 */
+        0x00, 0x05, 'a', 'b', 'c',           /* DATA: five bytes, three sent */
+    };
+    int s;
+
+    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    truncated_stream_if.on_read = on_truncated_read;
+    tobjs.stream_if = &truncated_stream_if;
+    tobjs.eng_pub.enp_settings.es_progress_check = LSQUIC_DF_PROGRESS_CHECK;
+    s_n_aborts = 0;
+    s_abort_code = 0;
+    s_truncated_read_calls = 0;
+    s_truncated_fin_calls = 0;
+
+    stream = new_stream(&tobjs, 0, 0x1000);
+    frame = new_frame_in(&tobjs, 0, 8, 0);
+    memcpy((unsigned char *) frame->data_frame.df_data, input, 8);
+    s = lsquic_stream_frame_in(stream, frame);
+    assert(0 == s);
+
+    frame = new_frame_in(&tobjs, 8, sizeof(input) - 8, 1);
+    memcpy((unsigned char *) frame->data_frame.df_data, input + 8,
+                                                    sizeof(input) - 8);
+    s = lsquic_stream_frame_in(stream, frame);
+    assert(0 == s);
+
+    lsquic_stream_wantread(stream, 1);
+    lsquic_stream_dispatch_read_events(stream);
+    assert(2 == s_truncated_read_calls);
+    assert(0 == s_truncated_fin_calls);
+    assert(1 == s_n_aborts);
+    assert(HEC_FRAME_ERROR == s_abort_code);
+    assert(!(stream->stream_flags & STREAM_FIN_REACHED));
+
+    lsquic_stream_destroy(stream);
+    deinit_test_objs(&tobjs);
+}
+
+
+/* The body bytes may already have been read when a separate FIN arrives. */
+static void
+test_hq_filter_truncated_data_frame_late_fin (void)
+{
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+    struct stream_frame *frame;
+    const unsigned char input[] = {
+        0x01, 0x03, 0x00, 0x00, 0xC0 | 25,  /* HEADERS: :status 200 */
+        0x00, 0x05, 'a', 'b', 'c',           /* DATA: five bytes, three sent */
+    };
+    ssize_t nr;
+
+    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    s_n_aborts = 0;
+    s_abort_code = 0;
+    s_truncated_fin_calls = 0;
+    stream = new_stream(&tobjs, 0, 0x1000);
+
+    frame = new_frame_in(&tobjs, 0, sizeof(input), 0);
+    memcpy((unsigned char *) frame->data_frame.df_data, input,
+                                                        sizeof(input));
+    assert(0 == lsquic_stream_frame_in(stream, frame));
+    nr = lsquic_stream_readf(stream, read_truncated_data, NULL);
+    assert(nr == strlen("HTTP/1.1 200 OK\r\n\r\n") + 3);
+    assert(0 == s_n_aborts);
+
+    frame = new_frame_in(&tobjs, sizeof(input), 0, 1);
+    assert(0 == lsquic_stream_frame_in(stream, frame));
+    nr = lsquic_stream_readf(stream, read_truncated_data, NULL);
+    assert(-1 == nr);
+    assert(EBADMSG == errno);
+    assert(0 == s_truncated_fin_calls);
+    assert(1 == s_n_aborts);
+    assert(HEC_FRAME_ERROR == s_abort_code);
+    assert(!(stream->stream_flags & STREAM_FIN_REACHED));
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
@@ -1320,6 +1447,8 @@ main (int argc, char **argv)
     test_hq_filter_truncated_data_frame(1);
     test_hq_filter_consecutive_truncated_data_frame(0);
     test_hq_filter_consecutive_truncated_data_frame(1);
+    test_hq_filter_truncated_data_frame_split();
+    test_hq_filter_truncated_data_frame_late_fin();
 
     return 0;
 }

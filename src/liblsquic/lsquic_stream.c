@@ -1571,6 +1571,8 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
             if (do_filtering && stream->sm_sfi)
             {
                 toread = stream->sm_sfi->sfi_filter_df(stream, data_frame);
+                if (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_TRUNCATED_DATA)
+                    goto end_while;
                 /* The filter may suspend with part of the input frame
                  * unconsumed.
                  */
@@ -1697,6 +1699,13 @@ stream_readf (struct lsquic_stream *stream,
         return -1;
     }
 
+    if (stream->sm_sfi
+            && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_TRUNCATED_DATA))
+    {
+        errno = EBADMSG;
+        return total_nread ? total_nread : -1;
+    }
+
     nread = read_data_frames(stream, 1, readf, ctx);
     if (nread < 0)
         return nread;
@@ -1708,6 +1717,12 @@ stream_readf (struct lsquic_stream *stream,
 
     if (total_nread)
         return total_nread;
+    else if (stream->sm_sfi
+                && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_TRUNCATED_DATA))
+    {
+        errno = EBADMSG;
+        return -1;
+    }
     else if (stream->stream_flags & STREAM_FIN_REACHED)
         return 0;
     else
@@ -5308,7 +5323,7 @@ hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame)
             if (hq_data_frame_is_truncated(stream))
             {
                 /* [RFC 9114], Section 7.1 */
-                filter->hqfi_flags |= HQFI_FLAG_ERROR;
+                filter->hqfi_flags |= HQFI_FLAG_ERROR|HQFI_FLAG_TRUNCATED_DATA;
                 LSQ_INFO("FIN at offset %"PRIu64" truncates DATA frame: "
                     "%"PRIu64" bytes of payload are missing",
                     stream->sm_fin_off, filter->hqfi_left

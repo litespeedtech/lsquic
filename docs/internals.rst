@@ -774,6 +774,9 @@ stream retains at most one decoder context until completion or cancellation,
 including cancellation during destruction.  Errors remain readable, but
 neither buffered data nor QPACK updates may restart decoding after an error.
 
+When a DATA frame is truncated, valid bytes already read remain delivered.
+The next read returns ``EBADMSG`` without signaling FIN to the application.
+
 ``hqfi_hist_buf`` and ``hqfi_hist_idx`` are used to record the last few
 incoming headers. This information is used to check for validity, as
 some sequences of HTTP/3 frames are invalid.
