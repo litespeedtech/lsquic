@@ -1307,7 +1307,7 @@ on_truncated_read (lsquic_stream_t *stream, lsquic_stream_ctx_t *ctx)
         lsquic_stream_wantread(stream, 0);
     }
     else
-        assert(nr == strlen("HTTP/1.1 200 OK\r\n\r\n"));
+        assert(nr == (ssize_t) strlen("HTTP/1.1 200 OK\r\n\r\n"));
 }
 
 
@@ -1385,7 +1385,7 @@ test_hq_filter_truncated_data_frame_late_fin (void)
                                                         sizeof(input));
     assert(0 == lsquic_stream_frame_in(stream, frame));
     nr = lsquic_stream_readf(stream, read_truncated_data, NULL);
-    assert(nr == strlen("HTTP/1.1 200 OK\r\n\r\n") + 3);
+    assert(nr == (ssize_t) strlen("HTTP/1.1 200 OK\r\n\r\n") + 3);
     assert(0 == s_n_aborts);
 
     frame = new_frame_in(&tobjs, sizeof(input), 0, 1);
