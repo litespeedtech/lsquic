@@ -342,7 +342,9 @@ struct lsquic_stream
                                         unsigned, const struct network_path *,
                                         const struct lsquic_stream *);
 
-    /* This element is optional */
+    /* Optional generic filter.  HQ filter state in sm_hq_filter is valid
+     * when sm_sfi points to hq_stream_filter_if.
+     */
     const struct stream_filter_if  *sm_sfi;
 
     uint64_t                        sm_last_frame_off;

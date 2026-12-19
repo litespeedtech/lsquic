@@ -785,11 +785,12 @@ stream_filter_if
 ----------------
 
 This struct is used to specify functionality required to strip arbitrary
-framing when reading from the stream. At the moment (and for the
-foreseeable future) only one mechanism is used: that to strip the HTTP/3
-framing. At the time the code was written, however, the idea was to
-future-proof it in case we needed to support more than one framing format
-at a time.
+framing when reading from the stream. HTTP/3 is currently the only
+implementation. A non-NULL ``sm_sfi`` indicates that a filter is installed.
+Its pointer value identifies the implementation. Code shared by filtered
+streams must use this interface for generic operations. If it needs to
+inspect ``sm_hq_filter``, it must first verify that ``sm_sfi`` points to
+``hq_stream_filter_if``.
 
 lsquic_stream
 -------------
