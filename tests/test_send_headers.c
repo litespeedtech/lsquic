@@ -1219,11 +1219,11 @@ test_hq_filter_truncated_data_frame (int truncated)
 
 
 /* A complete DATA frame followed by a second DATA frame and FIN in the same
- * STREAM frame.  When `truncated' is true, the second DATA frame is missing
- * its tail and must trigger H3_FRAME_ERROR without delivering its payload.
+ * STREAM frame.  When `missing' is nonzero, the second DATA frame is missing
+ * payload bytes and must trigger H3_FRAME_ERROR without delivering them.
  */
 static void
-test_hq_filter_consecutive_truncated_data_frame (int truncated)
+test_hq_filter_consecutive_truncated_data_frame (unsigned missing)
 {
     struct test_objs tobjs;
     struct lsquic_stream *stream;
@@ -1233,7 +1233,7 @@ test_hq_filter_consecutive_truncated_data_frame (int truncated)
         0x00, 0x02, 'x', 'y',               /* DATA, two bytes (complete) */
         0x00, 0x05, 'a', 'b', 'c', 'd', 'e',/* DATA, five bytes */
     };
-    const size_t input_sz = sizeof(input) - (truncated ? 2 : 0);
+    const size_t input_sz = sizeof(input) - missing;
     const char headers[] = "HTTP/1.1 200 OK\r\n\r\n";
     unsigned char buf[0x100];
     ssize_t nr;
@@ -1255,7 +1255,7 @@ test_hq_filter_consecutive_truncated_data_frame (int truncated)
                                             sizeof(buf) - total)) > 0)
         total += nr;
 
-    if (truncated)
+    if (missing)
     {
         /* Only the headers and complete first DATA frame are delivered */
         assert(total == strlen(headers) + 2);
@@ -1446,7 +1446,8 @@ main (int argc, char **argv)
     test_hq_filter_truncated_data_frame(0);
     test_hq_filter_truncated_data_frame(1);
     test_hq_filter_consecutive_truncated_data_frame(0);
-    test_hq_filter_consecutive_truncated_data_frame(1);
+    test_hq_filter_consecutive_truncated_data_frame(2);
+    test_hq_filter_consecutive_truncated_data_frame(5);
     test_hq_filter_truncated_data_frame_split();
     test_hq_filter_truncated_data_frame_late_fin();
 

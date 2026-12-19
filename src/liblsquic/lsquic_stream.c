@@ -1608,6 +1608,11 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
                     && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
             }
 
+            if (stream->sm_sfi
+                    && (stream->sm_hq_filter.hqfi_flags
+                                                & HQFI_FLAG_TRUNCATED_DATA))
+                goto end_while;
+
             if (data_frame->df_read_off == data_frame->df_size)
             {
                 const int fin = data_frame->df_fin;
@@ -1702,8 +1707,13 @@ stream_readf (struct lsquic_stream *stream,
     if (stream->sm_sfi
             && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_TRUNCATED_DATA))
     {
-        errno = EBADMSG;
-        return total_nread ? total_nread : -1;
+        if (total_nread)
+            return total_nread;
+        else
+        {
+            errno = EBADMSG;
+            return -1;
+        }
     }
 
     nread = read_data_frames(stream, 1, readf, ctx);
@@ -5195,6 +5205,9 @@ hq_read (void *ctx, const unsigned char *buf, size_t sz, int fin)
         LSQ_INFO("FIN at unexpected place in filter; state: %u",
                                                         filter->hqfi_state);
         filter->hqfi_flags |= HQFI_FLAG_ERROR;
+        if (filter->hqfi_state == HQFI_STATE_READING_PAYLOAD
+                                            && filter->hqfi_type == HQFT_DATA)
+            filter->hqfi_flags |= HQFI_FLAG_TRUNCATED_DATA;
 /* From [draft-ietf-quic-http-28] Section 7.1:
  " When a stream terminates cleanly, if the last frame on the stream was
  " truncated, this MUST be treated as a connection error (Section 8) of
