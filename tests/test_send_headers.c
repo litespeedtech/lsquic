@@ -1403,6 +1403,55 @@ test_hq_filter_truncated_data_frame_late_fin (void)
 }
 
 
+static size_t
+other_filter_df (struct lsquic_stream *UNUSED_stream,
+                                                struct data_frame *data_frame)
+{
+    return data_frame->df_size - data_frame->df_read_off;
+}
+
+
+static void
+other_filter_decr_left (struct lsquic_stream *UNUSED_stream, size_t UNUSED_read)
+{
+}
+
+
+static void
+test_other_stream_filter (void)
+{
+    static const struct stream_filter_if other_filter = {
+        .sfi_filter_df  = other_filter_df,
+        .sfi_decr_left  = other_filter_decr_left,
+    };
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+    struct stream_frame *frame;
+    unsigned char buf[8];
+    ssize_t nr;
+
+    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    tobjs.ctor_flags &= ~SCF_HTTP;
+    stream = new_stream(&tobjs, 0, 0x1000);
+    stream->sm_sfi = &other_filter;
+    stream->sm_hq_filter.hqfi_flags |= HQFI_FLAG_ERROR
+                                    | HQFI_FLAG_TRUNCATED_DATA;
+
+    frame = new_frame_in(&tobjs, 0, 3, 1);
+    memcpy((unsigned char *) frame->data_frame.df_data, "abc", 3);
+    assert(0 == lsquic_stream_frame_in(stream, frame));
+
+    nr = lsquic_stream_read(stream, buf, sizeof(buf));
+    assert(3 == nr);
+    assert(0 == memcmp(buf, "abc", 3));
+    nr = lsquic_stream_read(stream, buf, sizeof(buf));
+    assert(0 == nr);
+
+    lsquic_stream_destroy(stream);
+    deinit_test_objs(&tobjs);
+}
+
+
 int
 main (int argc, char **argv)
 {
@@ -1450,6 +1499,7 @@ main (int argc, char **argv)
     test_hq_filter_consecutive_truncated_data_frame(5);
     test_hq_filter_truncated_data_frame_split();
     test_hq_filter_truncated_data_frame_late_fin();
+    test_other_stream_filter();
 
     return 0;
 }

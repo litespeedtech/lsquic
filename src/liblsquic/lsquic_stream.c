@@ -1571,7 +1571,9 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
             if (do_filtering && stream->sm_sfi)
             {
                 toread = stream->sm_sfi->sfi_filter_df(stream, data_frame);
-                if (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_TRUNCATED_DATA)
+                if (stream->sm_sfi == &hq_stream_filter_if
+                        && (stream->sm_hq_filter.hqfi_flags
+                                                & HQFI_FLAG_TRUNCATED_DATA))
                     goto end_while;
                 /* The filter may suspend with part of the input frame
                  * unconsumed.
@@ -1591,7 +1593,7 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
                 nread = readf(ctx, data_frame->df_data + data_frame->df_read_off,
                                                             toread, read_fin);
                 /* hq_read() can block or fail when do_filtering is false. */
-                hqfi_error = stream->sm_sfi
+                hqfi_error = stream->sm_sfi == &hq_stream_filter_if
                     && (stream->sm_hq_filter.hqfi_flags
                                     & (HQFI_FLAG_BLOCKED|HQFI_FLAG_ERROR));
                 if (do_filtering && stream->sm_sfi)
@@ -1604,11 +1606,11 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
             else
             {
                 short_read = 0;
-                hqfi_error = stream->sm_sfi
+                hqfi_error = stream->sm_sfi == &hq_stream_filter_if
                     && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
             }
 
-            if (stream->sm_sfi
+            if (stream->sm_sfi == &hq_stream_filter_if
                     && (stream->sm_hq_filter.hqfi_flags
                                                 & HQFI_FLAG_TRUNCATED_DATA))
                 goto end_while;
@@ -1704,7 +1706,7 @@ stream_readf (struct lsquic_stream *stream,
         return -1;
     }
 
-    if (stream->sm_sfi
+    if (stream->sm_sfi == &hq_stream_filter_if
             && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_TRUNCATED_DATA))
     {
         if (total_nread)
@@ -1727,7 +1729,7 @@ stream_readf (struct lsquic_stream *stream,
 
     if (total_nread)
         return total_nread;
-    else if (stream->sm_sfi
+    else if (stream->sm_sfi == &hq_stream_filter_if
                 && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_TRUNCATED_DATA))
     {
         errno = EBADMSG;
