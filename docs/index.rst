@@ -62,6 +62,7 @@ Contents
    :maxdepth: 2
 
    gettingstarted
+   build
    tutorial
    congestion-control
    apiref
