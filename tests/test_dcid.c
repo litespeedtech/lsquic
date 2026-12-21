@@ -93,8 +93,9 @@ test_assignment (const struct lsquic_conn_public *conn_pub)
                                                             token, &match));
     assert(DCID_SEQ_CONFLICT == lsquic_dcid_set_admit(&set, 0, &spare,
                                                             token, &match));
-    assert(DCID_TOKEN_CHANGED == lsquic_dcid_set_admit(&set, 0, &initial,
+    assert(DCID_TOKEN_REUSED == lsquic_dcid_set_admit(&set, 0, &initial,
                                                             token, &match));
+    assert(match == second && !(first->de_flags & DE_SRST));
     spare.idbuf[0] = 2;
     assert(DCID_TOKEN_REUSED == lsquic_dcid_set_admit(&set, 2, &spare,
                                                             token, &match));
@@ -120,6 +121,40 @@ test_assignment (const struct lsquic_conn_public *conn_pub)
     assert(lsquic_dcid_set_peek_retirement(&set) == 1);
     lsquic_dcid_set_cleanup(&set);
     assert(!lsquic_malo_first(conn_pub->mm->malo.dcid_elem));
+}
+
+
+static void
+test_initial_token (const struct lsquic_conn_public *conn_pub)
+{
+    struct lsquic_hash *const hash = conn_pub->enpub->enp_srst_hash;
+    struct lsquic_cid cid = { .len = 8 }, path;
+    unsigned char token[IQUIC_SRESET_TOKEN_SZ] = { 1 };
+    unsigned char changed[IQUIC_SRESET_TOKEN_SZ] = { 2 };
+    struct dcid_elem *initial, *match;
+    struct dcid_set set;
+
+    lsquic_dcid_set_init(&set, conn_pub);
+    initial = lsquic_dcid_set_add_from_tp(&set, 0, &cid, NULL);
+    assert(initial && 0 == lsquic_dcid_set_assign(&set, initial, &path));
+    assert(DCID_DUPLICATE == lsquic_dcid_set_admit(&set, 0, &cid, token,
+                                                                    &match));
+    assert(match == initial && (initial->de_flags & DE_SRST));
+    assert(0 == memcmp(initial->de_srst, token, sizeof(token)));
+    if (hash)
+        assert(lsquic_hash_find(hash, token, sizeof(token))
+                                                    == &initial->de_hash_el);
+    assert(DCID_DUPLICATE == lsquic_dcid_set_admit(&set, 0, &cid, token,
+                                                                    &match));
+    assert(DCID_TOKEN_CHANGED == lsquic_dcid_set_admit(&set, 0, &cid,
+                                                            changed, &match));
+    assert(0 == memcmp(initial->de_srst, token, sizeof(token)));
+    if (hash)
+        assert(lsquic_hash_count(hash) == 1);
+    assert(1 == lsquic_dcid_set_maybe_retire_prior_to(&set, 1, NULL, NULL));
+    if (hash)
+        assert(lsquic_hash_count(hash) == 0);
+    lsquic_dcid_set_cleanup(&set);
 }
 
 
@@ -446,6 +481,7 @@ main (void)
     assert(0 == lsquic_logger_lopt("dcid=debug"));
     test_assignment(&conn_pub);
     assert(0 == lsquic_logger_lopt("dcid=info"));
+    test_initial_token(&conn_pub);
     test_retire_prior_to(&conn_pub);
     test_retired_window(&conn_pub);
     test_seen_limits(&conn_pub);
@@ -453,6 +489,7 @@ main (void)
     test_shared_hash(&conn_pub);
     lsquic_hash_destroy(enpub.enp_srst_hash);
     enpub.enp_srst_hash = NULL;
+    test_initial_token(&conn_pub);
     test_without_reset_hash(&conn_pub);
 #if defined(FIU_ENABLE) && LSQUIC_USE_POOLS
     test_allocation_failure(&conn_pub);

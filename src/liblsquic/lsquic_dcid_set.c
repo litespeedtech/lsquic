@@ -131,14 +131,29 @@ lsquic_dcid_set_add_from_tp (struct dcid_set *set, unsigned seqno,
 }
 
 
+static int
+maybe_register_token (struct dcid_set *set, struct dcid_elem *dce)
+{
+    struct lsquic_hash *const hash = set->dcs_conn_pub->enpub->enp_srst_hash;
+
+    if (hash && !(dce->de_hash_el.qhe_flags & QHE_HASHED)
+            && !lsquic_hash_insert(hash, dce->de_srst, sizeof(dce->de_srst),
+                                    set->dcs_conn_pub->lconn, &dce->de_hash_el))
+        return -1;
+    else
+        return 0;
+}
+
+
 enum dcid_status
 lsquic_dcid_set_admit (struct dcid_set *set, unsigned seqno,
                     const struct lsquic_cid *cid, const unsigned char *token,
                     struct dcid_elem **result)
 {
-    struct dcid_elem **el, **empty, *dce;
+    struct dcid_elem **el, **empty, *dce, *initial;
 
     empty = NULL;
+    initial = NULL;
     for (el = set->dcs_live; el < DCE_END(set); ++el)
     {
         dce = *el;
@@ -154,8 +169,10 @@ lsquic_dcid_set_admit (struct dcid_set *set, unsigned seqno,
         {
             if (!LSQUIC_CIDS_EQ(&dce->de_cid, cid))
                 return DCID_SEQ_CONFLICT;
-            else if (!(dce->de_flags & DE_SRST)
-                    || 0 != memcmp(dce->de_srst, token, sizeof(dce->de_srst)))
+            else if (!(dce->de_flags & DE_SRST))
+                /* Check the remaining IDs for token reuse before storing it. */
+                initial = dce;
+            else if (0 != memcmp(dce->de_srst, token, sizeof(dce->de_srst)))
                 return DCID_TOKEN_CHANGED;
             else
             {
@@ -168,6 +185,20 @@ lsquic_dcid_set_admit (struct dcid_set *set, unsigned seqno,
         else if ((dce->de_flags & DE_SRST)
                     && 0 == memcmp(dce->de_srst, token, sizeof(dce->de_srst)))
             return DCID_TOKEN_REUSED;
+    }
+
+    /* The initial CID can get its first token in NEW_CONNECTION_ID.
+     * See [RFC 9000], Section 10.3.
+     */
+    if (initial)
+    {
+        *result = initial;
+        memcpy(initial->de_srst, token, sizeof(initial->de_srst));
+        if ((initial->de_flags & DE_ASSIGNED)
+                                    && 0 != maybe_register_token(set, initial))
+            return DCID_NOMEM;
+        initial->de_flags |= DE_SRST;
+        return DCID_DUPLICATE;
     }
 
     *result = NULL;
@@ -201,12 +232,7 @@ int
 lsquic_dcid_set_assign (struct dcid_set *set, struct dcid_elem *dce,
                                                         struct lsquic_cid *out)
 {
-    struct lsquic_hash *const hash = set->dcs_conn_pub->enpub->enp_srst_hash;
-
-    if ((dce->de_flags & DE_SRST) && hash
-            && !(dce->de_hash_el.qhe_flags & QHE_HASHED)
-            && !lsquic_hash_insert(hash, dce->de_srst, sizeof(dce->de_srst),
-                                    set->dcs_conn_pub->lconn, &dce->de_hash_el))
+    if ((dce->de_flags & DE_SRST) && 0 != maybe_register_token(set, dce))
         return -1;
 
     if (!(dce->de_flags & DE_ASSIGNED))

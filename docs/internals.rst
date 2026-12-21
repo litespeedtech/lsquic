@@ -2328,8 +2328,10 @@ IDs and the retirements waiting to be written to packets.  The set borrows
 the connection's ``lsquic_conn_public`` through cleanup to access the DCID
 pool, the engine's optional reset-token hash, and the owning connection for
 hash entries and logging.  A live record can hold a reset token.  The set
-registers the token in the engine hash on first assignment to a path and
-removes it at retirement.  The hash link and retirement queue link share
+registers the token in the engine hash once the ID has been assigned to a
+path and the token is known.  For the initial ID, a NEW_CONNECTION_ID
+frame can supply the token after assignment.  Retirement removes the
+token from the hash.  The hash link and retirement queue link share
 storage.  The frame writer releases a queued record after committing
 RETIRE_CONNECTION_ID to a packet.
 

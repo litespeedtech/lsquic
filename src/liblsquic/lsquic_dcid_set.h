@@ -66,7 +66,9 @@ struct dcid_elem *
 lsquic_dcid_set_add_from_tp (struct dcid_set *, unsigned seqno,
                         const struct lsquic_cid *, const unsigned char *token);
 
-/* For an exact duplicate or conflict, return the matching live record. */
+/* Return the matching live record for a duplicate or conflict.  A duplicate
+ * can supply the initial CID's first reset token.
+ */
 enum dcid_status
 lsquic_dcid_set_admit (struct dcid_set *, unsigned seqno,
                         const struct lsquic_cid *, const unsigned char *token,
