@@ -512,6 +512,10 @@ lsquic_send_ctl_cidlen_change (struct lsquic_send_ctl *,
                                 unsigned orig_cid_len, unsigned new_cid_len);
 
 void
+lsquic_send_ctl_dcid_changed (struct lsquic_send_ctl *,
+                        const struct network_path *, unsigned old_dcid_len);
+
+void
 lsquic_send_ctl_begin_optack_detection (struct lsquic_send_ctl *);
 
 void

@@ -723,6 +723,77 @@ test_cidlen_change_adjusts_cached_sizes (void)
 
 
 static void
+test_dcid_changed_reconciles_packets (void)
+{
+    struct accounting_test t;
+    struct lsquic_packet_out *packet_out;
+    unsigned acct, avail;
+
+    init_test(&t);
+    packet_out = schedule_ping_packet(&t, 1);
+    assert(packet_out == lsquic_send_ctl_next_packet_to_send(&t.send_ctl,
+                                                                        NULL));
+    cache_and_delay(&t, packet_out);
+    acct = packet_out->po_acct_sz;
+    t.path.np_dcid.idbuf[0] ^= 0xFF;
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, t.path.np_dcid.len);
+    assert(t.n_returns == 1);
+    assert(!(packet_out->po_flags & (PO_ENCRYPTED|PO_SENT_SZ)));
+    assert(!packet_out->po_enc_data);
+    assert(packet_out->po_acct_sz == acct);
+    assert_scheduled_accounting(&t);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(packet_out->po_acct_sz == acct + 12);
+    assert_scheduled_accounting(&t);
+    set_dcid_len(&t.path, 4);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 20);
+    assert(packet_out->po_acct_sz == acct - 4);
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+
+    init_test(&t);
+    packet_out = lsquic_send_ctl_new_packet_out(&t.send_ctl, 1, PNS_APP,
+                                                                    &t.path);
+    assert(packet_out);
+    avail = lsquic_packet_out_avail(packet_out);
+    memset(packet_out->po_data, 0, avail);
+    packet_out->po_data[0] = 1;
+    packet_out->po_data_sz = avail;
+    packet_out->po_frame_types = QUIC_FTBIT_PING | QUIC_FTBIT_PADDING;
+    assert(0 == lsquic_packet_out_add_frame(packet_out, t.conn_pub.mm, 0,
+                                            QUIC_FRAME_PING, 0, 1));
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, packet_out);
+    assert(lsquic_packet_out_total_sz(&t.lconn, packet_out)
+                                                    == t.path.np_pack_size);
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    TAILQ_FOREACH(packet_out, &t.send_ctl.sc_scheduled_packets, po_next)
+        assert(lsquic_packet_out_total_sz(&t.lconn, packet_out)
+                                                    <= t.path.np_pack_size);
+    assert(!s_internal_error_count);
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+
+    init_test(&t);
+    packet_out = schedule_ping_packet(&t, 1);
+    assert(packet_out == lsquic_send_ctl_next_packet_to_send(&t.send_ctl,
+                                                                        NULL));
+    packet_out->po_sent_sz = lsquic_packet_out_total_sz(&t.lconn, packet_out);
+    packet_out->po_dcid_len = t.path.np_dcid.len;
+    packet_out->po_flags |= PO_SENT_SZ;
+    packet_out->po_sent = 1000;
+    assert(0 == lsquic_send_ctl_sent_packet(&t.send_ctl, packet_out));
+    acct = packet_out->po_sent_sz;
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(lsquic_packet_out_sent_sz(&t.lconn, packet_out) == acct);
+    cleanup_test(&t);
+}
+
+
+static void
 test_repackno_chops_regen_bytes (void)
 {
     struct accounting_test t;
@@ -771,6 +842,30 @@ test_repackno_chops_regen_bytes (void)
     assert(0 == t.send_ctl.sc_bytes_scheduled);
 
     destroy_unscheduled_packet(&t, packet_out);
+    cleanup_test(&t);
+}
+
+
+static void
+test_packet_pns_and_ecn (void)
+{
+    struct accounting_test t;
+    struct lsquic_packet_out *packet;
+    enum packnum_space pns;
+
+    init_test(&t);
+    t.send_ctl.sc_ecn = ECN_ECT1;
+    for (pns = PNS_INIT; pns < N_PNS; ++pns)
+    {
+        packet = lsquic_send_ctl_new_packet_out(&t.send_ctl, 1, pns, &t.path);
+        assert(packet);
+        assert(lsquic_packet_out_pns(packet) == pns);
+        assert(lsquic_packet_out_ecn(packet) == ECN_ECT1);
+        lsquic_packet_out_set_ecn(packet, ECN_NOT_ECT);
+        assert(lsquic_packet_out_pns(packet) == pns);
+        assert(lsquic_packet_out_ecn(packet) == ECN_NOT_ECT);
+        destroy_unscheduled_packet(&t, packet);
+    }
     cleanup_test(&t);
 }
 
@@ -1505,7 +1600,9 @@ main (void)
     lsquic_ietf_full_conn_test_scheduled_cc(LSENG_HTTP);
     lsquic_ietf_full_conn_test_scheduled_cc(LSENG_SERVER | LSENG_HTTP);
     test_cidlen_change_adjusts_cached_sizes();
+    test_dcid_changed_reconciles_packets();
     test_repackno_chops_regen_bytes();
+    test_packet_pns_and_ecn();
     test_rejects_packet_with_insufficient_payload();
     test_bw_probe_fill_scheduling();
     test_bw_probe_fill_paced(LSQUIC_CC_BBR_COPILOT, 0);

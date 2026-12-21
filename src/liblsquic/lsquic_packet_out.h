@@ -120,9 +120,6 @@ typedef struct lsquic_packet_out
                                          *   otherwise unset.
                                          */
         PO_MTU_PROBE= (1 <<21),         /* Special loss and ACK rules apply */
-#define POPNS_SHIFT 22
-        PO_PNS_HSK  = (1 <<22),         /* PNS bits contain the value of the */
-        PO_PNS_APP  = (1 <<23),         /*   packet number space. */
         PO_RETRY    = (1 <<24),         /* Retry packet */
         PO_RETX     = (1 <<25),         /* Retransmitted packet: don't append to it */
         PO_POISON   = (1 <<26),         /* Used to detect opt-ACK attack */
@@ -153,7 +150,7 @@ typedef struct lsquic_packet_out
     unsigned short     po_n_alloc;      /* Total number of bytes allocated in po_data */
     unsigned short     po_token_len;
     enum header_type   po_header_type:8;
-    unsigned char      po_dcid_len;     /* If PO_ENCRYPTED is set */
+    unsigned char      po_dcid_len;     /* DCID length at last encryption */
     enum {
         POL_GQUIC    = 1 << 0,         /* Used for logging */
 #define POLEV_SHIFT 1
@@ -161,9 +158,6 @@ typedef struct lsquic_packet_out
         POL_ELBIT_1  = 1 << 2,
 #define POKP_SHIFT 3
         POL_KEY_PHASE= 1 << 3,
-#define POECN_SHIFT 4
-        POL_ECNBIT_0 = 1 << 4,
-        POL_ECNBIT_1 = 1 << 5,
         POL_LOG_QL_BITS = 1 << 6,
         POL_SQUARE_BIT = 1 << 7,
         POL_LOSS_BIT = 1 << 8,
@@ -174,7 +168,9 @@ typedef struct lsquic_packet_out
         POL_FACKED   = 1 << 11,         /* Lost due to FACK check */
         POL_SCHED_CC = 1 << 12,       /* Counted for idle restart when scheduled */
         POL_TLP_PENDING = 1 << 13,    /* Loss record awaiting ACK or real loss */
-    }                  po_lflags:16;
+    }                  po_lflags;
+    enum packnum_space po_pns:8;
+    enum ecn           po_ecn:8;
     unsigned char     *po_data;
 
     /* A lot of packets contain only one frame.  Thus, `one' is used first.
@@ -201,11 +197,11 @@ typedef struct lsquic_packet_out
     struct bwp_state  *po_bwp_state;
 } lsquic_packet_out_t;
 
-/* This is to make sure these bit names are not used, they are only for
- * convenience in gdb output.
- */
-#define PO_PNS_HSK
-#define PO_PNS_APP
+
+/* Above 192 bytes, malo rounds the packet allocation up to 256 bytes. */
+typedef char lsquic_packet_out_at_most_192_bytes[
+                                sizeof(lsquic_packet_out_t) <= 192 ? 1 : -1];
+
 
 /* The size of lsquic_packet_out_t could be further reduced:
  *
@@ -291,12 +287,19 @@ lsquic_packet_out_set_spin_bit (lsquic_packet_out_t *p, unsigned b)
 #define lsquic_packet_out_total_sz(lconn, p) (\
     (lconn)->cn_pf->pf_packout_size(lconn, p))
 
+#if __GNUC__ && LSQUIC_EXTRA_CHECKS
+size_t
+lsquic_packet_out_sent_total_sz (const struct lsquic_conn *,
+                                const struct lsquic_packet_out *);
+#endif
+
 #if __GNUC__
 #if LSQUIC_EXTRA_CHECKS
 #define lsquic_packet_out_sent_sz(lconn, p) (                               \
         __builtin_expect(((p)->po_flags & PO_SENT_SZ), 1) ?                 \
         (assert(((p)->po_flags & PO_HELLO /* Avoid client DCID change */)   \
-            || (p)->po_sent_sz == lsquic_packet_out_total_sz(lconn, p)),    \
+            || (p)->po_sent_sz ==                                         \
+                        lsquic_packet_out_sent_total_sz(lconn, p)),         \
             (p)->po_sent_sz) : lsquic_packet_out_total_sz(lconn, p))
 #   else
 #define lsquic_packet_out_sent_sz(lconn, p) (                               \
@@ -356,27 +359,25 @@ lsquic_packet_out_kp (const lsquic_packet_out_t *p)
 static inline void 
 lsquic_packet_out_set_pns (lsquic_packet_out_t *p, enum packnum_space pns)
 {
-    p->po_flags &= ~(3 << POPNS_SHIFT);
-    p->po_flags |= pns << POPNS_SHIFT;
+    p->po_pns = pns;
 }
 
 static inline enum packnum_space
 lsquic_packet_out_pns (const lsquic_packet_out_t *p)
 {
-    return (enum packnum_space)((p->po_flags >> POPNS_SHIFT) & 3);
+    return p->po_pns;
 }
 
 static inline void
 lsquic_packet_out_set_ecn (lsquic_packet_out_t *p, unsigned ecn)
 {
-    p->po_lflags &= ~(3 << POECN_SHIFT);
-    p->po_lflags |= ecn << POECN_SHIFT;
+    p->po_ecn = ecn & 3;
 }
 
 static inline unsigned 
 lsquic_packet_out_ecn (const lsquic_packet_out_t *p)
 {
-    return (p->po_lflags >> POECN_SHIFT) & 3;
+    return p->po_ecn;
 }
 
 struct packet_out_frec_iter {

@@ -14,6 +14,9 @@ The current source, public headers, and CMake files are authoritative.
 
 Load AGENTS-local.md if it exists.
 
+Use two spaces between sentences on the same line in English prose,
+including documentation, code comments, and commit messages.
+
 ## Repository map and architecture
 
 - `include/` contains the public API.  `include/lsquic.h` is its main entry
@@ -39,6 +42,13 @@ and cache-friendly layouts unless a deliberate change is required.  Pay close
 attention to connection refcounts and to flags that record queue or heap
 membership.
 
+Keep receive-side validation to the checks needed for protocol correctness,
+safe parsing, and bounded resource use.  When an RFC gives receivers discretion
+and lsquic already handles the input safely, add the optional check only if it
+addresses a concrete problem.  Weigh the benefit against the CPU time and state
+it adds to normal processing.  A conformance test expecting a particular error
+does not by itself justify exercising an RFC `MAY`.
+
 When changing shared protocol behavior, determine which of these dimensions
 are relevant and cover them deliberately: client/server, gQUIC/IETF QUIC,
 HTTP/non-HTTP, and mini/full connections.
@@ -62,8 +72,6 @@ HTTP/non-HTTP, and mini/full connections.
 - Follow the summary with a blank line and one or two human-readable,
   ASCII-only paragraphs that describe what was fixed and why.  Describe
   how only when it is not obvious from the code.
-- Use two spaces after a sentence-ending period when another sentence
-  follows on the same line.
 - When a commit fixes a GitHub issue, identify it in a final paragraph
   using `Fixes #NNN.`.
 
@@ -127,11 +135,15 @@ Follow the surrounding file and these project conventions:
   acceptable when consistent with existing code.
 - Prefer enums to `#define` constants unless a value is larger than 2^31.  Do
   not assign explicit enum values unless the values are semantically required.
+- When a loop bound or sentinel represents the capacity of a fixed-size array,
+  derive it from the array with `sizeof(array) / sizeof(array[0])`.
 - Avoid bitfields.  Use enum bitmasks for flags and `signed char` for boolean
   structure members where appropriate.
 - Use uppercase hexadecimal digits.
-- Avoid ternary expressions unless the whole expression fits clearly on one
-  line.
+- Use ternary expressions sparingly.  Prefer an explicit `if`/`else` when
+  returning a status or reporting success or failure, even when the ternary
+  fits on one line.  A short ternary is fine for a simple choice of values,
+  such as selecting a string for a log message.
 - Parenthesize bitwise subexpressions when used with logical operators or
   comparisons, even when operator precedence makes them unambiguous.
 - Prefer an explicit `else` when both branches return.  This is the opposite
@@ -196,6 +208,10 @@ Follow the surrounding file and these project conventions:
   early returns, not a strict single-exit rule.
 - Do not add needless casts, including casts of return values.  Mark an unused
   parameter by prefixing its name with `UNUSED_`; do not cast it to `(void)`.
+- Let the compiler decide when to inline functions defined in source files.
+  Use `inline` sparingly for definitions in headers.  When a source-file
+  function needs explicit inlining, verify the need with testing and explain
+  it in a comment at the definition.
 - Avoid including one project header from another project header; prefer
   forward declarations.  Preserve includes required by an existing public or
   platform API.

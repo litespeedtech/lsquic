@@ -1500,8 +1500,8 @@ send_ctl_record_loss (struct lsquic_send_ctl *ctl,
     {
         memset(loss_record, 0, sizeof(*loss_record));
         loss_record->po_flags = PO_UNACKED|PO_LOSS_REC|PO_SENT_SZ;
-        loss_record->po_flags |=
-            ((packet_out->po_flags >> POPNS_SHIFT) & 3) << POPNS_SHIFT;
+        lsquic_packet_out_set_pns(loss_record,
+                                        lsquic_packet_out_pns(packet_out));
         /* Copy values used in ACK processing: */
         loss_record->po_packno = packet_out->po_packno;
         loss_record->po_sent = packet_out->po_sent;
@@ -3039,7 +3039,7 @@ send_ctl_allocate_packet (struct lsquic_send_ctl *ctl, enum packno_bits bits,
     }
 
     lsquic_packet_out_set_pns(packet_out, pns);
-    packet_out->po_lflags |= ctl->sc_ecn << POECN_SHIFT;
+    lsquic_packet_out_set_ecn(packet_out, ctl->sc_ecn);
     packet_out->po_loss_chain = packet_out;
     return packet_out;
 }
@@ -4779,6 +4779,58 @@ lsquic_send_ctl_cidlen_change (struct lsquic_send_ctl *ctl,
     }
     else
         LSQ_DEBUG("no scheduled packets at the time of DCID change");
+}
+
+
+void
+lsquic_send_ctl_dcid_changed (struct lsquic_send_ctl *ctl,
+                    const struct network_path *path, unsigned old_dcid_len)
+{
+    struct lsquic_packet_out *packet_out;
+    struct lsquic_packets_tailq *const *q;
+    struct lsquic_packets_tailq *const queues[] = {
+        &ctl->sc_scheduled_packets,
+        &ctl->sc_unacked_packets[PNS_INIT],
+        &ctl->sc_unacked_packets[PNS_HSK],
+        &ctl->sc_unacked_packets[PNS_APP],
+        &ctl->sc_lost_packets,
+        &ctl->sc_buffered_packets[0].bpq_packets,
+        &ctl->sc_buffered_packets[1].bpq_packets,
+    };
+    unsigned count;
+    int diff, total_diff;
+
+    assert(ctl->sc_flags & SC_IETF);
+
+    count = 0;
+    for (q = queues; q < queues + sizeof(queues) / sizeof(queues[0]); ++q)
+        TAILQ_FOREACH(packet_out, *q, po_next)
+            if (packet_out->po_path == path
+                                && (packet_out->po_flags & PO_ENCRYPTED))
+            {
+                send_ctl_return_enc_data(ctl, packet_out);
+                ++count;
+            }
+    LSQ_DEBUG("returned encrypted data for %u packet%.*s after DCID change",
+                                                count, count != 1, "s");
+
+    diff = (int) path->np_dcid.len - (int) old_dcid_len;
+    if (diff != 0)
+    {
+        count = 0;
+        TAILQ_FOREACH(packet_out, &ctl->sc_scheduled_packets, po_next)
+            if (packet_out->po_path == path)
+            {
+                packet_out->po_acct_sz += diff;
+                ++count;
+            }
+        total_diff = diff * (int) count;
+        ctl->sc_bytes_scheduled += total_diff;
+        LSQ_DEBUG("%s bytes scheduled by %d bytes to %u after DCID change",
+            total_diff > 0 ? "increased" : "decreased", abs(total_diff),
+                                                ctl->sc_bytes_scheduled);
+        lsquic_send_ctl_resize(ctl);
+    }
 }
 
 

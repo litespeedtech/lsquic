@@ -1,3 +1,19 @@
+2026-12-21
+    - 4.14.0
+    - [API] Report truncated HTTP/3 DATA frames to stream readers with
+      EBADMSG instead of EOF.  A read that detects truncation after
+      copying data returns the byte count and leaves the error for the
+      next read (#757).
+    - [FIX] Prevent handshake failures when retransmitted CRYPTO frames
+      overlap data the server has already read (#755).
+    - [FIX] Stop paths and queued packets from using retired destination
+      connection IDs, even when NEW_CONNECTION_ID frames arrive out of
+      order (GHSA-c2v4-3p6f-xx98).
+    - [FIX] Reject a server's preferred address if it contains a
+      zero-length connection ID.
+    - [OPTIMIZATION] Speed up access to the packet number space and ECN
+      marking of outgoing packets.
+
 2026-12-08
     - 4.13.0
     - [API] Remove IETF QUIC Draft-27 support (#746).  Rebuild applications
