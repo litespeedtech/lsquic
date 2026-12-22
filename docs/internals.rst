@@ -2816,6 +2816,11 @@ current payload fits, a larger header leaves less room to append frames.
 The original allocation size stays fixed so the memory manager can return
 the buffer to the correct pool.
 
+When resizing packets on a path, the send controller groups consecutive
+packets by packet number space and header type.  This keeps Handshake
+frames separate from application data and distinguishes 0-RTT from 1-RTT
+within the application packet number space.
+
 Because stream data is written directly to the outgoing packet, the
 packet is not destroyed when it is declared lost by the `loss detection
 logic <#loss-detection-and-retransmission>`__.  Instead, it is repackaged

@@ -2988,23 +2988,25 @@ send_ctl_set_packet_out_token (const struct lsquic_send_ctl *ctl,
 }
 
 
+static const enum header_type pns2hety[] =
+{
+    [PNS_INIT]  = HETY_INITIAL,
+    [PNS_HSK]   = HETY_HANDSHAKE,
+    [PNS_APP]   = HETY_SHORT,
+};
+
+
 static lsquic_packet_out_t *
 send_ctl_allocate_packet (struct lsquic_send_ctl *ctl, enum packno_bits bits,
-                            unsigned need_at_least, enum packnum_space pns,
-                            const struct network_path *path)
+                        unsigned need_at_least, enum packnum_space pns,
+                        enum header_type hety, const struct network_path *path)
 {
-    static const enum header_type pns2hety[] =
-    {
-        [PNS_INIT]  = HETY_INITIAL,
-        [PNS_HSK]   = HETY_HANDSHAKE,
-        [PNS_APP]   = HETY_SHORT,
-    };
     lsquic_packet_out_t *packet_out;
 
     packet_out = lsquic_packet_out_new(&ctl->sc_enpub->enp_mm,
                     ctl->sc_conn_pub->packet_out_malo,
                     !(ctl->sc_flags & SC_TCID0), ctl->sc_conn_pub->lconn, bits,
-                    ctl->sc_ver_neg->vn_tag, NULL, path, pns2hety[pns],
+                    ctl->sc_ver_neg->vn_tag, NULL, path, hety,
                     pns == PNS_INIT ? ctl->sc_token_sz : 0);
     if (!packet_out)
         return NULL;
@@ -3053,7 +3055,8 @@ lsquic_send_ctl_new_packet_out (lsquic_send_ctl_t *ctl, unsigned need_at_least,
     enum packno_bits bits;
 
     bits = lsquic_send_ctl_packno_bits(ctl, pns);
-    packet_out = send_ctl_allocate_packet(ctl, bits, need_at_least, pns, path);
+    packet_out = send_ctl_allocate_packet(ctl, bits, need_at_least, pns,
+                                                        pns2hety[pns], path);
     if (!packet_out)
         return NULL;
 
@@ -3758,7 +3761,7 @@ send_ctl_get_buffered_packet (lsquic_send_ctl_t *ctl,
     }
 
     packet_out = send_ctl_allocate_packet(ctl, bits, need_at_least, PNS_APP,
-                                                                        path);
+                                                            HETY_SHORT, path);
     if (!packet_out)
         return NULL;
 
@@ -3966,7 +3969,7 @@ resize_one_new_packet (void *ctx)
 
     bits = lsquic_send_ctl_calc_packno_bits(ctl);
     packet_out = send_ctl_allocate_packet(ctl, bits, 0, one_ctx->pns,
-                                                            one_ctx->path);
+                                    pns2hety[one_ctx->pns], one_ctx->path);
     return packet_out;
 }
 
@@ -4420,6 +4423,8 @@ struct resize_many_packet_ctx
     struct lsquic_send_ctl      *ctl;
     struct lsquic_packets_tailq  input_q;
     const struct network_path   *path;
+    enum packnum_space           pns;
+    enum header_type             header_type;
 };
 
 
@@ -4430,9 +4435,11 @@ resize_many_next_packet (void *ctx)
     struct lsquic_packet_out *packet_out;
 
     packet_out = TAILQ_FIRST(&many_ctx->input_q);
-    if (packet_out)
-        TAILQ_REMOVE(&many_ctx->input_q, packet_out, po_next);
+    if (!packet_out || lsquic_packet_out_pns(packet_out) != many_ctx->pns
+                    || packet_out->po_header_type != many_ctx->header_type)
+        return NULL;
 
+    TAILQ_REMOVE(&many_ctx->input_q, packet_out, po_next);
     return packet_out;
 }
 
@@ -4456,9 +4463,15 @@ resize_many_new_packet (void *ctx)
     struct lsquic_packet_out *packet_out;
     enum packno_bits bits;
 
-    bits = lsquic_send_ctl_calc_packno_bits(ctl);
-    packet_out = send_ctl_allocate_packet(ctl, bits, 0, PNS_APP,
-                                                            many_ctx->path);
+    bits = lsquic_send_ctl_packno_bits(ctl, many_ctx->pns);
+    packet_out = send_ctl_allocate_packet(ctl, bits, 0, many_ctx->pns,
+                                        many_ctx->header_type, many_ctx->path);
+    if (packet_out)
+    {
+        packet_out->po_header_type = many_ctx->header_type;
+        if (many_ctx->header_type != HETY_SHORT)
+            packet_out->po_flags |= PO_LONGHEAD;
+    }
     return packet_out;
 }
 
@@ -4481,11 +4494,7 @@ send_ctl_resize_q (struct lsquic_send_ctl *ctl, struct lsquic_packets_tailq *q,
     struct packet_resize_ctx prctx;
     const char *q_name;
     unsigned count_src = 0, count_dst = 0;
-    int idx;
-
-#ifdef _MSC_VER
-    idx = 0;
-#endif
+    const int idx = q == &ctl->sc_buffered_packets[1].bpq_packets;
 
     /* Initialize input, removing packets from source queue, filtering by path.
      * Note: this may reorder packets from different paths.
@@ -4514,7 +4523,6 @@ send_ctl_resize_q (struct lsquic_send_ctl *ctl, struct lsquic_packets_tailq *q,
         /* This function only deals with scheduled or buffered queues */
         assert(q == &ctl->sc_buffered_packets[0].bpq_packets
             || q == &ctl->sc_buffered_packets[1].bpq_packets);
-        idx = q == &ctl->sc_buffered_packets[1].bpq_packets;
         q_name = "buffered";
         for (packet_out = TAILQ_FIRST(q); packet_out != NULL; packet_out = next)
         {
@@ -4528,38 +4536,42 @@ send_ctl_resize_q (struct lsquic_send_ctl *ctl, struct lsquic_packets_tailq *q,
             }
         }
     }
-    lsquic_packet_resize_init(&prctx, ctl->sc_enpub, lconn, &many_ctx,
+
+    /* Preserve queue order across encryption levels.  Each pass stops at
+     * the next change of packet number space or header type (0-RTT and
+     * 1-RTT share the application packet number space).
+     */
+    while ((packet_out = TAILQ_FIRST(&many_ctx.input_q)))
+    {
+        many_ctx.pns = lsquic_packet_out_pns(packet_out);
+        many_ctx.header_type = packet_out->po_header_type;
+        lsquic_packet_resize_init(&prctx, ctl->sc_enpub, lconn, &many_ctx,
                                                         &resize_many_funcs);
-
-    /* Get new packets, appending them to appropriate queue */
-    if (q == &ctl->sc_scheduled_packets)
-        while (packet_out = lsquic_packet_resize_next(&prctx), packet_out != NULL)
+        while ((packet_out = lsquic_packet_resize_next(&prctx)))
         {
             ++count_dst;
-            packet_out->po_packno = send_ctl_next_packno(ctl);
-            send_ctl_sched_append(ctl, packet_out);
-            LSQ_DEBUG("created packet #%"PRIu64, packet_out->po_packno);
-            EV_LOG_PACKET_CREATED(LSQUIC_LOG_CONN_ID, packet_out);
+            if (q == &ctl->sc_scheduled_packets)
+            {
+                packet_out->po_packno = send_ctl_next_packno(ctl);
+                send_ctl_sched_append(ctl, packet_out);
+                LSQ_DEBUG("created packet #%"PRIu64, packet_out->po_packno);
+                EV_LOG_PACKET_CREATED(LSQUIC_LOG_CONN_ID, packet_out);
+            }
+            else
+            {
+                TAILQ_INSERT_TAIL(q, packet_out, po_next);
+                ++ctl->sc_buffered_packets[idx].bpq_count;
+            }
         }
-    else
-        while (packet_out = lsquic_packet_resize_next(&prctx), packet_out != NULL)
+        if (lsquic_packet_resize_is_error(&prctx))
         {
-            ++count_dst;
-            TAILQ_INSERT_TAIL(q, packet_out, po_next);
-            ++ctl->sc_buffered_packets[idx].bpq_count;
+            LSQ_WARN("error resizing packets in %s queue", q_name);
+            goto err;
         }
-
-    /* Verify success */
-    if (lsquic_packet_resize_is_error(&prctx))
-    {
-        LSQ_WARN("error resizing packets in %s queue", q_name);
-        goto err;
     }
-    if (count_dst < 1 || !TAILQ_EMPTY(&many_ctx.input_q))
+    if (count_dst < 1)
     {
-        /* A bit of insurance, this being new code */
-        LSQ_WARN("unexpected values resizing packets in %s queue: count: %d; "
-            "empty: %d", q_name, count_dst, TAILQ_EMPTY(&many_ctx.input_q));
+        LSQ_WARN("no output packets resizing %s queue", q_name);
         goto err;
     }
     LSQ_DEBUG("resized %u packets in %s queue, outputting %u packets",

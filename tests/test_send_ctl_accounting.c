@@ -794,6 +794,99 @@ test_dcid_changed_reconciles_packets (void)
 
 
 static void
+test_resize_mixed_packet_spaces (int fill_handshake)
+{
+    static const unsigned char ack[] = { 0x02, 7, 0, 0, 0 };
+    struct accounting_test t;
+    struct lsquic_stream crypto = { .id = UINT64_MAX };
+    struct lsquic_packet_out *packet;
+    struct stream_frame frame;
+    unsigned data_sz, off, n_hsk, n_app;
+    int len;
+
+    init_test(&t);
+    t.lconn.cn_flags &= ~LSCONN_HANDSHAKE_DONE;
+    CN_SCID(&t.lconn)->len = 8;
+    packet = lsquic_send_ctl_new_packet_out(&t.send_ctl, 0, PNS_HSK, &t.path);
+    assert(packet);
+    memcpy(packet->po_data, ack, sizeof(ack));
+    packet->po_ack2ed = 7;
+    packet->po_regen_sz = sizeof(ack);
+    assert(0 == lsquic_packet_out_add_frame(packet, t.conn_pub.mm, 0,
+                                            QUIC_FRAME_ACK, 0, sizeof(ack)));
+    off = sizeof(ack);
+    if (fill_handshake)
+        data_sz = lsquic_packet_out_avail(packet) - off - 4;
+    else
+        data_sz = 64;
+    packet->po_data[off] = 0x06;
+    packet->po_data[off + 1] = 0;
+    vint_write(packet->po_data + off + 2, data_sz, 1, 2);
+    memset(packet->po_data + off + 4, 0xA5, data_sz);
+    assert(0 == lsquic_packet_out_add_stream(packet, t.conn_pub.mm, &crypto,
+                                        QUIC_FRAME_CRYPTO, off, data_sz + 4));
+    packet->po_data_sz = off + data_sz + 4;
+    packet->po_frame_types = QUIC_FTBIT_ACK | QUIC_FTBIT_CRYPTO;
+    packet->po_flags |= PO_HELLO;
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, packet);
+
+    /* The handshake is complete but has not yet been confirmed. */
+    t.lconn.cn_flags |= LSCONN_HANDSHAKE_DONE;
+    packet = new_ping_packet(&t, 1);
+    assert(0 == lsquic_packet_out_add_frame(packet, t.conn_pub.mm, 0,
+                                                    QUIC_FRAME_PING, 0, 1));
+    if (!fill_handshake)
+        lsquic_packet_out_zero_pad(packet);
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, packet);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(!s_internal_error_count);
+    off = n_hsk = n_app = 0;
+    TAILQ_FOREACH(packet, &t.send_ctl.sc_scheduled_packets, po_next)
+    {
+        assert(lsquic_packet_out_total_sz(&t.lconn, packet)
+                                                    <= t.path.np_pack_size);
+        if (lsquic_packet_out_pns(packet) == PNS_HSK)
+        {
+            assert(!n_app);
+            assert(packet->po_header_type == HETY_HANDSHAKE);
+            assert(packet->po_flags & PO_LONGHEAD);
+            assert(packet->po_flags & PO_HELLO);
+            assert(packet->po_frame_types & QUIC_FTBIT_CRYPTO);
+            if (n_hsk == 0)
+            {
+                assert(packet->po_frame_types & QUIC_FTBIT_ACK);
+                assert(packet->po_ack2ed == 7);
+                assert(packet->po_regen_sz == sizeof(ack));
+                assert(0 == memcmp(packet->po_data, ack, sizeof(ack)));
+            }
+            else
+                assert(!(packet->po_frame_types & QUIC_FTBIT_ACK));
+            len = packet->po_data_sz - packet->po_regen_sz;
+            assert(len == t.lconn.cn_pf->pf_parse_crypto_frame(
+                    packet->po_data + packet->po_regen_sz, len, &frame));
+            assert(frame.data_frame.df_offset == off);
+            off += frame.data_frame.df_size;
+            ++n_hsk;
+        }
+        else
+        {
+            assert(lsquic_packet_out_pns(packet) == PNS_APP);
+            assert(packet->po_header_type == HETY_SHORT);
+            assert(!(packet->po_flags & (PO_LONGHEAD | PO_HELLO)));
+            assert(packet->po_frame_types == QUIC_FTBIT_PING);
+            ++n_app;
+        }
+    }
+    assert(off == data_sz && n_app == 1);
+    assert(n_hsk == (fill_handshake ? 2u : 1u));
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+}
+
+
+static void
 test_append_after_dcid_change (void)
 {
     struct accounting_test t;
@@ -1648,6 +1741,8 @@ main (void)
     lsquic_ietf_full_conn_test_scheduled_cc(LSENG_SERVER | LSENG_HTTP);
     test_cidlen_change_adjusts_cached_sizes();
     test_dcid_changed_reconciles_packets();
+    test_resize_mixed_packet_spaces(0);
+    test_resize_mixed_packet_spaces(1);
     test_append_after_dcid_change();
     test_repackno_chops_regen_bytes();
     test_packet_pns_and_ecn();
