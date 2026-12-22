@@ -426,11 +426,11 @@ lsquic_packet_out_ack_streams (lsquic_packet_out_t *packet_out)
 void
 lsquic_packet_out_zero_pad (lsquic_packet_out_t *packet_out)
 {
-    if (packet_out->po_n_alloc > packet_out->po_data_sz)
+    if (packet_out->po_data_limit > packet_out->po_data_sz)
     {
         memset(packet_out->po_data + packet_out->po_data_sz, 0,
-                            packet_out->po_n_alloc - packet_out->po_data_sz);
-        packet_out->po_data_sz = packet_out->po_n_alloc;
+                                        lsquic_packet_out_avail(packet_out));
+        packet_out->po_data_sz = packet_out->po_data_limit;
         packet_out->po_frame_types |= 1 << QUIC_FRAME_PADDING;
     }
 }

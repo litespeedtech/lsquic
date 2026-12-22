@@ -4698,7 +4698,7 @@ lsquic_send_ctl_resize (struct lsquic_send_ctl *ctl)
         &ctl->sc_buffered_packets[0].bpq_packets,
         &ctl->sc_buffered_packets[1].bpq_packets,
     };
-    size_t size;
+    size_t size, capacity;
     int path_ids /* assuming a reasonable number of paths */, q_idxs;
 
     assert(ctl->sc_flags & SC_IETF);
@@ -4726,6 +4726,15 @@ lsquic_send_ctl_resize (struct lsquic_send_ctl *ctl)
                     send_ctl_resize_q(ctl, *q, packet_out->po_path);
                     goto redo_q;
                 }
+                /* A longer DCID or smaller MTU can leave less room for
+                 * future writes even when the current payload fits.
+                 */
+                capacity = packet_out->po_path->np_pack_size
+                                            - (size - packet_out->po_data_sz);
+                if (capacity < packet_out->po_n_alloc)
+                    packet_out->po_data_limit = (unsigned short) capacity;
+                else
+                    packet_out->po_data_limit = packet_out->po_n_alloc;
             }
     }
 

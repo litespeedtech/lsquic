@@ -1960,7 +1960,7 @@ generate_ack_frame_for_pns (struct ietf_full_conn *conn,
 
     // NOTE: Add a PING frame after ACK frame before HANDSHAKE_DONE, in a hacky way
     if (!(conn->ifc_conn.cn_flags & LSCONN_HANDSHAKE_DONE)
-        && packet_out->po_data_sz + w < packet_out->po_n_alloc)
+        && w < lsquic_packet_out_avail(packet_out))
     {
         LSQ_DEBUG("add a PING frame before HANDSHAKE_DONE");
         *(packet_out->po_data + packet_out->po_data_sz + w) = '\x01';

@@ -2810,6 +2810,12 @@ when the packet is just about to be sent, during encryption.  This
 buffer -- header and the encrypted payload are stored in a buffer
 pointed to by ``po_enc_data``.
 
+The send controller updates the writable payload limit of scheduled and
+buffered packets when the DCID length or path MTU changes.  Even if the
+current payload fits, a larger header leaves less room to append frames.
+The original allocation size stays fixed so the memory manager can return
+the buffer to the correct pool.
+
 Because stream data is written directly to the outgoing packet, the
 packet is not destroyed when it is declared lost by the `loss detection
 logic <#loss-detection-and-retransmission>`__.  Instead, it is repackaged

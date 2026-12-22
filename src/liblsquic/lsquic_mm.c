@@ -473,6 +473,7 @@ lsquic_mm_get_packet_out (struct lsquic_mm *mm, struct malo *malo,
 
     memset(packet_out, 0, sizeof(*packet_out));
     packet_out->po_n_alloc = size;
+    packet_out->po_data_limit = size;
     packet_out->po_data = (unsigned char *) pob;
 
     return packet_out;

@@ -794,6 +794,53 @@ test_dcid_changed_reconciles_packets (void)
 
 
 static void
+test_append_after_dcid_change (void)
+{
+    struct accounting_test t;
+    struct lsquic_packet_out *scheduled, *buffered;
+    struct buf_packet_q *q;
+    unsigned short avail;
+
+    init_test(&t);
+    scheduled = schedule_ping_packet(&t, 1);
+    buffered = new_ping_packet(&t, 1);
+    q = &t.send_ctl.sc_buffered_packets[BPT_HIGHEST_PRIO];
+    TAILQ_INSERT_TAIL(&q->bpq_packets, buffered, po_next);
+    ++q->bpq_count;
+    avail = lsquic_packet_out_avail(scheduled);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(lsquic_packet_out_avail(scheduled) == avail - 12);
+    assert(lsquic_packet_out_avail(buffered) == avail - 12);
+
+    /* A shorter CID can restore space only up to the allocation. */
+    set_dcid_len(&t.path, 4);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 20);
+    assert(lsquic_packet_out_avail(scheduled) == avail);
+    assert(lsquic_packet_out_avail(buffered) == avail);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 4);
+    avail = lsquic_packet_out_avail(scheduled);
+    memset(scheduled->po_data + scheduled->po_data_sz, 0, avail);
+    lsquic_send_ctl_incr_pack_sz(&t.send_ctl, scheduled, avail,
+                                                            QUIC_FRAME_PADDING);
+    lsquic_packet_out_zero_pad(buffered);
+    assert(lsquic_packet_out_avail(scheduled) == 0);
+    assert(lsquic_packet_out_avail(buffered) == 0);
+    assert(lsquic_packet_out_total_sz(&t.lconn, scheduled)
+                                                    == t.path.np_pack_size);
+    assert(lsquic_packet_out_total_sz(&t.lconn, buffered)
+                                                    == t.path.np_pack_size);
+    assert(t.send_ctl.sc_bytes_scheduled == t.path.np_pack_size);
+    assert_scheduled_accounting(&t);
+    assert(!s_internal_error_count);
+    cleanup_test(&t);
+}
+
+
+static void
 test_repackno_chops_regen_bytes (void)
 {
     struct accounting_test t;
@@ -1601,6 +1648,7 @@ main (void)
     lsquic_ietf_full_conn_test_scheduled_cc(LSENG_SERVER | LSENG_HTTP);
     test_cidlen_change_adjusts_cached_sizes();
     test_dcid_changed_reconciles_packets();
+    test_append_after_dcid_change();
     test_repackno_chops_regen_bytes();
     test_packet_pns_and_ecn();
     test_rejects_packet_with_insufficient_payload();

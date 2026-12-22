@@ -171,6 +171,7 @@ typedef struct lsquic_packet_out
     }                  po_lflags;
     enum packnum_space po_pns:8;
     enum ecn           po_ecn:8;
+    unsigned short     po_data_limit;   /* Payload capacity at current MTU */
     unsigned char     *po_data;
 
     /* A lot of packets contain only one frame.  Thus, `one' is used first.
@@ -212,7 +213,7 @@ typedef char lsquic_packet_out_at_most_192_bytes[
 static inline unsigned short
 lsquic_packet_out_avail (const lsquic_packet_out_t *p)
 {
-    return (unsigned short)(p->po_n_alloc - p->po_data_sz);
+    return (unsigned short)(p->po_data_limit - p->po_data_sz);
 }
 
 
