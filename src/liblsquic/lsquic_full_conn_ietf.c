@@ -12829,6 +12829,7 @@ lsquic_ietf_full_conn_test_repath (unsigned flags, unsigned old_mtu,
 }
 
 
+#if LSQUIC_TEST_DCID_RETIREMENT
 static struct transport_params *
 get_test_peer_transport_params (enc_session_t *session)
 {
@@ -12948,6 +12949,7 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6,
     lsquic_malo_destroy(conn.ifc_pub.packet_out_malo);
     lsquic_mm_cleanup(&enpub.enp_mm);
 }
+#endif /* LSQUIC_TEST_DCID_RETIREMENT */
 
 
 /* Exercise ACK generation through the full connection, including its choice
