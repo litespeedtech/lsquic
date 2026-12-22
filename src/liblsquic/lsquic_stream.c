@@ -4231,13 +4231,18 @@ send_headers_ietf (struct lsquic_stream *stream,
         errno = EAGAIN;
         return -1;
     }
-    if (peer_max_size && calc_field_section_size(headers) > peer_max_size)
+    if (stream->conn_pub->enpub->enp_settings.es_honor_max_field_section_size
+            && peer_max_size)
     {
-        LSQ_INFO("field section size %"PRIu64" is larger than peer's "
-            "SETTINGS_MAX_FIELD_SECTION_SIZE (%"PRIu64")",
-            calc_field_section_size(headers), peer_max_size);
-        errno = EMSGSIZE;
-        return -1;
+        const uint64_t field_sz = calc_field_section_size(headers);
+        if (field_sz > peer_max_size)
+        {
+            LSQ_INFO("field section size %"PRIu64" is larger than peer's "
+                "SETTINGS_MAX_FIELD_SECTION_SIZE (%"PRIu64")",
+                field_sz, peer_max_size);
+            errno = EMSGSIZE;
+            return -1;
+        }
     }
 #ifndef WIN32
     unsigned char buf[buf_sz];

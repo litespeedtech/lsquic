@@ -1477,9 +1477,18 @@ test_peer_max_field_section_size (void)
     test_vals.headers_sz = 40;
     test_vals.completion_offset = 0;
 
-    /* One byte over the limit: nothing is sent */
+    /* Disabled by default: peer's limit is ignored */
     tobjs.conn_pub.u.ietf.peer_max_header_list_size = 82;
     stream = new_stream(&tobjs, 0, 0x1000);
+    s = lsquic_stream_send_headers(stream, &headers, 0);
+    assert(0 == s);
+    assert(stream->sm_n_buffered == test_vals.prefix_sz + test_vals.headers_sz);
+    lsquic_stream_destroy(stream);
+
+    /* When enabled, one byte over the limit sends nothing */
+    tobjs.eng_pub.enp_settings.es_honor_max_field_section_size = 1;
+    tobjs.conn_pub.u.ietf.peer_max_header_list_size = 82;
+    stream = new_stream(&tobjs, 4, 0x1000);
     errno = 0;
     s = lsquic_stream_send_headers(stream, &headers, 0);
     assert(-1 == s);
@@ -1496,7 +1505,7 @@ test_peer_max_field_section_size (void)
 
     /* Zero means that the peer set no limit */
     tobjs.conn_pub.u.ietf.peer_max_header_list_size = 0;
-    stream = new_stream(&tobjs, 4, 0x1000);
+    stream = new_stream(&tobjs, 8, 0x1000);
     s = lsquic_stream_send_headers(stream, &headers, 0);
     assert(0 == s);
     lsquic_stream_destroy(stream);
