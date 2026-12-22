@@ -1711,7 +1711,7 @@ enum loss_record_ecn_feedback
 static void
 test_loss_record_ecn (enum lsquic_cc cc_algo, unsigned flags, int tlp)
 {
-    static const enum ecn codepoints[] = { ECN_ECT0, ECN_ECT1, ECN_NOT_ECT, };
+    static const unsigned codepoints[] = { ECN_ECT0, ECN_ECT1, ECN_NOT_ECT, };
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet, *record;
     struct ack_info acki;
