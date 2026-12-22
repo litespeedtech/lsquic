@@ -60,10 +60,15 @@ main (void)
     test_cc_settings(LSENG_SERVER);
     lsquic_engine_init_settings(&settings, flags);
     assert(settings.es_max_header_sets == LSQUIC_DF_MAX_HEADER_SETS_SERVER);
+    assert(0 == LSQUIC_DF_HONOR_MAX_FIELD_SECTION_SIZE);
+    assert(settings.es_honor_max_field_section_size
+                                    == LSQUIC_DF_HONOR_MAX_FIELD_SECTION_SIZE);
     assert(0 == lsquic_engine_check_settings(&settings, flags, NULL, 0));
     lsquic_engine_init_settings(&client_settings, 0);
     assert(client_settings.es_max_header_sets
                                     == LSQUIC_DF_MAX_HEADER_SETS_CLIENT);
+    assert(client_settings.es_honor_max_field_section_size
+                                    == LSQUIC_DF_HONOR_MAX_FIELD_SECTION_SIZE);
     assert(0 == lsquic_engine_check_settings(&client_settings, 0, NULL, 0));
 
     struct lsquic_engine_api api;

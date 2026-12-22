@@ -411,6 +411,8 @@ lsquic_engine_init_settings (struct lsquic_engine_settings *settings,
     settings->es_amp_factor      = LSQUIC_DF_AMP_FACTOR;
     settings->es_send_verneg     = LSQUIC_DF_SEND_VERNEG;
     settings->es_ping_without_streams = LSQUIC_DF_PING_WITHOUT_STREAMS;
+    settings->es_honor_max_field_section_size
+                                    = LSQUIC_DF_HONOR_MAX_FIELD_SECTION_SIZE;
 }
 
 
