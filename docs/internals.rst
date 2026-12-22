@@ -2680,19 +2680,13 @@ Path migration is controlled by the client.  When the client receives
 a packet from an unknown server address, it drops the packet on the
 floor (per spec).  This code is in ``process_regular_packet()``.
 
-The client can migrate if ``es_allow_migration`` is on (it is in the default
-configuration) and the server provides the "preferred_address" transport
-parameter.  The migration process begins once the handshake is confirmed;
-see the ``maybe_start_migration()`` function.  The SCID provided by the
-server as part of the "preferred_address" transport parameter is used as the
-destination CID and path #1 is picked:
-
-
-::
-
-    copath = &conn->ifc_paths[1];
-    migra_begin(conn, copath, dce, (struct sockaddr *) &sockaddr, params);
-    return BM_MIGRATING;
+The client records the server's ``preferred_address`` CID as sequence 1
+alongside the initial CID at handshake completion.  A NEW_CONNECTION_ID
+frame can retire both IDs before the handshake is confirmed.  At
+confirmation, ``maybe_start_migration()`` probes the preferred address on
+path #1 only if migration is enabled, the address family matches, and
+the CID is still live and unused.  If the client declines migration, the
+unused CID remains available for other paths.
 
 In ``migra_begin``, migration state is initiated and sending of a
 PATH_CHALLENGE frame is scheduled:

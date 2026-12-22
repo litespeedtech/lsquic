@@ -28,7 +28,8 @@ lsquic_ietf_full_conn_test_probe_review (unsigned flags, unsigned version);
 
 
 void
-lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6);
+lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6,
+                                            int allow_migration, int retire);
 #endif
 
 
@@ -70,10 +71,6 @@ enum dcid_retirement_test_result
 void
 lsquic_ietf_full_conn_test_dcid_retirement (
                     unsigned results[N_DCID_RETIREMENT_TEST_RESULTS]);
-
-
-void
-lsquic_ietf_full_conn_test_declined_preferred_address (void);
 
 
 int
@@ -125,9 +122,11 @@ main (void)
             lsquic_ietf_full_conn_test_repath(flags[i], 1460, 1200, keep);
         }
     }
-    lsquic_ietf_full_conn_test_declined_preferred_address();
-    lsquic_ietf_full_conn_test_preferred_address_probe(0, 0);
-    lsquic_ietf_full_conn_test_preferred_address_probe(LSENG_HTTP, 1);
+    lsquic_ietf_full_conn_test_preferred_address_probe(0, 0, 0, 0);
+    lsquic_ietf_full_conn_test_preferred_address_probe(0, 0, 1, 0);
+    lsquic_ietf_full_conn_test_preferred_address_probe(LSENG_HTTP, 1, 1, 0);
+    lsquic_ietf_full_conn_test_preferred_address_probe(0, 0, 1, 1);
+    lsquic_ietf_full_conn_test_preferred_address_probe(LSENG_HTTP, 1, 0, 1);
 #endif
     lsquic_global_cleanup();
     return failed;

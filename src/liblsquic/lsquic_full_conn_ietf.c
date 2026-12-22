@@ -3377,22 +3377,28 @@ queue_streams_blocked_frame (struct ietf_full_conn *conn, enum stream_dir sd)
 }
 
 
-static enum { BM_MIGRATING, BM_NOT_MIGRATING, BM_ERROR, }
-try_to_begin_migration (struct ietf_full_conn *conn,
-                                        const struct transport_params *params)
+static void
+maybe_start_migration (struct ietf_full_conn *conn)
 {
+    struct lsquic_conn *const lconn = &conn->ifc_conn;
+    const struct transport_params *params;
     struct conn_path *copath;
-    struct dcid_elem *dce;
+    struct dcid_elem **slot;
     int is_ipv6;
     union {
         struct sockaddr_in  v4;
         struct sockaddr_in6 v6;
     } sockaddr;
 
+    params = lconn->cn_esf.i->esfi_get_peer_transport_params(
+                                                        lconn->cn_enc_session);
+    if (!(params->tp_set & (1 << TPI_PREFERRED_ADDRESS)))
+        return;
+
     if (!conn->ifc_settings->es_allow_migration)
     {
         LSQ_DEBUG("Migration disabled by local settings");
-        return BM_NOT_MIGRATING;
+        return;
     }
 
     is_ipv6 = NP_IS_IPv6(CUR_NPATH(conn));
@@ -3405,25 +3411,15 @@ try_to_begin_migration (struct ietf_full_conn *conn,
          */
         LSQ_DEBUG("Cannot migrate from IPv%u to IPv%u", is_ipv6 ? 6 : 4,
             is_ipv6 ? 4 : 6);
-        return BM_NOT_MIGRATING;
+        return;
     }
 
-    if (0 == params->tp_preferred_address.cid.len)
+    slot = lsquic_dcid_set_find(&conn->ifc_dcids,
+                                        &params->tp_preferred_address.cid, 0);
+    if (!slot || (*slot)->de_seqno != 1 || ((*slot)->de_flags & DE_ASSIGNED))
     {
-        /* TODO: mark with a new flag and begin migration when a non-zero length
-         * DCID becomes available.
-         */
-        LSQ_DEBUG("Cannot migrate using zero-length DCID");
-        return BM_NOT_MIGRATING;
-    }
-
-    dce = lsquic_dcid_set_add_from_tp(&conn->ifc_dcids, 1,
-                                            &params->tp_preferred_address.cid,
-                                            params->tp_preferred_address.srst);
-    if (!dce)
-    {
-        ABORT_WARN("cannot allocate DCE");
-        return BM_ERROR;
+        LSQ_DEBUG("Preferred-address DCID no longer available");
+        return;
     }
 
     if (is_ipv6)
@@ -3444,44 +3440,9 @@ try_to_begin_migration (struct ietf_full_conn *conn,
     copath = &conn->ifc_paths[1];
     assert(!(conn->ifc_used_paths & (1 << (copath - conn->ifc_paths))));
 
-    if (0 != migra_begin(conn, copath, dce,
-                                    (struct sockaddr *) &sockaddr, params))
-        return BM_ERROR;
-    return BM_MIGRATING;
-}
-
-
-static void
-maybe_start_migration (struct ietf_full_conn *conn)
-{
-    struct lsquic_conn *const lconn = &conn->ifc_conn;
-    const struct transport_params *params;
-
-    params = lconn->cn_esf.i->esfi_get_peer_transport_params(
-                                                        lconn->cn_enc_session);
-    if (params->tp_set & (1 << TPI_PREFERRED_ADDRESS))
-        switch (try_to_begin_migration(conn, params))
-        {
-        case BM_MIGRATING:
-            break;
-        case BM_NOT_MIGRATING:
-/*
- * [draft-ietf-quic-transport-28] Section 5.1.1:
- "                         Connection IDs that are issued and not
- " retired are considered active; any active connection ID is valid for
- " use with the current connection at any time, in any packet type.
- " This includes the connection ID issued by the server via the
- " preferred_address transport parameter.
- */
-            LSQ_DEBUG("not migrating: save DCID from transport params");
-            (void) insert_new_dcid(conn, 1,
-                        &params->tp_preferred_address.cid,
-                        params->tp_preferred_address.srst, 0);
-            break;
-        case BM_ERROR:
-            ABORT_QUIETLY(0, TEC_INTERNAL_ERROR, "error initiating migration");
-            break;
-        }
+    if (0 != migra_begin(conn, copath, *slot,
+                                        (struct sockaddr *) &sockaddr, params))
+        ABORT_QUIETLY(0, TEC_INTERNAL_ERROR, "error initiating migration");
 }
 
 
@@ -3767,11 +3728,39 @@ maybe_install_noprogress_timer (struct ietf_full_conn *conn)
 
 
 static int
+seed_dcids (struct ietf_full_conn *conn, const struct transport_params *params)
+{
+    const unsigned char *token;
+    struct dcid_elem *dce;
+
+    token = NULL;
+    if (params->tp_set & (1 << TPI_STATELESS_RESET_TOKEN))
+        token = params->tp_stateless_reset_token;
+    dce = lsquic_dcid_set_add_from_tp(&conn->ifc_dcids, 0, CUR_DCID(conn),
+                                                                        token);
+    if (!dce)
+    {
+        ABORT_WARN("cannot allocate DCE");
+        return -1;
+    }
+    if (0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn)))
+        return -1;
+
+    /* Retire Prior To can cover the preferred-address CID before
+     * handshake confirmation.  See [RFC 9000], Section 19.15.
+     */
+    if (params->tp_set & (1 << TPI_PREFERRED_ADDRESS))
+        return insert_new_dcid(conn, 1, &params->tp_preferred_address.cid,
+                                        params->tp_preferred_address.srst, 0);
+    else
+        return 0;
+}
+
+
+static int
 handshake_ok (struct lsquic_conn *lconn)
 {
     struct ietf_full_conn *const conn = (struct ietf_full_conn *) lconn;
-    const unsigned char *token;
-    struct dcid_elem *dce;
     const struct transport_params *params;
     char buf[MAX_TP_STR_SZ];
 
@@ -3795,17 +3784,7 @@ handshake_ok (struct lsquic_conn *lconn)
     if (0 != apply_trans_params(conn, params))
         return -1;
 
-    token = NULL;
-    if (params->tp_set & (1 << TPI_STATELESS_RESET_TOKEN))
-        token = params->tp_stateless_reset_token;
-    dce = lsquic_dcid_set_add_from_tp(&conn->ifc_dcids, 0, CUR_DCID(conn),
-                                                                        token);
-    if (!dce)
-    {
-        ABORT_WARN("cannot allocate DCE");
-        return -1;
-    }
-    if (0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn)))
+    if (0 != seed_dcids(conn, params))
         return -1;
 
     if (!(conn->ifc_flags & IFC_SERVER)
@@ -12858,51 +12837,18 @@ get_test_peer_transport_params (enc_session_t *session)
 
 
 void
-lsquic_ietf_full_conn_test_declined_preferred_address (void)
+lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6,
+                                                int allow_migration, int retire)
 {
     static const struct enc_session_funcs_iquic esf = {
         .esfi_get_peer_transport_params = get_test_peer_transport_params,
     };
-    struct ietf_full_conn conn = { 0 };
-    struct lsquic_engine_public enpub = { 0 };
     struct transport_params params = { .tp_set = 1 << TPI_PREFERRED_ADDRESS };
-    struct dcid_elem *dce;
-
-    lsquic_engine_init_settings(&enpub.enp_settings, 0);
-    enpub.enp_settings.es_allow_migration = 0;
-    conn.ifc_settings = &enpub.enp_settings;
-    conn.ifc_enpub = &enpub;
-    conn.ifc_pub.mm = &enpub.enp_mm;
-    conn.ifc_pub.enpub = &enpub;
-    conn.ifc_pub.lconn = &conn.ifc_conn;
-    assert(0 == lsquic_mm_init(&enpub.enp_mm));
-    enpub.enp_srst_hash = lsquic_hash_create();
-    assert(enpub.enp_srst_hash);
-    lsquic_dcid_set_init(&conn.ifc_dcids, &conn.ifc_pub);
-    params.tp_preferred_address.cid.len = 8;
-    conn.ifc_conn.cn_esf.i = &esf;
-    conn.ifc_conn.cn_enc_session = &params;
-    maybe_start_migration(&conn);
-    dce = lsquic_dcid_set_find_unused(&conn.ifc_dcids);
-    assert(dce && dce->de_seqno == 1);
-    assert(LSQUIC_CIDS_EQ(&dce->de_cid, &params.tp_preferred_address.cid));
-    assert(!(dce->de_hash_el.qhe_flags & QHE_HASHED));
-    assert(lsquic_dcid_set_n_pending(&conn.ifc_dcids) == 0);
-    lsquic_dcid_set_cleanup(&conn.ifc_dcids);
-    lsquic_hash_destroy(enpub.enp_srst_hash);
-    lsquic_mm_cleanup(&enpub.enp_mm);
-}
-
-
-void
-lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6)
-{
+    struct lsquic_cid replacement;
     struct ietf_full_conn conn;
     struct lsquic_engine_public enpub;
     struct ver_neg ver_neg = { 0 };
     struct dcid_elem *dce;
-    const lsquic_cid_t preferred_cid = { .len = 8 };
-    struct sockaddr_storage preferred = { 0 };
     struct conn_path *const copath = &conn.ifc_paths[1];
     const struct lsquic_packet_out *packet_out;
 
@@ -12920,8 +12866,10 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6)
     conn.ifc_settings = &enpub.enp_settings;
     conn.ifc_max_udp_payload = IQUIC_MIN_INIT_PACKET_SZ;
     conn.ifc_used_paths = 1 << 0;
-    preferred.ss_family = ipv6 ? AF_INET6 : AF_INET;
-    NP_LOCAL_SA(CUR_NPATH(&conn))->sa_family = preferred.ss_family;
+    enpub.enp_settings.es_allow_migration = allow_migration;
+    conn.ifc_conn.cn_esf.i = &esf;
+    conn.ifc_conn.cn_enc_session = &params;
+    NP_LOCAL_SA(CUR_NPATH(&conn))->sa_family = ipv6 ? AF_INET6 : AF_INET;
     CUR_NPATH(&conn)->np_pack_size = calc_base_packet_size(&conn, ipv6);
     copath->cop_path.np_path_id = 1;
     lsquic_mm_init(&enpub.enp_mm);
@@ -12939,12 +12887,49 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6)
     conn.ifc_send_ctl.sc_flags &= ~SC_PACE;
     lsquic_send_ctl_path_validated(&conn.ifc_send_ctl);
 
-    dce = lsquic_dcid_set_add_from_tp(&conn.ifc_dcids, 0, CUR_DCID(&conn), NULL);
-    assert(dce && 0 == assign_dce_to_path(&conn, dce, CUR_NPATH(&conn)));
-    dce = lsquic_dcid_set_add_from_tp(&conn.ifc_dcids, 1, &preferred_cid, NULL);
-    assert(dce);
-    assert(0 == migra_begin(&conn, copath, dce,
-                                    (struct sockaddr *) &preferred, NULL));
+    enpub.enp_srst_hash = lsquic_hash_create();
+    assert(enpub.enp_srst_hash);
+    init_test_cid(CUR_DCID(&conn), 0xA0);
+    init_test_cid(&params.tp_preferred_address.cid, 0xA1);
+    params.tp_preferred_address.ipv4_addr[0] = 127;
+    params.tp_preferred_address.ipv4_port = 443;
+    params.tp_preferred_address.ipv6_addr[15] = 1;
+    params.tp_preferred_address.ipv6_port = 443;
+    assert(0 == seed_dcids(&conn, &params));
+    dce = lsquic_dcid_set_find_unused(&conn.ifc_dcids);
+    assert(dce && dce->de_seqno == 1);
+    assert(LSQUIC_CIDS_EQ(&dce->de_cid, &params.tp_preferred_address.cid));
+    assert(!(dce->de_hash_el.qhe_flags & QHE_HASHED));
+
+    if (retire)
+    {
+        init_test_cid(&replacement, 0xA2);
+        assert(accept_test_dce(&conn, &replacement, 2, 2, 0xB2));
+        assert(LSQUIC_CIDS_EQ(CUR_DCID(&conn), &replacement));
+        assert(retired_test_seqno_mask(&conn) == 3);
+    }
+    maybe_start_migration(&conn);
+    assert(!(conn.ifc_flags & IFC_IMMEDIATE_CLOSE_FLAGS));
+    if (retire || !allow_migration)
+    {
+        assert(conn.ifc_used_paths == 1);
+        assert(!(conn.ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1));
+        if (retire)
+        {
+            assert(lsquic_dcid_set_is_retired(&conn.ifc_dcids, 1));
+            assert(lsquic_dcid_set_n_pending(&conn.ifc_dcids) == 2);
+        }
+        else
+        {
+            assert(lsquic_dcid_set_find_unused(&conn.ifc_dcids) == dce);
+            assert(!(dce->de_hash_el.qhe_flags & QHE_HASHED));
+            assert(lsquic_dcid_set_n_pending(&conn.ifc_dcids) == 0);
+        }
+        goto cleanup;
+    }
+    assert(dce->de_flags & DE_ASSIGNED);
+    assert(dce->de_hash_el.qhe_flags & QHE_HASHED);
+    assert(LSQUIC_CIDS_EQ(&copath->cop_path.np_dcid, &dce->de_cid));
     assert(conn.ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1);
     generate_path_chal_1(&conn, 1000000);
     packet_out = TAILQ_FIRST(&conn.ifc_send_ctl.sc_scheduled_packets);
@@ -12956,7 +12941,9 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6)
                                                     == IQUIC_MIN_INIT_PACKET_SZ);
     assert(!(copath->cop_flags & COP_VALIDATED));
 
+  cleanup:
     lsquic_dcid_set_cleanup(&conn.ifc_dcids);
+    lsquic_hash_destroy(enpub.enp_srst_hash);
     lsquic_send_ctl_cleanup(&conn.ifc_send_ctl);
     lsquic_malo_destroy(conn.ifc_pub.packet_out_malo);
     lsquic_mm_cleanup(&enpub.enp_mm);
