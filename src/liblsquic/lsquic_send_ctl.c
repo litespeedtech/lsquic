@@ -4819,7 +4819,6 @@ lsquic_send_ctl_dcid_changed (struct lsquic_send_ctl *ctl,
         &ctl->sc_buffered_packets[1].bpq_packets,
     };
     unsigned count;
-    int diff, total_diff;
 
     assert(ctl->sc_flags & SC_IETF);
 
@@ -4835,21 +4834,16 @@ lsquic_send_ctl_dcid_changed (struct lsquic_send_ctl *ctl,
     LSQ_DEBUG("returned encrypted data for %u packet%.*s after DCID change",
                                                 count, count != 1, "s");
 
-    diff = (int) path->np_dcid.len - (int) old_dcid_len;
-    if (diff != 0)
+    if (path->np_dcid.len != old_dcid_len)
     {
-        count = 0;
+        /* A repathed packet may still be charged for its original DCID. */
         TAILQ_FOREACH(packet_out, &ctl->sc_scheduled_packets, po_next)
             if (packet_out->po_path == path)
             {
-                packet_out->po_acct_sz += diff;
-                ++count;
+                ctl->sc_bytes_scheduled -= packet_out->po_acct_sz;
+                packet_out->po_acct_sz = packet_out_total_sz(packet_out);
+                ctl->sc_bytes_scheduled += packet_out->po_acct_sz;
             }
-        total_diff = diff * (int) count;
-        ctl->sc_bytes_scheduled += total_diff;
-        LSQ_DEBUG("%s bytes scheduled by %d bytes to %u after DCID change",
-            total_diff > 0 ? "increased" : "decreased", abs(total_diff),
-                                                ctl->sc_bytes_scheduled);
         lsquic_send_ctl_resize(ctl);
     }
 }

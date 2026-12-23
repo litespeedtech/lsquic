@@ -794,6 +794,28 @@ test_dcid_changed_reconciles_packets (void)
 
 
 static void
+test_dcid_change_after_repath (int keep, unsigned len)
+{
+    struct accounting_test t;
+    struct network_path path;
+    struct lsquic_packet_out *packet;
+
+    init_test(&t);
+    packet = schedule_ping_packet(&t, 1);
+    path = t.path;
+    path.np_path_id = 1;
+    set_dcid_len(&path, 12);
+    t.conn_pub.path = &path;
+    lsquic_send_ctl_repath(&t.send_ctl, &t.path, &path, keep);
+    set_dcid_len(&path, len);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &path, 12);
+    assert(packet->po_acct_sz == lsquic_packet_out_total_sz(&t.lconn, packet));
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+}
+
+
+static void
 test_resize_mixed_packet_spaces (int fill_handshake)
 {
     static const unsigned char ack[] = { 0x02, 7, 0, 0, 0 };
@@ -1741,6 +1763,10 @@ main (void)
     lsquic_ietf_full_conn_test_scheduled_cc(LSENG_SERVER | LSENG_HTTP);
     test_cidlen_change_adjusts_cached_sizes();
     test_dcid_changed_reconciles_packets();
+    test_dcid_change_after_repath(0, 4);
+    test_dcid_change_after_repath(1, 4);
+    test_dcid_change_after_repath(0, 8);
+    test_dcid_change_after_repath(1, 8);
     test_resize_mixed_packet_spaces(0);
     test_resize_mixed_packet_spaces(1);
     test_append_after_dcid_change();
