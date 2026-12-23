@@ -252,6 +252,19 @@ lsquic_packet_resize_next (struct packet_resize_ctx *prctx)
             if (frec = packet_resize_get_frec(prctx), frec != NULL)
                 goto proc_frec;
     }
+    else if (frec->fe_frame_type == QUIC_FRAME_DATAGRAM && !new->po_data_sz)
+    {
+        /* A DATAGRAM that cannot fit even in an empty packet cannot be
+         * split.  Drop just this frame and keep any following frames.
+         */
+        prctx->prc_flags |= PRC_DROPPED_DATAGRAM;
+        prctx->prc_cur_frec = NULL;
+        if (frec = packet_resize_get_frec(prctx), frec != NULL)
+            goto proc_frec;
+        lsquic_packet_out_destroy(new, prctx->prc_enpub,
+                                                new->po_path->np_peer_ctx);
+        return NULL;
+    }
 
   done:
     if (0 == new->po_data_sz)

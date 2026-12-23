@@ -4494,6 +4494,7 @@ send_ctl_resize_q (struct lsquic_send_ctl *ctl, struct lsquic_packets_tailq *q,
     struct packet_resize_ctx prctx;
     const char *q_name;
     unsigned count_src = 0, count_dst = 0;
+    int dropped_datagram = 0;
     const int idx = q == &ctl->sc_buffered_packets[1].bpq_packets;
 
     /* Initialize input, removing packets from source queue, filtering by path.
@@ -4568,8 +4569,9 @@ send_ctl_resize_q (struct lsquic_send_ctl *ctl, struct lsquic_packets_tailq *q,
             LSQ_WARN("error resizing packets in %s queue", q_name);
             goto err;
         }
+        dropped_datagram |= prctx.prc_flags & PRC_DROPPED_DATAGRAM;
     }
-    if (count_dst < 1)
+    if (count_dst < 1 && !dropped_datagram)
     {
         LSQ_WARN("no output packets resizing %s queue", q_name);
         goto err;

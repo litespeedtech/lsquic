@@ -816,6 +816,45 @@ test_dcid_change_after_repath (int keep, unsigned len)
 
 
 static void
+test_resize_datagram (unsigned with_ping)
+{
+    struct accounting_test t;
+    struct lsquic_packet_out *packet;
+    unsigned len;
+
+    init_test(&t);
+    packet = lsquic_send_ctl_new_packet_out(&t.send_ctl, 0, PNS_APP, &t.path);
+    assert(packet);
+    len = lsquic_packet_out_avail(packet);
+    packet->po_data[0] = 0x31;
+    vint_write(packet->po_data + 1, len - 3, 1, 2);
+    memset(packet->po_data + 3, 0xA5, len - 3);
+    assert(0 == lsquic_packet_out_add_frame(packet, t.conn_pub.mm, 0,
+                                                QUIC_FRAME_DATAGRAM, 0, len));
+    packet->po_data_sz = packet->po_regen_sz = len;
+    packet->po_frame_types = 1 << QUIC_FRAME_DATAGRAM;
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, packet);
+    if (with_ping)
+    {
+        packet = new_ping_packet(&t, 1);
+        assert(0 == lsquic_packet_out_add_frame(packet, t.conn_pub.mm, 0,
+                                                    QUIC_FRAME_PING, 0, 1));
+        lsquic_send_ctl_scheduled_one(&t.send_ctl, packet);
+    }
+
+    set_dcid_len(&t.path, MAX_CID_LEN);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(!s_internal_error_count);
+    assert(t.send_ctl.sc_n_scheduled == with_ping);
+    packet = TAILQ_FIRST(&t.send_ctl.sc_scheduled_packets);
+    if (with_ping)
+        assert(packet && packet->po_frame_types == QUIC_FTBIT_PING);
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+}
+
+
+static void
 test_resize_mixed_packet_spaces (int fill_handshake)
 {
     static const unsigned char ack[] = { 0x02, 7, 0, 0, 0 };
@@ -1767,6 +1806,8 @@ main (void)
     test_dcid_change_after_repath(1, 4);
     test_dcid_change_after_repath(0, 8);
     test_dcid_change_after_repath(1, 8);
+    test_resize_datagram(0);
+    test_resize_datagram(1);
     test_resize_mixed_packet_spaces(0);
     test_resize_mixed_packet_spaces(1);
     test_append_after_dcid_change();
