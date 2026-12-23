@@ -2819,7 +2819,10 @@ the buffer to the correct pool.
 When resizing packets on a path, the send controller groups consecutive
 packets by packet number space and header type.  This keeps Handshake
 frames separate from application data and distinguishes 0-RTT from 1-RTT
-within the application packet number space.  If a DATAGRAM frame no longer
+within the application packet number space.  IETF mini connections leave
+room for a maximum-length DCID in 1-RTT packets because they do not record
+individual frames.  The send controller keeps these packets intact when
+resizing their neighbors after promotion.  If a DATAGRAM frame no longer
 fits in an empty packet, it is dropped without discarding other frames.
 
 Because stream data is written directly to the outgoing packet, the

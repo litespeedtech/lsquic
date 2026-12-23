@@ -142,6 +142,12 @@ ietf_v1_packout_max_header_size (const struct lsquic_conn *lconn,
     enum packet_out_flags flags, size_t dcid_len, enum header_type header_type,
     size_t token_sz)
 {
+    /* A mini connection's 1-RTT packets have no frame records.  Leave
+     * room for a longer DCID in case it changes during promotion.
+     */
+    if ((lconn->cn_flags & LSCONN_MINI) && dcid_len
+                                                && header_type == HETY_SHORT)
+        dcid_len = MAX_CID_LEN;
     if ((lconn->cn_flags & LSCONN_HANDSHAKE_DONE)
                                                 && header_type == HETY_SHORT)
         return ietf_v1_packout_header_size_short(flags, dcid_len);

@@ -816,13 +816,35 @@ test_dcid_change_after_repath (int keep, unsigned len)
 
 
 static void
-test_resize_datagram (unsigned with_ping)
+test_resize_mini_and_datagram (unsigned with_mini, unsigned with_ping)
 {
     struct accounting_test t;
-    struct lsquic_packet_out *packet;
+    struct lsquic_packet_out *mini, *packet;
     unsigned len;
 
     init_test(&t);
+    mini = NULL;
+    if (with_mini)
+    {
+        t.lconn.cn_flags |= LSCONN_MINI | LSCONN_SERVER;
+        mini = lsquic_packet_out_new(t.conn_pub.mm, NULL, 1, &t.lconn,
+                        IQUIC_PACKNO_LEN_1, NULL, NULL, &t.path, HETY_SHORT, 0);
+        assert(mini);
+        mini->po_header_type = HETY_SHORT;
+        mini->po_flags |= PO_MINI;
+        mini->po_loss_chain = mini;
+        mini->po_packno = ++t.send_ctl.sc_cur_packno;
+        lsquic_packet_out_set_pns(mini, PNS_APP);
+        mini->po_data[0] = 0x1E;    /* HANDSHAKE_DONE */
+        mini->po_data_sz = 1;
+        mini->po_frame_types = QUIC_FTBIT_HANDSHAKE_DONE;
+        lsquic_packet_out_zero_pad(mini);
+        t.lconn.cn_flags &= ~LSCONN_MINI;
+        lsquic_send_ctl_scheduled_one(&t.send_ctl, mini);
+        assert(lsquic_packet_out_total_sz(&t.lconn, mini)
+                    + MAX_CID_LEN - t.path.np_dcid.len <= t.path.np_pack_size);
+    }
+
     packet = lsquic_send_ctl_new_packet_out(&t.send_ctl, 0, PNS_APP, &t.path);
     assert(packet);
     len = lsquic_packet_out_avail(packet);
@@ -845,8 +867,16 @@ test_resize_datagram (unsigned with_ping)
     set_dcid_len(&t.path, MAX_CID_LEN);
     lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
     assert(!s_internal_error_count);
-    assert(t.send_ctl.sc_n_scheduled == with_ping);
+    assert(t.send_ctl.sc_n_scheduled == with_mini + with_ping);
     packet = TAILQ_FIRST(&t.send_ctl.sc_scheduled_packets);
+    if (with_mini)
+    {
+        assert(packet == mini);
+        assert(packet->po_data[0] == 0x1E);
+        assert(lsquic_packet_out_total_sz(&t.lconn, packet)
+                                                    <= t.path.np_pack_size);
+        packet = TAILQ_NEXT(packet, po_next);
+    }
     if (with_ping)
         assert(packet && packet->po_frame_types == QUIC_FTBIT_PING);
     assert_scheduled_accounting(&t);
@@ -1806,8 +1836,9 @@ main (void)
     test_dcid_change_after_repath(1, 4);
     test_dcid_change_after_repath(0, 8);
     test_dcid_change_after_repath(1, 8);
-    test_resize_datagram(0);
-    test_resize_datagram(1);
+    test_resize_mini_and_datagram(0, 0);
+    test_resize_mini_and_datagram(0, 1);
+    test_resize_mini_and_datagram(1, 1);
     test_resize_mixed_packet_spaces(0);
     test_resize_mixed_packet_spaces(1);
     test_append_after_dcid_change();

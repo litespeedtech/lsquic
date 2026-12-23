@@ -4428,6 +4428,15 @@ struct resize_many_packet_ctx
 };
 
 
+static int
+keep_mini_packet (const struct lsquic_send_ctl *ctl,
+                                    const struct lsquic_packet_out *packet)
+{
+    return (packet->po_flags & PO_MINI)
+                && packet_out_total_sz(packet) <= packet->po_path->np_pack_size;
+}
+
+
 static struct lsquic_packet_out *
 resize_many_next_packet (void *ctx)
 {
@@ -4435,7 +4444,8 @@ resize_many_next_packet (void *ctx)
     struct lsquic_packet_out *packet_out;
 
     packet_out = TAILQ_FIRST(&many_ctx->input_q);
-    if (!packet_out || lsquic_packet_out_pns(packet_out) != many_ctx->pns
+    if (!packet_out || keep_mini_packet(many_ctx->ctl, packet_out)
+                    || lsquic_packet_out_pns(packet_out) != many_ctx->pns
                     || packet_out->po_header_type != many_ctx->header_type)
         return NULL;
 
@@ -4544,6 +4554,20 @@ send_ctl_resize_q (struct lsquic_send_ctl *ctl, struct lsquic_packets_tailq *q,
      */
     while ((packet_out = TAILQ_FIRST(&many_ctx.input_q)))
     {
+        /* Keep promoted mini packets intact when resizing their neighbors.
+         * The mini connection does not record individual frames.
+         */
+        if (keep_mini_packet(ctl, packet_out))
+        {
+            assert(q == &ctl->sc_scheduled_packets);
+            TAILQ_REMOVE(&many_ctx.input_q, packet_out, po_next);
+            if (packet_out->po_flags & PO_ENCRYPTED)
+                send_ctl_return_enc_data(ctl, packet_out);
+            packet_out->po_packno = send_ctl_next_packno(ctl);
+            send_ctl_sched_append(ctl, packet_out);
+            ++count_dst;
+            continue;
+        }
         many_ctx.pns = lsquic_packet_out_pns(packet_out);
         many_ctx.header_type = packet_out->po_header_type;
         lsquic_packet_resize_init(&prctx, ctl->sc_enpub, lconn, &many_ctx,
