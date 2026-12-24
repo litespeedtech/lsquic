@@ -16,6 +16,7 @@
 #include "lsquic_hash.h"
 #include "lsquic_conn.h"
 #include "lsquic_parse.h"
+#include "lsquic_enc_sess.h"
 
 struct test {
     /* Inputs. */
@@ -73,6 +74,44 @@ run_test (const struct test *const test)
     if (test->len > 0)
         assert(("Packet contents are correct",
             0 == memcmp(out, test->out, len)));
+}
+
+
+static void
+test_packet_size (enum lsquic_version version, int server)
+{
+    struct lsquic_conn conn = LSCONN_INITIALIZER_CIDLEN(conn, 8);
+    struct network_path path = { .np_dcid.len = 8 };
+    struct lsquic_packet_out packet = {
+        .po_flags = PO_CONN_ID,
+        .po_path = &path,
+        .po_header_type = HETY_SHORT,
+        .po_data_sz = 100,
+        .po_packno = 1,
+    };
+    enum packno_bits bits;
+    unsigned char buf[GQUIC_MAX_PUBHDR_SZ];
+    unsigned off, len;
+    int header_sz;
+
+    conn.cn_version = version;
+    conn.cn_pf = select_pf_by_ver(version);
+    conn.cn_esf_c = select_esf_common_by_ver(version);
+    conn.cn_flags = LSCONN_HANDSHAKE_DONE;
+    if (server)
+        conn.cn_flags |= LSCONN_SERVER;
+    if ((1 << version) & LSQUIC_IETF_VERSIONS)
+        conn.cn_flags |= LSCONN_IETF;
+
+    for (bits = PACKNO_BITS_0; bits <= PACKNO_BITS_3; ++bits)
+    {
+        lsquic_packet_out_set_packno_bits(&packet, bits);
+        header_sz = conn.cn_pf->pf_gen_reg_pkt_header(&conn, &packet,
+                                                buf, sizeof(buf), &off, &len);
+        assert(header_sz > 0);
+        assert(conn.cn_pf->pf_packout_size(&conn, &packet)
+                == header_sz + packet.po_data_sz + conn.cn_esf_c->esf_tag_len);
+    }
 }
 
 
@@ -230,7 +269,15 @@ main (void)
 
     };
 
+    enum lsquic_version version;
     unsigned i;
+
+    for (version = LSQVER_043; version < LSQVER_RESVED; ++version)
+    {
+        test_packet_size(version, 0);
+        test_packet_size(version, 1);
+    }
+
     for (i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i)
         run_test(&tests[i]);
     return 0;

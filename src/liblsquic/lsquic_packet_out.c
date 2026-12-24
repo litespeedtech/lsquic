@@ -32,6 +32,27 @@
 typedef char _stream_rec_arr_is_at_most_64bytes[
                                 (sizeof(struct frame_rec_arr) <= 64)? 1: - 1];
 
+#if __GNUC__ && LSQUIC_EXTRA_CHECKS
+size_t
+lsquic_packet_out_sent_total_sz (const struct lsquic_conn *lconn,
+                                const struct lsquic_packet_out *packet_out)
+{
+    size_t size;
+
+    size = lsquic_packet_out_total_sz(lconn, packet_out);
+    if ((lconn->cn_flags & LSCONN_IETF)
+        && !(packet_out->po_flags & PO_NOENCRYPT)
+        && (packet_out->po_header_type != HETY_SHORT
+                                || (packet_out->po_flags & PO_CONN_ID)))
+    {
+        size -= packet_out->po_path->np_dcid.len;
+        size += packet_out->po_dcid_len;
+    }
+    return size;
+}
+#endif
+
+
 static struct frame_rec *
 frec_one_pofi_first (struct packet_out_frec_iter *pofi,
                      struct lsquic_packet_out *packet_out)
@@ -405,11 +426,11 @@ lsquic_packet_out_ack_streams (lsquic_packet_out_t *packet_out)
 void
 lsquic_packet_out_zero_pad (lsquic_packet_out_t *packet_out)
 {
-    if (packet_out->po_n_alloc > packet_out->po_data_sz)
+    if (packet_out->po_data_limit > packet_out->po_data_sz)
     {
         memset(packet_out->po_data + packet_out->po_data_sz, 0,
-                            packet_out->po_n_alloc - packet_out->po_data_sz);
-        packet_out->po_data_sz = packet_out->po_n_alloc;
+                                        lsquic_packet_out_avail(packet_out));
+        packet_out->po_data_sz = packet_out->po_data_limit;
         packet_out->po_frame_types |= 1 << QUIC_FRAME_PADDING;
     }
 }

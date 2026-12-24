@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 #define LSQUIC_MAJOR_VERSION 4
-#define LSQUIC_MINOR_VERSION 13
+#define LSQUIC_MINOR_VERSION 14
 #define LSQUIC_PATCH_VERSION 0
 
 #define LSQUIC_QUOTE(x)     #x

@@ -1711,7 +1711,7 @@ enum loss_record_ecn_feedback
 static void
 test_loss_record_ecn (enum lsquic_cc cc_algo, unsigned flags, int tlp)
 {
-    static const enum ecn codepoints[] = { ECN_ECT0, ECN_ECT1, ECN_NOT_ECT, };
+    static const unsigned codepoints[] = { ECN_ECT0, ECN_ECT1, ECN_NOT_ECT, };
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet, *record;
     struct ack_info acki;
@@ -1737,6 +1737,8 @@ test_loss_record_ecn (enum lsquic_cc cc_algo, unsigned flags, int tlp)
                 lsquic_send_ctl_expire_all(&t.send_ctl);
             record = TAILQ_FIRST(&t.send_ctl.sc_unacked_packets[PNS_APP]);
             assert(record->po_flags & PO_LOSS_REC);
+            assert(lsquic_packet_out_pns(record) == PNS_APP);
+            assert(lsquic_packet_out_ecn(record) == codepoints[i]);
             assert(!!(record->po_lflags & POL_TLP_PENDING) == tlp);
 
             if (feedback == LOSS_REC_ECN_REORDERED)

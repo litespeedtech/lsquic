@@ -195,6 +195,8 @@ lsquic_packet_resize_next (struct packet_resize_ctx *prctx)
         }
         new->po_data_sz += w;
         new->po_frame_types |= 1 << frec->fe_frame_type;
+        if (frec->fe_frame_type == QUIC_FRAME_CRYPTO)
+            new->po_flags |= prctx->prc_cur_packet->po_flags & PO_HELLO;
         if (0 == lsquic_packet_out_avail(new))
             new->po_flags |= PO_STREAM_END;
         if (prctx->prc_data_frame.df_size == prctx->prc_data_frame.df_read_off)
@@ -239,6 +241,8 @@ lsquic_packet_resize_next (struct packet_resize_ctx *prctx)
         }
         new->po_data_sz += frec->fe_len;
         new->po_frame_types |= 1 << frec->fe_frame_type;
+        if (frec->fe_frame_type == QUIC_FRAME_ACK)
+            new->po_ack2ed = prctx->prc_cur_packet->po_ack2ed;
         LSQ_DEBUG("copy %hu-byte %s frame into new packet", frec->fe_len,
                                     frame_type_2_str[frec->fe_frame_type]);
         if (frec->fe_frame_type == QUIC_FRAME_RST_STREAM)
@@ -247,6 +251,19 @@ lsquic_packet_resize_next (struct packet_resize_ctx *prctx)
         if (lsquic_packet_out_avail(new) > 0)
             if (frec = packet_resize_get_frec(prctx), frec != NULL)
                 goto proc_frec;
+    }
+    else if (frec->fe_frame_type == QUIC_FRAME_DATAGRAM && !new->po_data_sz)
+    {
+        /* A DATAGRAM that cannot fit even in an empty packet cannot be
+         * split.  Drop just this frame and keep any following frames.
+         */
+        prctx->prc_flags |= PRC_DROPPED_DATAGRAM;
+        prctx->prc_cur_frec = NULL;
+        if (frec = packet_resize_get_frec(prctx), frec != NULL)
+            goto proc_frec;
+        lsquic_packet_out_destroy(new, prctx->prc_enpub,
+                                                new->po_path->np_peer_ctx);
+        return NULL;
     }
 
   done:

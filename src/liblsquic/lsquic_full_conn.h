@@ -36,24 +36,6 @@ lsquic_ietf_full_conn_server_new (struct lsquic_engine_public *,
                unsigned flags /* Only FC_SERVER and FC_HTTP */,
                struct lsquic_conn *mini_conn);
 
-struct dcid_elem
-{
-    /* This is never both in the hash and on the retirement list */
-    union {
-        struct lsquic_hash_elem     hash_el;
-        TAILQ_ENTRY(dcid_elem)      next_to_ret;
-    }                           de_u;
-#define de_hash_el de_u.hash_el
-#define de_next_to_ret de_u.next_to_ret
-    lsquic_cid_t                de_cid;
-    unsigned                    de_seqno;
-    enum {
-        DE_SRST     = 1 << 0, /* de_srst is set */
-        DE_ASSIGNED = 1 << 1, /* de_cid has been assigned to a path */
-    }                           de_flags;
-    unsigned char               de_srst[IQUIC_SRESET_TOKEN_SZ];
-};
-
 int
 lsquic_gquic_full_conn_srej (struct lsquic_conn *);
 

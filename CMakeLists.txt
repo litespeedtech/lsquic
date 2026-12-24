@@ -14,6 +14,7 @@ OPTION(LSQUIC_SHARED_LIB "Compile as shared librarry" OFF)
 OPTION(LSQUIC_DEVEL "Compile in development mode" OFF)
 OPTION(LSQUIC_WEBTRANSPORT "Enable WebTransport support" OFF)
 OPTION(LSQUIC_ASAN "Enable AddressSanitizer in Debug builds" ON)
+OPTION(LSQUIC_DCID_HARNESS "Build the DCID end-to-end harness in non-Debug builds" OFF)
 
 INCLUDE(GNUInstallDirs)
 INCLUDE(CheckSymbolExists)
@@ -405,11 +406,24 @@ ENDIF()
 
 add_subdirectory(src)
 
+# Build benchmarks explicitly, including in optimized builds without asserts.
+IF(LSQUIC_TESTS)
+    FOREACH(BENCH test_packet_out_layout_bench test_packet_out_bw_bench)
+        ADD_EXECUTABLE(${BENCH} EXCLUDE_FROM_ALL tests/${BENCH}.c)
+        TARGET_INCLUDE_DIRECTORIES(${BENCH} PRIVATE src/liblsquic)
+        TARGET_COMPILE_DEFINITIONS(${BENCH} PRIVATE LSQUIC_TEST=1)
+        TARGET_LINK_LIBRARIES(${BENCH} ${LIBS})
+    ENDFOREACH()
+ENDIF()
+
 IF(LSQUIC_TESTS AND CMAKE_BUILD_TYPE STREQUAL "Debug")
     # Our test framework relies on assertions, only compile if assertions are
     # enabled.
     #
     enable_testing()
+    TARGET_COMPILE_DEFINITIONS(lsquic PRIVATE
+                                        LSQUIC_TEST_DCID_RETIREMENT=1
+                                        LSQUIC_TEST_DCID_HOOKS=1)
 
     # Enable parallel test execution with CTest
     include(ProcessorCount)
@@ -430,6 +444,15 @@ IF(LSQUIC_TESTS AND CMAKE_BUILD_TYPE STREQUAL "Debug")
     endif()
 
     add_subdirectory(tests)
+ELSEIF(LSQUIC_DCID_HARNESS AND NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
+    # The DCID harness checks its results without assert(), so that it can
+    # exercise Release builds.
+    enable_testing()
+    TARGET_COMPILE_DEFINITIONS(lsquic PRIVATE LSQUIC_TEST_DCID_HOOKS=1)
+    ADD_EXECUTABLE(test_dcid_e2e tests/test_dcid_e2e.c)
+    TARGET_INCLUDE_DIRECTORIES(test_dcid_e2e PRIVATE src/liblsquic)
+    TARGET_LINK_LIBRARIES(test_dcid_e2e ${LIBS})
+    ADD_TEST(dcid_e2e test_dcid_e2e)
 ENDIF()
 
 
