@@ -114,6 +114,7 @@ typedef struct lsquic_packet_out
         PO_LONGHEAD = (1 <<16),
         PO_ACKED_LOSS_CHAIN = (1<<17),
         PO_BW_PROBE_FILL = (1 <<18),    /* Extra data to improve bandwidth estimation accuracy */
+        PO_TOSPLIT  = (1 <<19),         /* On pending split queue */
 
 #define POIPv6_SHIFT 20
         PO_IPv6     = (1 <<20),         /* Set if pmi_allocate was passed is_ipv6=1,
@@ -124,9 +125,9 @@ typedef struct lsquic_packet_out
         PO_RETX     = (1 <<25),         /* Retransmitted packet: don't append to it */
         PO_POISON   = (1 <<26),         /* Used to detect opt-ACK attack */
         PO_LOSS_REC = (1 <<27),         /* This structure is a loss record */
-        /* Only one of PO_SCHED, PO_UNACKED, or PO_LOST can be set.  If pressed
-         * for room in the enum, we can switch to using two bits to represent
-         * this information.
+        /* Only one of PO_SCHED, PO_UNACKED, PO_LOST, or PO_TOSPLIT can be set.
+         * If pressed for room in the enum, we can switch to using three bits
+         * to represent this information, including no queue membership.
          */
         PO_UNACKED  = (1 <<28),         /* On unacked queue */
         PO_LOST     = (1 <<29),         /* On lost queue */

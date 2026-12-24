@@ -3935,6 +3935,8 @@ ietf_full_conn_ci_is_tickable (struct lsquic_conn *lconn)
             LSQ_DEBUG("tickable: has sendable packets");
             return 1;   /* Don't check can_send: already on scheduled queue */
         }
+        if (!TAILQ_EMPTY(&conn->ifc_send_ctl.sc_tosplit_packets))
+            goto check_can_send;
         if (conn->ifc_conn.cn_flags & LSCONN_SEND_BLOCKED)
         {
             LSQ_DEBUG("tickable: send DATA_BLOCKED frame");
@@ -12949,6 +12951,8 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6,
     lsquic_malo_destroy(conn.ifc_pub.packet_out_malo);
     lsquic_mm_cleanup(&enpub.enp_mm);
 }
+
+
 #endif /* LSQUIC_TEST_DCID_RETIREMENT */
 
 

@@ -42,6 +42,11 @@ and cache-friendly layouts unless a deliberate change is required.  Pay close
 attention to connection refcounts and to flags that record queue or heap
 membership.
 
+Optimize the common case first.  Prefer additional work and temporary
+performance costs in exceptional cases over recurring allocations, copies,
+checks, or reduced packet capacity in ordinary traffic.  Preserve protocol
+correctness while making this tradeoff.
+
 Keep receive-side validation to the checks needed for protocol correctness,
 safe parsing, and bounded resource use.  When an RFC gives receivers discretion
 and lsquic already handles the input safely, add the optional check only if it
@@ -140,10 +145,13 @@ Follow the surrounding file and these project conventions:
 - Avoid bitfields.  Use enum bitmasks for flags and `signed char` for boolean
   structure members where appropriate.
 - Use uppercase hexadecimal digits.
-- Use ternary expressions sparingly.  Prefer an explicit `if`/`else` when
-  returning a status or reporting success or failure, even when the ternary
-  fits on one line.  A short ternary is fine for a simple choice of values,
-  such as selecting a string for a log message.
+- Use explicit `if`/`else` for conditional value selection.  Do not use
+  ternary expressions in assignments, initializers, or return statements,
+  even when they fit on one line.  When one condition selects several
+  values, group the assignments in one `if`/`else` block.  A short inline
+  ternary choosing between string literals for a log message is acceptable.
+  Do not use nested or multiline ternaries.  Apply this guidance to new and
+  changed code; do not rewrite unrelated existing expressions.
 - Parenthesize bitwise subexpressions when used with logical operators or
   comparisons, even when operator precedence makes them unambiguous.
 - Prefer an explicit `else` when both branches return.  This is the opposite

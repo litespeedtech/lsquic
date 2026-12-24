@@ -57,6 +57,7 @@ enum send_ctl_flags {
     SC_ROUGH_RTT    =  1 << 22,
     SC_BW_SAMPLER_INIT = 1 << 23, /* bw_sampler is initialized */
     SC_KEEP_BW_SAMPLER = 1 << 24, /* keep bw sampler for conn lifetime */
+    SC_CHECK_BUFFERED_SIZE = 1 << 25,
 #if LSQUIC_DEVEL
     SC_DYN_PTHRESH  =  1 << 31u,    /* dynamic packet threshold enabled */
 #endif
@@ -102,6 +103,7 @@ typedef struct lsquic_send_ctl {
     /* Second section: everything else. */
     struct lsquic_packets_tailq     sc_scheduled_packets,
                                     sc_0rtt_stash,
+                                    sc_tosplit_packets,
                                     sc_lost_packets;
     struct buf_packet_q             sc_buffered_packets[BPT_OTHER_PRIO + 1];
     const struct ver_neg           *sc_ver_neg;

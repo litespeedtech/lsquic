@@ -2810,11 +2810,13 @@ when the packet is just about to be sent, during encryption.  This
 buffer -- header and the encrypted payload are stored in a buffer
 pointed to by ``po_enc_data``.
 
-The send controller updates the writable payload limit of scheduled and
-buffered packets when the DCID length or path MTU changes.  Even if the
-current payload fits, a larger header leaves less room to append frames.
-The original allocation size stays fixed so the memory manager can return
-the buffer to the correct pool.
+When a DCID changes length, the send controller updates the writable payload
+limit of fitting scheduled packets and moves oversized scheduled packets to
+``sc_tosplit_packets``.  Buffered packets are checked when scheduled; a
+controller flag enables this extra size check until both buffered queues drain.
+Their existing allocation remains usable while they wait.  The original
+allocation size stays fixed so the memory manager can return the buffer to
+the correct pool.  MTU changes continue to use the eager queue resizer.
 
 When resizing packets on a path, the send controller groups consecutive
 packets by packet number space and header type.  This keeps Handshake
@@ -3090,6 +3092,21 @@ This queue holds lost packets. These packets are removed from the
 Unacked Queue when it is decided that they have been lost. Packets on
 this queue get rescheduled after connection schedules a packet with
 control frames, as those have higher priority.
+
+Pending Split Queue
+-------------------
+
+This queue holds packets removed from the Scheduled Queue because a longer
+DCID made them too large.  Membership describes why a packet is waiting, not
+whether its data was transmitted previously.  It shares the Lost Queue's
+splitting machinery and is serviced after lost packets, subject to send
+permission.  Unacked and buffered packets do not enter this queue.
+
+Enqueuing a packet here reports no congestion loss.  Rescheduling this work
+does not increment retransmission statistics.  Non-retransmittable contents
+are discarded during rescheduling, with fresh ACK generation requested when
+necessary.  Pending split packets participate in path changes, packet-number
+space disposal, loss-chain removal, and connection cleanup.
 
 0-RTT Stash Queue
 -----------------
