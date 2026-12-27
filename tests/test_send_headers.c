@@ -212,12 +212,20 @@ static void
 init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
         unsigned initial_stream_window, enum stream_ctor_flags addl_ctor_flags)
 {
+    unsigned flags = 0;
     int s;
     memset(tobjs, 0, sizeof(*tobjs));
     LSCONN_INITIALIZE(&tobjs->lconn);
-    tobjs->lconn.cn_pf = select_pf_by_ver(LSQVER_I001);
-    tobjs->lconn.cn_version = LSQVER_I001;
-    tobjs->lconn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
+    if (addl_ctor_flags & SCF_IETF)
+    {
+        tobjs->lconn.cn_version = LSQVER_I001;
+        tobjs->lconn.cn_flags |= LSCONN_IETF;
+        flags = SC_IETF;
+    }
+    else
+        tobjs->lconn.cn_version = LSQVER_043;
+    tobjs->lconn.cn_pf = select_pf_by_ver(tobjs->lconn.cn_version);
+    tobjs->lconn.cn_esf_c = select_esf_common_by_ver(tobjs->lconn.cn_version);
     network_path.np_pack_size = IQUIC_MAX_IPv4_PACKET_SZ;
     tobjs->lconn.cn_if = &our_conn_if;
     lsquic_mm_init(&tobjs->eng_pub.enp_mm);
@@ -243,7 +251,7 @@ init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
     tobjs->eng_pub.enp_settings.es_max_header_sets =
                                          LSQUIC_DF_MAX_HEADER_SETS_CLIENT;
     lsquic_send_ctl_init(&tobjs->send_ctl, &tobjs->alset, &tobjs->eng_pub,
-        &tobjs->ver_neg, &tobjs->conn_pub, 0);
+                                    &tobjs->ver_neg, &tobjs->conn_pub, flags);
     tobjs->stream_if = &stream_if;
     tobjs->stream_if_ctx = NULL;
     tobjs->ctor_flags = SCF_CALL_ON_NEW|SCF_DI_AUTOSWITCH|SCF_HTTP
