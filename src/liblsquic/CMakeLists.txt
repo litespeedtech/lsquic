@@ -14,6 +14,7 @@ SET(lsquic_STAT_SRCS
     lsquic_crt_compress.c
     lsquic_crypto.c
     lsquic_cubic.c
+    lsquic_dcid_set.c
     lsquic_di_error.c
     lsquic_di_hash.c
     lsquic_di_nocopy.c

@@ -723,6 +723,486 @@ test_cidlen_change_adjusts_cached_sizes (void)
 
 
 static void
+test_dcid_changed_reconciles_packets (void)
+{
+    struct accounting_test t;
+    struct lsquic_packet_out *packet_out;
+    unsigned acct, avail;
+
+    init_test(&t);
+    packet_out = schedule_ping_packet(&t, 1);
+    assert(packet_out == lsquic_send_ctl_next_packet_to_send(&t.send_ctl,
+                                                                        NULL));
+    cache_and_delay(&t, packet_out);
+    acct = packet_out->po_acct_sz;
+    t.path.np_dcid.idbuf[0] ^= 0xFF;
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, t.path.np_dcid.len);
+    assert(t.n_returns == 1);
+    assert(!(packet_out->po_flags & (PO_ENCRYPTED|PO_SENT_SZ)));
+    assert(!packet_out->po_enc_data);
+    assert(packet_out->po_acct_sz == acct);
+    assert_scheduled_accounting(&t);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(packet_out->po_acct_sz == acct + 12);
+    assert_scheduled_accounting(&t);
+    set_dcid_len(&t.path, 4);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 20);
+    assert(packet_out->po_acct_sz == acct - 4);
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+
+    init_test(&t);
+    packet_out = lsquic_send_ctl_new_packet_out(&t.send_ctl, 1, PNS_APP,
+                                                                    &t.path);
+    assert(packet_out);
+    avail = lsquic_packet_out_avail(packet_out);
+    memset(packet_out->po_data, 0, avail);
+    packet_out->po_data[0] = 1;
+    packet_out->po_data_sz = avail;
+    packet_out->po_frame_types = QUIC_FTBIT_PING | QUIC_FTBIT_PADDING;
+    assert(0 == lsquic_packet_out_add_frame(packet_out, t.conn_pub.mm, 0,
+                                            QUIC_FRAME_PING, 0, 1));
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, packet_out);
+    assert(lsquic_packet_out_total_sz(&t.lconn, packet_out)
+                                                    == t.path.np_pack_size);
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    TAILQ_FOREACH(packet_out, &t.send_ctl.sc_scheduled_packets, po_next)
+        assert(lsquic_packet_out_total_sz(&t.lconn, packet_out)
+                                                    <= t.path.np_pack_size);
+    assert(!s_internal_error_count);
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+
+    init_test(&t);
+    packet_out = schedule_ping_packet(&t, 1);
+    assert(packet_out == lsquic_send_ctl_next_packet_to_send(&t.send_ctl,
+                                                                        NULL));
+    packet_out->po_sent_sz = lsquic_packet_out_total_sz(&t.lconn, packet_out);
+    packet_out->po_dcid_len = t.path.np_dcid.len;
+    packet_out->po_flags |= PO_SENT_SZ;
+    packet_out->po_sent = 1000;
+    assert(0 == lsquic_send_ctl_sent_packet(&t.send_ctl, packet_out));
+    acct = packet_out->po_sent_sz;
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(lsquic_packet_out_sent_sz(&t.lconn, packet_out) == acct);
+    cleanup_test(&t);
+}
+
+
+static void
+test_dcid_change_after_repath (int keep, unsigned len)
+{
+    struct accounting_test t;
+    struct network_path path;
+    struct lsquic_packet_out *packet;
+
+    init_test(&t);
+    packet = schedule_ping_packet(&t, 1);
+    path = t.path;
+    path.np_path_id = 1;
+    set_dcid_len(&path, 12);
+    t.conn_pub.path = &path;
+    lsquic_send_ctl_repath(&t.send_ctl, &t.path, &path, keep);
+    set_dcid_len(&path, len);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &path, 12);
+    assert(packet->po_acct_sz == lsquic_packet_out_total_sz(&t.lconn, packet));
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+}
+
+
+static void
+test_resize_mini_and_datagram (unsigned with_mini, unsigned with_ping)
+{
+    struct accounting_test t;
+    struct lsquic_packet_out *mini, *packet;
+    unsigned len;
+
+    init_test(&t);
+    mini = NULL;
+    if (with_mini)
+    {
+        t.lconn.cn_flags |= LSCONN_MINI | LSCONN_SERVER;
+        mini = lsquic_packet_out_new(t.conn_pub.mm, NULL, 1, &t.lconn,
+                        IQUIC_PACKNO_LEN_1, NULL, NULL, &t.path, HETY_SHORT, 0);
+        assert(mini);
+        mini->po_header_type = HETY_SHORT;
+        mini->po_flags |= PO_MINI;
+        mini->po_loss_chain = mini;
+        mini->po_packno = ++t.send_ctl.sc_cur_packno;
+        lsquic_packet_out_set_pns(mini, PNS_APP);
+        mini->po_data[0] = 0x1E;    /* HANDSHAKE_DONE */
+        mini->po_data_sz = 1;
+        mini->po_frame_types = QUIC_FTBIT_HANDSHAKE_DONE;
+        lsquic_packet_out_zero_pad(mini);
+        t.lconn.cn_flags &= ~LSCONN_MINI;
+        lsquic_send_ctl_scheduled_one(&t.send_ctl, mini);
+        assert(lsquic_packet_out_total_sz(&t.lconn, mini)
+                    + MAX_CID_LEN - t.path.np_dcid.len <= t.path.np_pack_size);
+    }
+
+    packet = lsquic_send_ctl_new_packet_out(&t.send_ctl, 0, PNS_APP, &t.path);
+    assert(packet);
+    len = lsquic_packet_out_avail(packet);
+    packet->po_data[0] = 0x31;
+    vint_write(packet->po_data + 1, len - 3, 1, 2);
+    memset(packet->po_data + 3, 0xA5, len - 3);
+    assert(0 == lsquic_packet_out_add_frame(packet, t.conn_pub.mm, 0,
+                                                QUIC_FRAME_DATAGRAM, 0, len));
+    packet->po_data_sz = packet->po_regen_sz = len;
+    packet->po_frame_types = 1 << QUIC_FRAME_DATAGRAM;
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, packet);
+    if (with_ping)
+    {
+        packet = new_ping_packet(&t, 1);
+        assert(0 == lsquic_packet_out_add_frame(packet, t.conn_pub.mm, 0,
+                                                    QUIC_FRAME_PING, 0, 1));
+        lsquic_send_ctl_scheduled_one(&t.send_ctl, packet);
+    }
+
+    set_dcid_len(&t.path, MAX_CID_LEN);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(!TAILQ_EMPTY(&t.send_ctl.sc_tosplit_packets));
+    t.send_ctl.sc_flags &= ~SC_PACE;
+    lsquic_send_ctl_reschedule_packets(&t.send_ctl);
+    assert(TAILQ_EMPTY(&t.send_ctl.sc_tosplit_packets));
+    assert(!s_internal_error_count);
+    assert(t.send_ctl.sc_n_scheduled == with_mini + with_ping);
+    packet = TAILQ_FIRST(&t.send_ctl.sc_scheduled_packets);
+    if (with_mini)
+    {
+        assert(packet == mini);
+        assert(packet->po_data[0] == 0x1E);
+        assert(lsquic_packet_out_total_sz(&t.lconn, packet)
+                                                    <= t.path.np_pack_size);
+        packet = TAILQ_NEXT(packet, po_next);
+    }
+    if (with_ping)
+        assert(packet && packet->po_frame_types == QUIC_FTBIT_PING);
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+}
+
+
+static void
+test_resize_mixed_packet_spaces (int fill_handshake)
+{
+    static const unsigned char ack[] = { 0x02, 7, 0, 0, 0 };
+    struct accounting_test t;
+    struct lsquic_stream crypto = { .id = UINT64_MAX };
+    struct lsquic_packet_out *packet;
+    struct stream_frame frame;
+    unsigned data_sz, off, n_hsk, n_app;
+    int len;
+
+    init_test(&t);
+    t.lconn.cn_flags &= ~LSCONN_HANDSHAKE_DONE;
+    CN_SCID(&t.lconn)->len = 8;
+    packet = lsquic_send_ctl_new_packet_out(&t.send_ctl, 0, PNS_HSK, &t.path);
+    assert(packet);
+    memcpy(packet->po_data, ack, sizeof(ack));
+    packet->po_ack2ed = 7;
+    packet->po_regen_sz = sizeof(ack);
+    assert(0 == lsquic_packet_out_add_frame(packet, t.conn_pub.mm, 0,
+                                            QUIC_FRAME_ACK, 0, sizeof(ack)));
+    off = sizeof(ack);
+    if (fill_handshake)
+        data_sz = lsquic_packet_out_avail(packet) - off - 4;
+    else
+        data_sz = 64;
+    packet->po_data[off] = 0x06;
+    packet->po_data[off + 1] = 0;
+    vint_write(packet->po_data + off + 2, data_sz, 1, 2);
+    memset(packet->po_data + off + 4, 0xA5, data_sz);
+    assert(0 == lsquic_packet_out_add_stream(packet, t.conn_pub.mm, &crypto,
+                                        QUIC_FRAME_CRYPTO, off, data_sz + 4));
+    packet->po_data_sz = off + data_sz + 4;
+    packet->po_frame_types = QUIC_FTBIT_ACK | QUIC_FTBIT_CRYPTO;
+    packet->po_flags |= PO_HELLO;
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, packet);
+
+    /* The handshake is complete but has not yet been confirmed. */
+    t.lconn.cn_flags |= LSCONN_HANDSHAKE_DONE;
+    packet = new_ping_packet(&t, 1);
+    assert(0 == lsquic_packet_out_add_frame(packet, t.conn_pub.mm, 0,
+                                                    QUIC_FRAME_PING, 0, 1));
+    if (!fill_handshake)
+        lsquic_packet_out_zero_pad(packet);
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, packet);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_resize(&t.send_ctl);
+    assert(!s_internal_error_count);
+    off = n_hsk = n_app = 0;
+    TAILQ_FOREACH(packet, &t.send_ctl.sc_scheduled_packets, po_next)
+    {
+        assert(lsquic_packet_out_total_sz(&t.lconn, packet)
+                                                    <= t.path.np_pack_size);
+        if (lsquic_packet_out_pns(packet) == PNS_HSK)
+        {
+            assert(!n_app);
+            assert(packet->po_header_type == HETY_HANDSHAKE);
+            assert(packet->po_flags & PO_LONGHEAD);
+            assert(packet->po_flags & PO_HELLO);
+            assert(packet->po_frame_types & QUIC_FTBIT_CRYPTO);
+            if (n_hsk == 0)
+            {
+                assert(packet->po_frame_types & QUIC_FTBIT_ACK);
+                assert(packet->po_ack2ed == 7);
+                assert(packet->po_regen_sz == sizeof(ack));
+                assert(0 == memcmp(packet->po_data, ack, sizeof(ack)));
+            }
+            else
+                assert(!(packet->po_frame_types & QUIC_FTBIT_ACK));
+            len = packet->po_data_sz - packet->po_regen_sz;
+            assert(len == t.lconn.cn_pf->pf_parse_crypto_frame(
+                    packet->po_data + packet->po_regen_sz, len, &frame));
+            assert(frame.data_frame.df_offset == off);
+            off += frame.data_frame.df_size;
+            ++n_hsk;
+        }
+        else
+        {
+            assert(lsquic_packet_out_pns(packet) == PNS_APP);
+            assert(packet->po_header_type == HETY_SHORT);
+            assert(!(packet->po_flags & (PO_LONGHEAD | PO_HELLO)));
+            assert(packet->po_frame_types == QUIC_FTBIT_PING);
+            ++n_app;
+        }
+    }
+    assert(off == data_sz && n_app == 1);
+    assert(n_hsk == (fill_handshake ? 2u : 1u));
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+}
+
+
+static void
+test_deferred_crypto_split (int application, unsigned action)
+{
+    static const unsigned char ack[] = { 0x02, 7, 0, 0, 0 };
+    struct accounting_test t;
+    struct lsquic_stream crypto = { .id = UINT64_MAX };
+    struct lsquic_packet_out *packet;
+    struct stream_frame frame;
+    unsigned data_sz, off, n_hsk, n_app;
+    int len;
+
+    const int fill_handshake = 1;
+
+    init_test(&t);
+    t.send_ctl.sc_flags &= ~SC_PACE;
+    if (!application)
+        t.lconn.cn_flags &= ~LSCONN_HANDSHAKE_DONE;
+    CN_SCID(&t.lconn)->len = 8;
+    packet = lsquic_send_ctl_new_packet_out(&t.send_ctl, 0,
+                                application ? PNS_APP : PNS_HSK, &t.path);
+    assert(packet);
+    memcpy(packet->po_data, ack, sizeof(ack));
+    packet->po_ack2ed = 7;
+    packet->po_regen_sz = sizeof(ack);
+    assert(0 == lsquic_packet_out_add_frame(packet, t.conn_pub.mm, 0,
+                                            QUIC_FRAME_ACK, 0, sizeof(ack)));
+    off = sizeof(ack);
+    if (fill_handshake)
+        data_sz = lsquic_packet_out_avail(packet) - off - 4;
+    else
+        data_sz = 64;
+    packet->po_data[off] = 0x06;
+    packet->po_data[off + 1] = 0;
+    vint_write(packet->po_data + off + 2, data_sz, 1, 2);
+    memset(packet->po_data + off + 4, 0xA5, data_sz);
+    assert(0 == lsquic_packet_out_add_stream(packet, t.conn_pub.mm, &crypto,
+                                        QUIC_FRAME_CRYPTO, off, data_sz + 4));
+    packet->po_data_sz = off + data_sz + 4;
+    packet->po_frame_types = QUIC_FTBIT_ACK | QUIC_FTBIT_CRYPTO;
+    packet->po_flags |= PO_HELLO;
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, packet);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(t.send_ctl.sc_n_scheduled == 0);
+    assert(TAILQ_EMPTY(&t.send_ctl.sc_lost_packets));
+    assert(TAILQ_FIRST(&t.send_ctl.sc_tosplit_packets) == packet);
+    assert(packet->po_flags & PO_TOSPLIT);
+    assert(t.send_ctl.sc_n_in_flight_all == 0);
+    assert(lsquic_send_ctl_lost_ack(&t.send_ctl));
+    if (action == 1)
+    {
+        lsquic_send_ctl_empty_pns(&t.send_ctl,
+                                        application ? PNS_APP : PNS_HSK);
+        assert(TAILQ_EMPTY(&t.send_ctl.sc_tosplit_packets));
+        cleanup_test(&t);
+        return;
+    }
+    else if (action == 2)
+    {
+        cleanup_test(&t);
+        return;
+    }
+    else if (action == 3)
+    {
+        set_dcid_len(&t.path, 4);
+        lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 20);
+    }
+    assert(lsquic_send_ctl_reschedule_packets(&t.send_ctl) > 0);
+    assert(TAILQ_EMPTY(&t.send_ctl.sc_tosplit_packets));
+#if LSQUIC_CONN_STATS
+    assert(t.stats.out.retx_packets == 0);
+#endif
+    assert(!s_internal_error_count);
+    off = n_hsk = n_app = 0;
+    TAILQ_FOREACH(packet, &t.send_ctl.sc_scheduled_packets, po_next)
+    {
+        assert(lsquic_packet_out_total_sz(&t.lconn, packet)
+                                                    <= t.path.np_pack_size);
+        if (lsquic_packet_out_pns(packet) == (application ? PNS_APP : PNS_HSK))
+        {
+            assert(!n_app);
+            assert(packet->po_header_type ==
+                            (application ? HETY_SHORT : HETY_HANDSHAKE));
+            assert(!!(packet->po_flags & PO_LONGHEAD) == !application);
+            assert(packet->po_flags & PO_HELLO);
+            assert(packet->po_frame_types & QUIC_FTBIT_CRYPTO);
+            assert(!(packet->po_frame_types & QUIC_FTBIT_ACK));
+            len = packet->po_data_sz - packet->po_regen_sz;
+            assert(len == t.lconn.cn_pf->pf_parse_crypto_frame(
+                    packet->po_data + packet->po_regen_sz, len, &frame));
+            assert(frame.data_frame.df_offset == off);
+            off += frame.data_frame.df_size;
+            ++n_hsk;
+        }
+        else
+        {
+            assert(lsquic_packet_out_pns(packet) == PNS_APP);
+            assert(packet->po_header_type == HETY_SHORT);
+            assert(!(packet->po_flags & (PO_LONGHEAD | PO_HELLO)));
+            assert(packet->po_frame_types == QUIC_FTBIT_PING);
+            ++n_app;
+        }
+    }
+    assert(off == data_sz && n_app == 0);
+    assert(n_hsk == (action == 3 ? 1u : 2u));
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+}
+
+
+static void
+test_deferred_split_selection (void)
+{
+    struct accounting_test t;
+    struct network_path other;
+    struct lsquic_packet_out *oversized, *packet;
+    lsquic_packno_t last = 0;
+    unsigned n;
+
+    init_test(&t);
+    t.send_ctl.sc_flags &= ~SC_PACE;
+    other = t.path;
+    other.np_path_id = 1;
+    oversized = new_ping_packet(&t, 1);
+    assert(0 == lsquic_packet_out_add_frame(oversized, t.conn_pub.mm, 0,
+                                                    QUIC_FRAME_PING, 0, 1));
+    lsquic_packet_out_zero_pad(oversized);
+    lsquic_send_ctl_scheduled_one(&t.send_ctl, oversized);
+    packet = schedule_ping_packet(&t, 1);
+    packet->po_path = &other;
+    schedule_ping_packet(&t, 1);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(TAILQ_FIRST(&t.send_ctl.sc_tosplit_packets) == oversized);
+    assert(TAILQ_NEXT(oversized, po_next) == NULL);
+    assert(t.send_ctl.sc_n_scheduled == 2);
+    assert(TAILQ_FIRST(&t.send_ctl.sc_scheduled_packets) == packet);
+    assert_scheduled_accounting(&t);
+
+    /* Drain delayed packets before rescheduling, as in a connection tick. */
+    n = 0;
+    while ((packet = lsquic_send_ctl_next_packet_to_send(&t.send_ctl, NULL)))
+    {
+        if (n++)
+            assert(packet->po_packno > last);
+        last = packet->po_packno;
+        packet->po_sent = 1000;
+        assert(0 == lsquic_send_ctl_sent_packet(&t.send_ctl, packet));
+    }
+    assert(n == 2);
+    assert(lsquic_send_ctl_reschedule_packets(&t.send_ctl) == 1);
+    packet = TAILQ_FIRST(&t.send_ctl.sc_scheduled_packets);
+    assert(packet->po_packno > last);
+    assert(packet->po_path == &t.path);
+    assert(lsquic_packet_out_total_sz(&t.lconn, packet) <= t.path.np_pack_size);
+    assert(TAILQ_EMPTY(&t.send_ctl.sc_tosplit_packets));
+    assert_scheduled_accounting(&t);
+    cleanup_test(&t);
+}
+
+
+static void
+test_append_after_dcid_change (void)
+{
+    struct accounting_test t;
+    struct lsquic_packet_out *scheduled, *buffered;
+    struct buf_packet_q *q;
+    unsigned short avail;
+
+    init_test(&t);
+    scheduled = schedule_ping_packet(&t, 1);
+    buffered = new_ping_packet(&t, 1);
+    assert(0 == lsquic_packet_out_add_frame(buffered, t.conn_pub.mm, 0,
+                                                    QUIC_FRAME_PING, 0, 1));
+    q = &t.send_ctl.sc_buffered_packets[BPT_HIGHEST_PRIO];
+    TAILQ_INSERT_TAIL(&q->bpq_packets, buffered, po_next);
+    ++q->bpq_count;
+    avail = lsquic_packet_out_avail(scheduled);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 8);
+    assert(lsquic_packet_out_avail(scheduled) == avail - 12);
+    assert(lsquic_packet_out_avail(buffered) == avail);
+    assert(t.send_ctl.sc_flags & SC_CHECK_BUFFERED_SIZE);
+
+    /* A shorter CID can restore space only up to the allocation. */
+    set_dcid_len(&t.path, 4);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 20);
+    assert(lsquic_packet_out_avail(scheduled) == avail);
+    assert(lsquic_packet_out_avail(buffered) == avail);
+
+    set_dcid_len(&t.path, 20);
+    lsquic_send_ctl_dcid_changed(&t.send_ctl, &t.path, 4);
+    avail = lsquic_packet_out_avail(scheduled);
+    memset(scheduled->po_data + scheduled->po_data_sz, 0, avail);
+    lsquic_send_ctl_incr_pack_sz(&t.send_ctl, scheduled, avail,
+                                                            QUIC_FRAME_PADDING);
+    lsquic_packet_out_zero_pad(buffered);
+    assert(lsquic_packet_out_avail(scheduled) == 0);
+    assert(lsquic_packet_out_avail(buffered) == 0);
+    assert(lsquic_packet_out_total_sz(&t.lconn, scheduled)
+                                                    == t.path.np_pack_size);
+    assert(lsquic_packet_out_total_sz(&t.lconn, buffered)
+                                                == t.path.np_pack_size + 12u);
+    t.send_ctl.sc_flags &= ~(SC_PACE | SC_BUFFER_STREAM);
+    assert(0 == lsquic_send_ctl_schedule_buffered(&t.send_ctl,
+                                                    BPT_HIGHEST_PRIO));
+    assert(!(t.send_ctl.sc_flags & SC_CHECK_BUFFERED_SIZE));
+    assert(TAILQ_EMPTY(&q->bpq_packets));
+    TAILQ_FOREACH(buffered, &t.send_ctl.sc_scheduled_packets, po_next)
+        assert(lsquic_packet_out_total_sz(&t.lconn, buffered)
+                                                    <= t.path.np_pack_size);
+    assert(t.send_ctl.sc_bytes_scheduled >= t.path.np_pack_size);
+    assert_scheduled_accounting(&t);
+    assert(!s_internal_error_count);
+    cleanup_test(&t);
+}
+
+
+static void
 test_repackno_chops_regen_bytes (void)
 {
     struct accounting_test t;
@@ -771,6 +1251,30 @@ test_repackno_chops_regen_bytes (void)
     assert(0 == t.send_ctl.sc_bytes_scheduled);
 
     destroy_unscheduled_packet(&t, packet_out);
+    cleanup_test(&t);
+}
+
+
+static void
+test_packet_pns_and_ecn (void)
+{
+    struct accounting_test t;
+    struct lsquic_packet_out *packet;
+    enum packnum_space pns;
+
+    init_test(&t);
+    t.send_ctl.sc_ecn = ECN_ECT1;
+    for (pns = PNS_INIT; pns < N_PNS; ++pns)
+    {
+        packet = lsquic_send_ctl_new_packet_out(&t.send_ctl, 1, pns, &t.path);
+        assert(packet);
+        assert(lsquic_packet_out_pns(packet) == pns);
+        assert(lsquic_packet_out_ecn(packet) == ECN_ECT1);
+        lsquic_packet_out_set_ecn(packet, ECN_NOT_ECT);
+        assert(lsquic_packet_out_pns(packet) == pns);
+        assert(lsquic_packet_out_ecn(packet) == ECN_NOT_ECT);
+        destroy_unscheduled_packet(&t, packet);
+    }
     cleanup_test(&t);
 }
 
@@ -1505,7 +2009,28 @@ main (void)
     lsquic_ietf_full_conn_test_scheduled_cc(LSENG_HTTP);
     lsquic_ietf_full_conn_test_scheduled_cc(LSENG_SERVER | LSENG_HTTP);
     test_cidlen_change_adjusts_cached_sizes();
+    test_dcid_changed_reconciles_packets();
+    test_dcid_change_after_repath(0, 4);
+    test_dcid_change_after_repath(1, 4);
+    test_dcid_change_after_repath(0, 8);
+    test_dcid_change_after_repath(1, 8);
+    test_resize_mini_and_datagram(0, 0);
+    test_resize_mini_and_datagram(0, 1);
+    test_resize_mini_and_datagram(1, 1);
+    test_resize_mixed_packet_spaces(0);
+    test_resize_mixed_packet_spaces(1);
+    test_deferred_split_selection();
+    test_deferred_crypto_split(0, 0);
+    test_deferred_crypto_split(1, 0);
+    test_deferred_crypto_split(0, 1);
+    test_deferred_crypto_split(1, 1);
+    test_deferred_crypto_split(0, 2);
+    test_deferred_crypto_split(1, 2);
+    test_deferred_crypto_split(0, 3);
+    test_deferred_crypto_split(1, 3);
+    test_append_after_dcid_change();
     test_repackno_chops_regen_bytes();
+    test_packet_pns_and_ecn();
     test_rejects_packet_with_insufficient_payload();
     test_bw_probe_fill_scheduling();
     test_bw_probe_fill_paced(LSQUIC_CC_BBR_COPILOT, 0);

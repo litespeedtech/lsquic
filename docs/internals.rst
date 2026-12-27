@@ -17,6 +17,11 @@ everything else**, including code readability and maintainability. This
 focus drove code design decisions again and again and it explains some
 of the hairiness that we will come across in this document.
 
+lsquic aims to perform as few checks as possible while parsing peer data
+safely, keeping resource use bounded, and meeting protocol requirements.
+Peers normally send well-formed data, so extra checks add work to the
+common path.
+
 Code Version
 ============
 
@@ -2068,12 +2073,8 @@ in the connection and the send controller.
 ifc_closed_stream_ids
 ---------------------
 
-The two sets in this array hold the IDs of closed streams.
-
-There are two of them because of the uneven distribution of stream IDs.
-The set data structure is meant to hold sequences without gaps.
-It is more efficient to hold stream IDs for each stream type in
-separate structures.
+The four sets hold closed stream IDs, one set per stream type.  Shifting
+out the two type bits lets consecutive IDs of each type share a range.
 
 ifc_n_created_streams
 ---------------------
@@ -2319,22 +2320,39 @@ ifc_peer_hq_settings
 
 Peer's HTTP/3 settings.
 
-ifc_dces
---------
+ifc_dcids
+---------
 
-List of destination connection ID elements (DCEs).  Each holds a DCID
-and the associated stateless reset token.  When lsquic uses a DCID, it
-inserts the stateless reset token into a hash so that stateless resets
-can be found.
+The IETF full connection owns the paths.  Its DCID set owns the peer-issued
+IDs and the retirements waiting to be written to packets.  The set borrows
+the connection's ``lsquic_conn_public`` through cleanup to access the DCID
+pool, the engine's optional reset-token hash, and the owning connection for
+hash entries and logging.  A live record can hold a reset token.  The set
+registers the token in the engine hash once the ID has been assigned to a
+path and the token is known.  For the initial ID, a NEW_CONNECTION_ID
+frame can supply the token after assignment.  Retirement removes the
+token from the hash.  The hash link and retirement queue link share
+storage.  The frame writer releases a queued record after committing
+RETIRE_CONNECTION_ID to a packet.
 
-Outside of the initial migration, the lsquic client code does not switch
-DCIDs.  One idea (suggested in the drafts somewhere) is to switch DCIDs
-after a period of inactivity.
+The set remembers which sequence numbers it has admitted or queued for
+retirement, even after the frame writer releases the record.  A sequence
+number in this history with no live record is retired.  The history advances
+its base only across a contiguous prefix.  If a gap exceeds the bitmap,
+the base stays fixed and a bounded set of ranges records larger offsets.
+This preserves gaps so a late ID below Retire Prior To is retired exactly
+once.  A repeated ID that was already retired can still advance Retire
+Prior To, but cannot serve as a replacement.
 
-ifc_to_retire
--------------
-
-List of DCIDs to retire.
+Assignment records prior use.  The path table determines current use, since
+rebinding can share an ID and a client can retain a retired path as address
+history.  Even a duplicate NEW_CONNECTION_ID frame can raise the Retire
+Prior To watermark.  The set walks the affected IDs when it advances the
+watermark and calls back into the connection before retiring each ID.  The
+connection drops affected candidate paths and marks a packet received on a
+dropped path so later frames cannot revive it.  If the current path needs a
+replacement, it takes an unused ID before processing continues.  See
+[RFC 9000], Sections 5.1.2, 9.5, and 10.3.1.
 
 ifc_scid_seqno
 --------------
@@ -2391,13 +2409,6 @@ a PING frame to force the peer to respond with an ACK.
 
 The threshold begins at 20 and then made to fluctuate randomly between
 12 and 27.
-
-ifc_last_retire_prior_to
-------------------------
-
-Records the maximum value of ``Retire Prior To`` value of the
-`NEW_CONNECTION_ID frame
-<https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-19.15>`_.
 
 ifc_ack_freq_seqno
 ------------------
@@ -2669,19 +2680,13 @@ Path migration is controlled by the client.  When the client receives
 a packet from an unknown server address, it drops the packet on the
 floor (per spec).  This code is in ``process_regular_packet()``.
 
-The client can migrate if ``es_allow_migration`` is on (it is in the default
-configuration) and the server provides the "preferred_address" transport
-parameter.  The migration process begins once the handshake is confirmed;
-see the ``maybe_start_migration()`` function.  The SCID provided by the
-server as part of the "preferred_address" transport parameter is used as the
-destination CID and path #1 is picked:
-
-
-::
-
-    copath = &conn->ifc_paths[1];
-    migra_begin(conn, copath, dce, (struct sockaddr *) &sockaddr, params);
-    return BM_MIGRATING;
+The client records the server's ``preferred_address`` CID as sequence 1
+alongside the initial CID at handshake completion.  A NEW_CONNECTION_ID
+frame can retire both IDs before the handshake is confirmed.  At
+confirmation, ``maybe_start_migration()`` probes the preferred address on
+path #1 only if migration is enabled, the address family matches, and
+the CID is still live and unused.  If the client declines migration, the
+unused CID remains available for other paths.
 
 In ``migra_begin``, migration state is initiated and sending of a
 PATH_CHALLENGE frame is scheduled:
@@ -2786,8 +2791,10 @@ Beyond the packet number, stored in ``po_packno``, the packet has several
 properties: sent time (``po_sent``), frame information, encryption
 level, network path, and others.  Several properties are encoded into
 one or more bits in the bitmasks ``po_flags`` and ``po_lflags``.
-Multibit properties are usually accessed and modified by a special
-macro.
+Packet number length is encoded in ``po_flags``, but packet number space
+and ECN are stored separately.  When creating a loss record, the send
+controller copies both through the packet accessors so that a late ACK
+can be processed with the original transmission's metadata.
 
 The packet has a pointer to the packetized data in ``po_data``.
 If the packet has been encrypted but not yet sent, the encrypted
@@ -2802,6 +2809,23 @@ the type byte, (optional) connection ID, and the packet number is constructed
 when the packet is just about to be sent, during encryption.  This
 buffer -- header and the encrypted payload are stored in a buffer
 pointed to by ``po_enc_data``.
+
+When a DCID changes length, the send controller updates the writable payload
+limit of fitting scheduled packets and moves oversized scheduled packets to
+``sc_tosplit_packets``.  Buffered packets are checked when scheduled; a
+controller flag enables this extra size check until both buffered queues drain.
+Their existing allocation remains usable while they wait.  The original
+allocation size stays fixed so the memory manager can return the buffer to
+the correct pool.  MTU changes continue to use the eager queue resizer.
+
+When resizing packets on a path, the send controller groups consecutive
+packets by packet number space and header type.  This keeps Handshake
+frames separate from application data and distinguishes 0-RTT from 1-RTT
+within the application packet number space.  IETF mini connections leave
+room for a maximum-length DCID in 1-RTT packets because they do not record
+individual frames.  The send controller keeps these packets intact when
+resizing their neighbors after promotion.  If a DATAGRAM frame no longer
+fits in an empty packet, it is dropped without discarding other frames.
 
 Because stream data is written directly to the outgoing packet, the
 packet is not destroyed when it is declared lost by the `loss detection
@@ -3068,6 +3092,21 @@ This queue holds lost packets. These packets are removed from the
 Unacked Queue when it is decided that they have been lost. Packets on
 this queue get rescheduled after connection schedules a packet with
 control frames, as those have higher priority.
+
+Pending Split Queue
+-------------------
+
+This queue holds packets removed from the Scheduled Queue because a longer
+DCID made them too large.  Membership describes why a packet is waiting, not
+whether its data was transmitted previously.  It shares the Lost Queue's
+splitting machinery and is serviced after lost packets, subject to send
+permission.  Unacked and buffered packets do not enter this queue.
+
+Enqueuing a packet here reports no congestion loss.  Rescheduling this work
+does not increment retransmission statistics.  Non-retransmittable contents
+are discarded during rescheduling, with fresh ACK generation requested when
+necessary.  Pending split packets participate in path changes, packet-number
+space disposal, loss-chain removal, and connection cleanup.
 
 0-RTT Stash Queue
 -----------------
@@ -3973,22 +4012,23 @@ This many packets are unlikely to even be required to complete the
 handshake. If this limit is hit, it is perhaps good to abort the mini
 connection.
 
-Set64
-*****
+.. _set64:
 
-*Files: lsquic_set.h, lsquic_set.h, test_set.c*
+Set32 and Set64
+***************
 
-This data structure (along with *Set32*, which is not currently used
-anywhere in the code) is meant to keep track of a set of numbers that
-are always increasing and are not expected to contain many gaps.
-Stream IDs fit that description, and ``lsquic_set64`` is used in both
-gQUIC and IETF QUIC full connections.
+*Files: lsquic_set.h, lsquic_set.c, test_set.c*
 
-Because one or two low bits in stream IDs contain stream type, the
-stream IDs of different types are stored in different set structures;
-otherwise, there would be gaps.  For example, see the
-``conn_is_stream_closed()`` functions (there is one in each gQUIC and
-IETF QUIC full connection code).
+Both sets store values 0 through 63 in a bitmap and larger values in
+a sorted array of disjoint ranges.  A limit set at initialization bounds
+the number of ranges.  At the limit, insertions can still extend or
+merge existing ranges and fill gaps in the bitmap.
+
+The IETF `DCID set <#ifc-dcids>`__ uses ``lsquic_set32`` with a limit
+of 32 ranges.  Both gQUIC and IETF QUIC full connections use
+``lsquic_set64`` with the default limit of ``INT_MAX`` for closed
+stream IDs.  Each stream type has its own set so that the type bits
+do not introduce gaps.
 
 Appendix A: List of Data Structures
 ***********************************

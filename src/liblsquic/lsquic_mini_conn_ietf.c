@@ -99,7 +99,6 @@ imico_get_packet_out (struct ietf_mini_conn *conn,
                                     enum header_type header_type, size_t need)
 {
     struct lsquic_packet_out *packet_out;
-    enum ecn ecn;
 
     if (need)
         TAILQ_FOREACH(packet_out, &conn->imc_packets_out, po_next)
@@ -127,8 +126,7 @@ imico_get_packet_out (struct ietf_mini_conn *conn,
     packet_out->po_packno = conn->imc_next_packno++;
     packet_out->po_flags |= PO_MINI;
     lsquic_packet_out_set_pns(packet_out, lsquic_hety2pns[header_type]);
-    ecn = imico_get_ecn(conn);
-    packet_out->po_lflags |= ecn << POECN_SHIFT;
+    lsquic_packet_out_set_ecn(packet_out, imico_get_ecn(conn));
     TAILQ_INSERT_TAIL(&conn->imc_packets_out, packet_out, po_next);
     packet_out->po_loss_chain = packet_out;
     return packet_out;

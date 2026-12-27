@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "fiu-local.h"
 #include "lsquic_set.h"
 
 
@@ -25,7 +26,16 @@ struct lsquic_set32_elem
 void
 lsquic_set32_init (struct lsquic_set32 *set)
 {
+    lsquic_set32_init_ext(set, INT_MAX);
+}
+
+
+void
+lsquic_set32_init_ext (struct lsquic_set32 *set, int max_ranges)
+{
+    assert(max_ranges >= 0);
     memset(set, 0, sizeof(*set));
+    set->max_ranges = max_ranges;
 }
 
 
@@ -40,23 +50,33 @@ static int
 lsquic_set32_insert_set_elem (struct lsquic_set32 *set, int i, uint32_t value)
 {
     struct lsquic_set32_elem *elems;
-
-    if (set->n_elems == INT_MAX)
-    {
-        errno = EOVERFLOW;
-        return -1;
-    }
+    int n_alloc;
 
     if (set->n_alloc == set->n_elems)
     {
-        if (set->n_alloc)
-            set->n_alloc *= 2;
+        if (set->n_alloc >= set->max_ranges)
+        {
+            errno = EOVERFLOW;
+            return -1;
+        }
+
+        if (!set->n_alloc)
+            n_alloc = set->max_ranges < 4 ? set->max_ranges : 4;
+        else if (set->n_alloc > set->max_ranges / 2)
+            n_alloc = set->max_ranges;
         else
-            set->n_alloc = 4;
-        elems = realloc(set->elems, sizeof(set->elems[0]) * set->n_alloc);
+            n_alloc = set->n_alloc * 2;
+        if ((size_t) n_alloc > SIZE_MAX / sizeof(*elems))
+        {
+            errno = EOVERFLOW;
+            return -1;
+        }
+        fiu_do_on("set32/realloc", { errno = ENOMEM; return -1; });
+        elems = realloc(set->elems, sizeof(*elems) * n_alloc);
         if (!elems)
             return -1;
         set->elems = elems;
+        set->n_alloc = n_alloc;
     }
     if (i < set->n_elems)
         memmove(&set->elems[i + 1], &set->elems[i],
@@ -107,55 +127,30 @@ lsquic_set32_add (struct lsquic_set32 *set, uint32_t value)
 
     int low, high, i;
 
-    if (set->n_elems > 0)
+    low = 0;
+    high = set->n_elems - 1;
+    while (low <= high)
     {
-        low = 0, high = set->n_elems - 1;
-        do
-        {
-            i = low + (high - low) / 2;
-            if (set->elems[i].low <= value && set->elems[i].high >= value)
-                return 0;
-            else if (set->elems[i].high < value)
-                low = i + 1;
-            else
-                high = i - 1;
-        }
-        while (low <= high);
-
-        if (value < set->elems[i].low)
-        {
-            if (set->elems[i].low - 1 == value)
-            {
-                set->elems[i].low = value;
-                if (i > 0 && set->elems[i - 1].high + 1 == value)
-                    lsquic_set32_merge_set_elems(set, i - 1);
-            }
-            else if (i > 0 && set->elems[i - 1].high + 1 == value)
-                set->elems[i - 1].high = value;
-            else if (0 != lsquic_set32_insert_set_elem(set, i, value))
-                return -1;
-        }
+        i = low + (high - low) / 2;
+        if (set->elems[i].high < value)
+            low = i + 1;
+        else if (set->elems[i].low > value)
+            high = i - 1;
         else
-        {
-            assert(value > set->elems[i].high);
-            if (set->elems[i].high + 1 == value)
-            {
-                set->elems[i].high = value;
-                if (i + 1 < set->n_elems && set->elems[i + 1].low - 1== value)
-                    lsquic_set32_merge_set_elems(set, i);
-            }
-            else if (i + 1 < set->n_elems && set->elems[i + 1].low - 1 == value)
-                set->elems[i + 1].low = value;
-            else if (0 != lsquic_set32_insert_set_elem(set, i + 1, value))
-                return 0;
-        }
+            return 0;
     }
-    else
+
+    /* Only a disjoint range needs capacity, even at the limit. */
+    if (low > 0 && set->elems[low - 1].high == value - 1)
     {
-        assert(NULL == set->elems);
-        if (0 != lsquic_set32_insert_set_elem(set, 0, value))
-            return -1;
+        set->elems[low - 1].high = value;
+        if (low < set->n_elems && set->elems[low].low - 1 == value)
+            lsquic_set32_merge_set_elems(set, low - 1);
     }
+    else if (low < set->n_elems && set->elems[low].low - 1 == value)
+        set->elems[low].low = value;
+    else if (0 != lsquic_set32_insert_set_elem(set, low, value))
+        return -1;
 #ifndef NDEBUG
     lsquic_set32_check_elems_sorted(set);
 #endif
@@ -189,11 +184,10 @@ lsquic_set32_has (const struct lsquic_set32 *set, uint32_t value)
 }
 
 
-/* ******* ******* ******** *******
+/* The 64-bit implementation is a copy of the 32-bit implementation
+ * above with two substitutions.
  *
- * The following code is a set of two replacements:
- *
- * :.,$s/lsquic_set32/lsquic_set64/g
+ * :.,$s/set32/set64/g
  * :.,$s/uint32_t/uint64_t/g
  */
 struct lsquic_set64_elem
@@ -205,7 +199,16 @@ struct lsquic_set64_elem
 void
 lsquic_set64_init (struct lsquic_set64 *set)
 {
+    lsquic_set64_init_ext(set, INT_MAX);
+}
+
+
+void
+lsquic_set64_init_ext (struct lsquic_set64 *set, int max_ranges)
+{
+    assert(max_ranges >= 0);
     memset(set, 0, sizeof(*set));
+    set->max_ranges = max_ranges;
 }
 
 
@@ -220,23 +223,33 @@ static int
 lsquic_set64_insert_set_elem (struct lsquic_set64 *set, int i, uint64_t value)
 {
     struct lsquic_set64_elem *elems;
-
-    if (set->n_elems == INT_MAX)
-    {
-        errno = EOVERFLOW;
-        return -1;
-    }
+    int n_alloc;
 
     if (set->n_alloc == set->n_elems)
     {
-        if (set->n_alloc)
-            set->n_alloc *= 2;
+        if (set->n_alloc >= set->max_ranges)
+        {
+            errno = EOVERFLOW;
+            return -1;
+        }
+
+        if (!set->n_alloc)
+            n_alloc = set->max_ranges < 4 ? set->max_ranges : 4;
+        else if (set->n_alloc > set->max_ranges / 2)
+            n_alloc = set->max_ranges;
         else
-            set->n_alloc = 4;
-        elems = realloc(set->elems, sizeof(set->elems[0]) * set->n_alloc);
+            n_alloc = set->n_alloc * 2;
+        if ((size_t) n_alloc > SIZE_MAX / sizeof(*elems))
+        {
+            errno = EOVERFLOW;
+            return -1;
+        }
+        fiu_do_on("set64/realloc", { errno = ENOMEM; return -1; });
+        elems = realloc(set->elems, sizeof(*elems) * n_alloc);
         if (!elems)
             return -1;
         set->elems = elems;
+        set->n_alloc = n_alloc;
     }
     if (i < set->n_elems)
         memmove(&set->elems[i + 1], &set->elems[i],
@@ -287,55 +300,30 @@ lsquic_set64_add (struct lsquic_set64 *set, uint64_t value)
 
     int low, high, i;
 
-    if (set->n_elems > 0)
+    low = 0;
+    high = set->n_elems - 1;
+    while (low <= high)
     {
-        low = 0, high = set->n_elems - 1;
-        do
-        {
-            i = low + (high - low) / 2;
-            if (set->elems[i].low <= value && set->elems[i].high >= value)
-                return 0;
-            else if (set->elems[i].high < value)
-                low = i + 1;
-            else
-                high = i - 1;
-        }
-        while (low <= high);
-
-        if (value < set->elems[i].low)
-        {
-            if (set->elems[i].low - 1 == value)
-            {
-                set->elems[i].low = value;
-                if (i > 0 && set->elems[i - 1].high + 1 == value)
-                    lsquic_set64_merge_set_elems(set, i - 1);
-            }
-            else if (i > 0 && set->elems[i - 1].high + 1 == value)
-                set->elems[i - 1].high = value;
-            else if (0 != lsquic_set64_insert_set_elem(set, i, value))
-                return -1;
-        }
+        i = low + (high - low) / 2;
+        if (set->elems[i].high < value)
+            low = i + 1;
+        else if (set->elems[i].low > value)
+            high = i - 1;
         else
-        {
-            assert(value > set->elems[i].high);
-            if (set->elems[i].high + 1 == value)
-            {
-                set->elems[i].high = value;
-                if (i + 1 < set->n_elems && set->elems[i + 1].low - 1== value)
-                    lsquic_set64_merge_set_elems(set, i);
-            }
-            else if (i + 1 < set->n_elems && set->elems[i + 1].low - 1 == value)
-                set->elems[i + 1].low = value;
-            else if (0 != lsquic_set64_insert_set_elem(set, i + 1, value))
-                return 0;
-        }
+            return 0;
     }
-    else
+
+    /* Only a disjoint range needs capacity, even at the limit. */
+    if (low > 0 && set->elems[low - 1].high == value - 1)
     {
-        assert(NULL == set->elems);
-        if (0 != lsquic_set64_insert_set_elem(set, 0, value))
-            return -1;
+        set->elems[low - 1].high = value;
+        if (low < set->n_elems && set->elems[low].low - 1 == value)
+            lsquic_set64_merge_set_elems(set, low - 1);
     }
+    else if (low < set->n_elems && set->elems[low].low - 1 == value)
+        set->elems[low].low = value;
+    else if (0 != lsquic_set64_insert_set_elem(set, low, value))
+        return -1;
 #ifndef NDEBUG
     lsquic_set64_check_elems_sorted(set);
 #endif

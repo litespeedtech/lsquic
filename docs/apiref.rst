@@ -2711,6 +2711,7 @@ The following log modules are defined:
 - *conn*: Connection.
 - *crypto*: Low-level Google QUIC cryptography tracing.
 - *cubic*: Cubic congestion controller.
+- *dcid*: IETF QUIC destination CID admission, assignment, and retirement.
 - *di*: "Data In" handler (storing incoming data before it is read).
 - *eng-hist*: Engine history.
 - *engine*: Engine.

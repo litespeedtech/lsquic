@@ -41,6 +41,8 @@ SET(TESTS
     conn_close_ietf
     crypto_gen
     cubic
+    dcid
+    dcid_model
     dec
     di_nocopy
     elision
@@ -103,6 +105,8 @@ IF (NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
     SET(TESTS ${TESTS} ack_merge)
     # No open_memstream() on Windows
     SET(TESTS ${TESTS} hcsi_reader)
+    # Uses POSIX networking headers and clocks
+    SET(TESTS ${TESTS} dcid_e2e)
     # h3_framing test is split into subsets for parallel execution
     # The main test is not added to TESTS list, but handled separately below
 ENDIF()

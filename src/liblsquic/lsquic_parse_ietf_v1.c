@@ -142,6 +142,12 @@ ietf_v1_packout_max_header_size (const struct lsquic_conn *lconn,
     enum packet_out_flags flags, size_t dcid_len, enum header_type header_type,
     size_t token_sz)
 {
+    /* A mini connection's 1-RTT packets have no frame records.  Leave
+     * room for a longer DCID in case it changes during promotion.
+     */
+    if ((lconn->cn_flags & LSCONN_MINI) && dcid_len
+                                                && header_type == HETY_SHORT)
+        dcid_len = MAX_CID_LEN;
     if ((lconn->cn_flags & LSCONN_HANDSHAKE_DONE)
                                                 && header_type == HETY_SHORT)
         return ietf_v1_packout_header_size_short(flags, dcid_len);
@@ -1674,15 +1680,13 @@ ietf_v1_gen_new_token_frame (unsigned char *buf, size_t buf_sz,
 
 
 static size_t
-ietf_v1_new_connection_id_frame_size (unsigned seqno, unsigned scid_len)
+ietf_v1_new_connection_id_frame_size (unsigned seqno,
+                                    unsigned retire_prior_to, unsigned scid_len)
 {
-    unsigned bits;
-
-    bits = vint_val2bits(seqno);
-    return 1                /* Frame Type */
-         + (1 << bits)      /* Sequence Number */
-         + 1                /* Retire Prior To (we always set it to zero */
-         + 1                /* CID length */
+    return 1                            /* Frame Type */
+         + vint_size(seqno)             /* Sequence Number */
+         + vint_size(retire_prior_to)   /* Retire Prior To */
+         + 1                            /* CID length */
          + scid_len
          + IQUIC_SRESET_TOKEN_SZ;
 }
@@ -1690,13 +1694,15 @@ ietf_v1_new_connection_id_frame_size (unsigned seqno, unsigned scid_len)
 
 static int
 ietf_v1_gen_new_connection_id_frame (unsigned char *buf, size_t buf_sz,
-            unsigned seqno, const struct lsquic_cid *cid,
-            const unsigned char *token, size_t token_sz)
+            unsigned seqno, unsigned retire_prior_to,
+            const struct lsquic_cid *cid, const unsigned char *token,
+            size_t token_sz)
 {
     unsigned char *p;
     unsigned bits;
 
-    if (buf_sz < ietf_v1_new_connection_id_frame_size(seqno, cid->len))
+    if (buf_sz < ietf_v1_new_connection_id_frame_size(seqno,
+                                                retire_prior_to, cid->len))
         return -1;
 
     p = buf;
@@ -1704,7 +1710,9 @@ ietf_v1_gen_new_connection_id_frame (unsigned char *buf, size_t buf_sz,
     bits = vint_val2bits(seqno);
     vint_write(p, seqno, bits, 1 << bits);
     p += 1 << bits;
-    *p++ = 0;   /* Retire Prior To */
+    bits = vint_val2bits(retire_prior_to);
+    vint_write(p, retire_prior_to, bits, 1 << bits);
+    p += 1 << bits;
     *p++ = cid->len;
     memcpy(p, cid->idbuf, cid->len);
     p += cid->len;
