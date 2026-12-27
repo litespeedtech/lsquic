@@ -3562,8 +3562,10 @@ test_bad_packbits_guess (enum growth_layout layout)
     }
     ack_packet(&tobjs.send_ctl, 0);
     for (i = 0; i < count; ++i)
-        assert(streams[i]->n_unacked
-                                == (layout == SPLIT_ODD || i >= first_count));
+        if (layout == SPLIT_ODD || i >= first_count)
+            assert(streams[i]->n_unacked == 1u);
+        else
+            assert(streams[i]->n_unacked == 0u);
     ack_packet(&tobjs.send_ctl, 1);
     for (i = 0; i < count; ++i)
     {

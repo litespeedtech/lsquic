@@ -252,7 +252,7 @@ elide_three_stream_frames (int chop_regen)
     lsquic_packet_out_t *packet_out, *ref_out;
     struct frame_rec *frec;
     unsigned short b_off, rst_off, d_off, chopped;
-    unsigned expected_types = QUIC_FTBIT_STREAM | QUIC_FTBIT_RST_STREAM;
+    enum quic_ft_bit expected_types = QUIC_FTBIT_STREAM | QUIC_FTBIT_RST_STREAM;
     int len;
 
     memset(streams, 0, sizeof(streams));

@@ -93,7 +93,10 @@ main (void)
     assert((void *) 0 == lsquic_pofi_next(&pofi));
 
     for (unsigned i = 0; i < sizeof(streams) / sizeof(streams[0]); ++i)
-        assert(streams[i].n_unacked == 1 + (i == 1));
+        if (i == 1)
+            assert(streams[i].n_unacked == 2u);
+        else
+            assert(streams[i].n_unacked == 1u);
 
     lsquic_packet_out_destroy(packet_out, &enpub, NULL);
     assert(!lsquic_malo_first(enpub.enp_mm.malo.frame_rec_arr));
