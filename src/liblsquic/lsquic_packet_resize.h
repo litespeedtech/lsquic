@@ -34,8 +34,9 @@ struct packet_resize_ctx
     struct data_frame                prc_data_frame;
     struct packet_out_frec_iter      prc_pofi;
     enum {
-        PRC_ERROR       = 1 << 0,
-        PRC_NEW_FREC    = 1 << 1,
+        PRC_ERROR            = 1 << 0,
+        PRC_NEW_FREC         = 1 << 1,
+        PRC_DROPPED_DATAGRAM = 1 << 2,
     }                                prc_flags;
 };
 

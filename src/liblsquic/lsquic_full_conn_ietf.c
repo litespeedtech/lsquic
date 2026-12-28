@@ -7,6 +7,11 @@
 #include <errno.h>
 #include <inttypes.h>
 #define _USE_MATH_DEFINES   /* Need this for M_E on Windows */
+#include <limits.h>
+#if LSQUIC_TEST_DCID_RETIREMENT
+#include <stdarg.h>
+#include <stdio.h>
+#endif
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -70,11 +75,11 @@
 #include "lsquic_trechist.h"
 #include "lsquic_mini_conn_ietf.h"
 #include "lsquic_tokgen.h"
-#include "lsquic_full_conn.h"
 #include "lsquic_spi.h"
 #include "lsquic_min_heap.h"
 #include "lsquic_hpi.h"
 #include "lsquic_ietf.h"
+#include "lsquic_dcid_set.h"
 #include "lsquic_headers.h"
 #include "lsquic_crand.h"
 #include "ls-sfparser.h"
@@ -466,9 +471,7 @@ struct ietf_full_conn
         uint64_t    header_table_size,
                     qpack_blocked_streams;
     }                           ifc_peer_hq_settings;
-    struct dcid_elem           *ifc_dces[MAX_IETF_CONN_DCIDS];
-    TAILQ_HEAD(, dcid_elem)     ifc_to_retire;
-    unsigned                    ifc_n_to_retire;
+    struct dcid_set             ifc_dcids;
     unsigned                    ifc_scid_seqno;
     lsquic_time_t               ifc_scid_timestamp[MAX_SCID];
     unsigned char               ifc_cur_path_id;    /* Indexes ifc_paths */
@@ -483,7 +486,6 @@ struct ietf_full_conn
     unsigned char               ifc_active_cids_count;
     unsigned char               ifc_first_active_cid_seqno;
     unsigned char               ifc_ping_unretx_thresh;
-    unsigned                    ifc_last_retire_prior_to;
     unsigned                    ifc_ack_freq_seqno;
     unsigned                    ifc_last_pack_tol;
     unsigned                    ifc_last_calc_pack_tol;
@@ -494,6 +496,13 @@ struct ietf_full_conn
     unsigned                    ifc_max_ack_freq_seqno; /* Incoming */
     unsigned short              ifc_min_dg_sz,
                                 ifc_max_dg_sz;
+#if LSQUIC_TEST_DCID_HOOKS
+    /* Retire Prior To for the next generated NEW_CONNECTION_ID frame and
+     * an optional cap on the number of CIDs issued to the peer.
+     */
+    unsigned                    ifc_test_ncid_rpt;
+    unsigned char               ifc_test_max_active_cids;
+#endif
     lsquic_time_t               ifc_last_live_update;
     struct conn_path            ifc_paths[N_PATHS];
     union {
@@ -532,9 +541,6 @@ struct ietf_full_conn
 #define CUR_CPATH(conn_) (&(conn_)->ifc_paths[(conn_)->ifc_cur_path_id])
 #define CUR_NPATH(conn_) (&(CUR_CPATH(conn_)->cop_path))
 #define CUR_DCID(conn_) (&(CUR_NPATH(conn_)->np_dcid))
-
-#define DCES_END(conn_) ((conn_)->ifc_dces + (sizeof((conn_)->ifc_dces) \
-                                            / sizeof((conn_)->ifc_dces[0])))
 
 #define NPATH2CPATH(npath_) ((struct conn_path *) \
             ((char *) (npath_) - offsetof(struct conn_path, cop_path)))
@@ -712,7 +718,7 @@ wipe_path (struct ietf_full_conn *conn, unsigned path_id)
 
 
 static void
-maybe_retire_dcid (struct ietf_full_conn *, const lsquic_cid_t *);
+maybe_retire_dcid (struct ietf_full_conn *, const lsquic_cid_t *, int);
 
 
 /* [RFC 9000], Section 8.2.4: allow the new path its initial RTT. */
@@ -730,6 +736,23 @@ path_validation_timeout (const struct ietf_full_conn *conn)
 
 
 static void
+drop_path (struct ietf_full_conn *conn, unsigned path_id)
+{
+    struct conn_path *const copath = &conn->ifc_paths[path_id];
+
+    assert(path_id != conn->ifc_cur_path_id);
+    lsquic_send_ctl_cancel_path_verification(&conn->ifc_send_ctl,
+                                                        &copath->cop_path);
+    conn->ifc_send_flags &= ~((SF_SEND_PATH_CHAL | SF_SEND_PATH_RESP)
+                                                                << path_id);
+    lsquic_alarmset_unset(&conn->ifc_alset, AL_PATH_CHAL + path_id);
+    if (conn->ifc_mig_path_id == path_id)
+        conn->ifc_mig_path_id = conn->ifc_cur_path_id;
+    wipe_path(conn, path_id);
+}
+
+
+static void
 path_chal_alarm_expired (enum alarm_id al_id, void *ctx,
                                 lsquic_time_t expiry, lsquic_time_t now)
 {
@@ -741,13 +764,11 @@ path_chal_alarm_expired (enum alarm_id al_id, void *ctx,
         && !(copath->cop_flags & COP_VALIDATED)
         && path_id != conn->ifc_cur_path_id)
     {
+        const lsquic_cid_t dcid = copath->cop_path.np_dcid;
+
         LSQ_DEBUG("abandon unvalidated path #%u", path_id);
-        lsquic_send_ctl_cancel_path_verification(&conn->ifc_send_ctl,
-                                                        &copath->cop_path);
-        conn->ifc_send_flags &= ~((SF_SEND_PATH_CHAL | SF_SEND_PATH_RESP)
-                                                                << path_id);
-        maybe_retire_dcid(conn, &copath->cop_path.np_dcid);
-        wipe_path(conn, path_id);
+        drop_path(conn, path_id);
+        maybe_retire_dcid(conn, &dcid, 0);
     }
     else if (copath->cop_n_chals < sizeof(copath->cop_path_chals)
                                         / sizeof(copath->cop_path_chals[0]))
@@ -759,10 +780,7 @@ path_chal_alarm_expired (enum alarm_id al_id, void *ctx,
     {
         LSQ_INFO("migration to path #%u failed after none of %u path "
             "challenges received responses", path_id, copath->cop_n_chals);
-        /* There may be a lingering challenge if its generation is delayed */
-        lsquic_send_ctl_cancel_path_verification(&conn->ifc_send_ctl,
-                                                        &copath->cop_path);
-        wipe_path(conn, path_id);
+        drop_path(conn, path_id);
     }
     else
         LSQ_INFO("no path challenge responses on current path %u, stop "
@@ -828,12 +846,16 @@ mtu_probe_alarm_expired (enum alarm_id al_id, void *ctx,
 }
 
 
+#ifndef NDEBUG
 static int
 migra_is_on (const struct ietf_full_conn *conn, unsigned path_id)
 {
     return (conn->ifc_send_flags & (SF_SEND_PATH_CHAL << path_id))
         || lsquic_alarmset_is_set(&conn->ifc_alset, AL_PATH_CHAL + path_id);
 }
+
+
+#endif
 
 
 #define TRANSPORT_OVERHEAD(is_ipv6) (((is_ipv6) ? 40 : 20) + 8 /* UDP */)
@@ -854,19 +876,50 @@ calc_base_packet_size (const struct ietf_full_conn *conn, int is_ipv6)
 }
 
 
-static void
+static int
+assign_dce_to_path (struct ietf_full_conn *conn, struct dcid_elem *dce,
+                                                struct network_path *path)
+{
+    if (0 == lsquic_dcid_set_assign(&conn->ifc_dcids, dce, &path->np_dcid))
+        return 0;
+    else
+    {
+        ABORT_WARN("cannot register reset token for DCID seqno %u",
+                                                            dce->de_seqno);
+        return -1;
+    }
+}
+
+
+static int
+replace_current_dcid (struct ietf_full_conn *conn, struct dcid_elem *dce)
+{
+    const unsigned old_dcid_len = CUR_DCID(conn)->len;
+
+    if (0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn)))
+        return -1;
+
+    if (CUR_CPATH(conn)->cop_flags & COP_SPIN_BIT)
+        CUR_CPATH(conn)->cop_spin_bit = 0;
+    lsquic_send_ctl_dcid_changed(&conn->ifc_send_ctl, CUR_NPATH(conn),
+                                                            old_dcid_len);
+    return 0;
+}
+
+
+static int
 migra_begin (struct ietf_full_conn *conn, struct conn_path *copath,
                 struct dcid_elem *dce, const struct sockaddr *dest_sa,
                 const struct transport_params *params)
 {
     assert(!(migra_is_on(conn, copath - conn->ifc_paths)));
 
-    dce->de_flags |= DE_ASSIGNED;
+    if (0 != assign_dce_to_path(conn, dce, &copath->cop_path))
+        return -1;
     /* The client must pad its first preferred-address probe.
      * See [RFC 9000], Section 8.2.1.
      */
     copath->cop_flags |= COP_INITIALIZED | COP_CHAL_FULL_SIZE;
-    copath->cop_path.np_dcid = dce->de_cid;
     copath->cop_path.np_peer_ctx = CUR_NPATH(conn)->np_peer_ctx;
     copath->cop_path.np_pack_size
                 = calc_base_packet_size(conn, NP_IS_IPv6(CUR_NPATH(conn)));
@@ -882,6 +935,7 @@ migra_begin (struct ietf_full_conn *conn, struct conn_path *copath,
     conn->ifc_send_flags |= SF_SEND_PATH_CHAL << conn->ifc_mig_path_id;
     LSQ_DEBUG("Schedule migration to path %hhu: will send PATH_CHALLENGE",
         conn->ifc_mig_path_id);
+    return 0;
 }
 
 
@@ -1255,6 +1309,8 @@ static int
 ietf_full_conn_init (struct ietf_full_conn *conn,
            struct lsquic_engine_public *enpub, unsigned flags, int ecn)
 {
+    unsigned i;
+
     if (flags & IFC_SERVER)
         conn->ifc_conn.cn_if = ietf_full_conn_iface_ptr;
     else
@@ -1276,8 +1332,10 @@ ietf_full_conn_init (struct ietf_full_conn *conn,
     TAILQ_INIT(&conn->ifc_pub.write_streams);
     TAILQ_INIT(&conn->ifc_pub.service_streams);
     STAILQ_INIT(&conn->ifc_stream_ids_to_ss);
-    TAILQ_INIT(&conn->ifc_to_retire);
-    conn->ifc_n_to_retire = 0;
+    for (i = 0; i < sizeof(conn->ifc_closed_stream_ids)
+                            / sizeof(conn->ifc_closed_stream_ids[0]); ++i)
+        lsquic_set64_init(&conn->ifc_closed_stream_ids[i]);
+    lsquic_dcid_set_init(&conn->ifc_dcids, &conn->ifc_pub);
 
     lsquic_alarmset_init(&conn->ifc_alset, &conn->ifc_conn);
     lsquic_alarmset_init_alarm(&conn->ifc_alset, AL_IDLE, idle_alarm_expired, conn);
@@ -1902,7 +1960,7 @@ generate_ack_frame_for_pns (struct ietf_full_conn *conn,
 
     // NOTE: Add a PING frame after ACK frame before HANDSHAKE_DONE, in a hacky way
     if (!(conn->ifc_conn.cn_flags & LSCONN_HANDSHAKE_DONE)
-        && packet_out->po_data_sz + w < packet_out->po_n_alloc)
+        && w < lsquic_packet_out_avail(packet_out))
     {
         LSQ_DEBUG("add a PING frame before HANDSHAKE_DONE");
         *(packet_out->po_data + packet_out->po_data_sz + w) = '\x01';
@@ -2105,6 +2163,10 @@ can_issue_cids (const struct ietf_full_conn *conn)
                                             != conn->ifc_conn.cn_cces_mask)
        && conn->ifc_enpub->enp_settings.es_scid_len
        && conn->ifc_active_cids_count < conn->ifc_active_cids_limit;
+#if LSQUIC_TEST_DCID_HOOKS
+    can = can && (!conn->ifc_test_max_active_cids
+            || conn->ifc_active_cids_count < conn->ifc_test_max_active_cids);
+#endif
     LSQ_DEBUG("can issue CIDs: %d (n_cces %hhu; mask: 0x%hhX; "
                                         "active: %hhu; limit: %hhu)",
         can, conn->ifc_conn.cn_n_cces, conn->ifc_conn.cn_cces_mask,
@@ -2120,12 +2182,19 @@ generate_new_cid_frame (struct ietf_full_conn *conn, lsquic_time_t now)
     struct conn_cid_elem *cce;
     size_t need;
     int w;
+    unsigned retire_prior_to;
     unsigned char token_buf[IQUIC_SRESET_TOKEN_SZ];
 
     assert(conn->ifc_enpub->enp_settings.es_scid_len);
 
+#if LSQUIC_TEST_DCID_HOOKS
+    retire_prior_to = conn->ifc_test_ncid_rpt;
+#else
+    retire_prior_to = 0;
+#endif
     need = conn->ifc_conn.cn_pf->pf_new_connection_id_frame_size(
-            conn->ifc_scid_seqno, conn->ifc_enpub->enp_settings.es_scid_len);
+            conn->ifc_scid_seqno, retire_prior_to,
+            conn->ifc_enpub->enp_settings.es_scid_len);
     packet_out = get_writeable_packet(conn, need);
     if (!packet_out)
         return -1;
@@ -2149,7 +2218,7 @@ generate_new_cid_frame (struct ietf_full_conn *conn, lsquic_time_t now)
     w = conn->ifc_conn.cn_pf->pf_gen_new_connection_id_frame(
             packet_out->po_data + packet_out->po_data_sz,
             lsquic_packet_out_avail(packet_out), cce->cce_seqno,
-            &cce->cce_cid, token_buf, sizeof(token_buf));
+            retire_prior_to, &cce->cce_cid, token_buf, sizeof(token_buf));
     if (w < 0)
     {
         ABORT_ERROR("generating NEW_CONNECTION_ID frame failed: %d", errno);
@@ -2167,6 +2236,9 @@ generate_new_cid_frame (struct ietf_full_conn *conn, lsquic_time_t now)
     }
     lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
                                                 QUIC_FRAME_NEW_CONNECTION_ID);
+#if LSQUIC_TEST_DCID_HOOKS
+    conn->ifc_test_ncid_rpt = 0;
+#endif
 
     if (!can_issue_cids(conn))
     {
@@ -2248,30 +2320,29 @@ static int
 generate_retire_cid_frame (struct ietf_full_conn *conn)
 {
     struct lsquic_packet_out *packet_out;
-    struct dcid_elem *dce;
+    unsigned seqno;
     size_t need;
     int w;
 
-    dce = TAILQ_FIRST(&conn->ifc_to_retire);
-    assert(dce);
+    seqno = lsquic_dcid_set_peek_retirement(&conn->ifc_dcids);
 
-    need = conn->ifc_conn.cn_pf->pf_retire_cid_frame_size(dce->de_seqno);
+    need = conn->ifc_conn.cn_pf->pf_retire_cid_frame_size(seqno);
     packet_out = get_writeable_packet(conn, need);
     if (!packet_out)
         return -1;
 
     w = conn->ifc_conn.cn_pf->pf_gen_retire_cid_frame(
         packet_out->po_data + packet_out->po_data_sz,
-        lsquic_packet_out_avail(packet_out), dce->de_seqno);
+        lsquic_packet_out_avail(packet_out), seqno);
     if (w < 0)
     {
         ABORT_ERROR("generating RETIRE_CONNECTION_ID frame failed: %d", errno);
         return -1;
     }
     LSQ_DEBUG("generated %d-byte RETIRE_CONNECTION_ID frame (seqno: %u)",
-        w, dce->de_seqno);
+        w, seqno);
     EV_LOG_CONN_EVENT(LSQUIC_LOG_CONN_ID, "generated RETIRE_CONNECTION_ID "
-                                            "frame, seqno=%u", dce->de_seqno);
+                                            "frame, seqno=%u", seqno);
     if (0 != lsquic_packet_out_add_frame(packet_out, conn->ifc_pub.mm, 0,
                 QUIC_FRAME_RETIRE_CONNECTION_ID, packet_out->po_data_sz, w))
     {
@@ -2281,11 +2352,8 @@ generate_retire_cid_frame (struct ietf_full_conn *conn)
     lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
                                             QUIC_FRAME_RETIRE_CONNECTION_ID);
 
-    TAILQ_REMOVE(&conn->ifc_to_retire, dce, de_next_to_ret);
-    --conn->ifc_n_to_retire;
-    lsquic_malo_put(dce);
-
-    if (TAILQ_EMPTY(&conn->ifc_to_retire))
+    lsquic_dcid_set_consume_retirement(&conn->ifc_dcids);
+    if (!lsquic_dcid_set_has_pending(&conn->ifc_dcids))
         conn->ifc_send_flags &= ~SF_SEND_RETIRE_CID;
 
     return 0;
@@ -2295,12 +2363,13 @@ generate_retire_cid_frame (struct ietf_full_conn *conn)
 static void
 generate_retire_cid_frames (struct ietf_full_conn *conn, lsquic_time_t now)
 {
+    const unsigned n_pending = lsquic_dcid_set_n_pending(&conn->ifc_dcids);
     int s;
 
-    if (conn->ifc_n_to_retire >= MAX_IETF_CONN_DCIDS * 3)
+    if (n_pending >= MAX_IETF_CONN_DCIDS * 3)
     {
         ABORT_QUIETLY(0, TEC_CONNECTION_ID_LIMIT_ERROR,
-            "too many (%d) CIDs to retire", conn->ifc_n_to_retire);
+                                    "too many (%u) CIDs to retire", n_pending);
         return;
     }
 
@@ -3022,35 +3091,10 @@ ietf_full_conn_ci_abort (struct lsquic_conn *lconn)
 
 
 static void
-retire_dcid (struct ietf_full_conn *conn, struct dcid_elem **dce)
+retire_dcid (struct ietf_full_conn *conn, struct dcid_elem **slot)
 {
-    if ((*dce)->de_hash_el.qhe_flags & QHE_HASHED)
-        lsquic_hash_erase(conn->ifc_enpub->enp_srst_hash, &(*dce)->de_hash_el);
-    TAILQ_INSERT_TAIL(&conn->ifc_to_retire, *dce, de_next_to_ret);
-    ++conn->ifc_n_to_retire;
-    LSQ_DEBUG("prepare to retire DCID seqno %"PRIu32"", (*dce)->de_seqno);
-    *dce = NULL;
+    lsquic_dcid_set_retire(&conn->ifc_dcids, slot);
     conn->ifc_send_flags |= SF_SEND_RETIRE_CID;
-}
-
-
-static void
-retire_seqno (struct ietf_full_conn *conn, unsigned seqno)
-{
-    struct dcid_elem *dce;
-
-    dce = lsquic_malo_get(conn->ifc_pub.mm->malo.dcid_elem);
-    if (dce)
-    {
-        memset(dce, 0, sizeof(*dce));
-        dce->de_seqno = seqno;
-        TAILQ_INSERT_TAIL(&conn->ifc_to_retire, dce, de_next_to_ret);
-        ++conn->ifc_n_to_retire;
-        LSQ_DEBUG("prepare to retire DCID seqno %"PRIu32, seqno);
-        conn->ifc_send_flags |= SF_SEND_RETIRE_CID;
-    }
-    else
-        LSQ_INFO("%s: cannot allocate dce", __func__);
 }
 
 
@@ -3065,47 +3109,39 @@ static void
 ietf_full_conn_ci_retire_cid (struct lsquic_conn *lconn)
 {
     struct ietf_full_conn *conn = (struct ietf_full_conn *) lconn;
-    struct dcid_elem **el, **dces[2];
-    int eq;
-    /*
-     * Find two DCIDs:
-     *  1. the current DCID that will be retire_cid
-     *  2. an available DCID that will be switched
-     * Continue searching until there are no more DCIDs
-     * or when both DCIDs are found.
-     */
-    dces[0] = NULL; // future DCID  (does not match current DCID)
-    dces[1] = NULL; // current DCID (does match current DCID)
-    for (el = conn->ifc_dces; el < DCES_END(conn) && !(dces[0] && dces[1]); ++el)
-        if (*el)
-        {
-            eq = LSQUIC_CIDS_EQ(&(*el)->de_cid, CUR_DCID(conn));
-            if (!dces[eq])
-                dces[eq] = el;
-        }
-    if (!dces[1])
+    struct dcid_elem **current;
+    struct dcid_elem *replacement;
+    lsquic_cid_t old_dcid;
+    unsigned path_id;
+
+    current = lsquic_dcid_set_find(&conn->ifc_dcids, CUR_DCID(conn), 0);
+    if (!current)
     {
         ABORT_WARN("%s: cannot find own DCID", __func__);
         return;
     }
-    if (!dces[0])
+
+    replacement = lsquic_dcid_set_find_unused(&conn->ifc_dcids);
+    if (!replacement)
     {
         LSQ_INFO("No DCID available: cannot switch");
-        /* TODO: implemened delayed switch */
+        /* TODO: implement delayed switch */
         // conn->ifc_flags |= IFC_SWITCH_DCID;
         return;
     }
-    /*
-     * Switch DCID.
-     */
-    *CUR_DCID(conn) = (*dces[0])->de_cid;
-    if (CUR_CPATH(conn)->cop_flags & COP_SPIN_BIT)
-        CUR_CPATH(conn)->cop_spin_bit = 0;
+
+    old_dcid = *CUR_DCID(conn);
+    for (path_id = 0; path_id < N_PATHS; ++path_id)
+        if (path_id != conn->ifc_cur_path_id
+            && (conn->ifc_used_paths & (1 << path_id))
+            && LSQUIC_CIDS_EQ(&conn->ifc_paths[path_id].cop_path.np_dcid,
+                                                            &old_dcid))
+            drop_path(conn, path_id);
+
+    if (0 != replace_current_dcid(conn, replacement))
+        return;
     LSQ_INFOC("switched DCID to %"CID_FMT, CID_BITS(CUR_DCID(conn)));
-    /*
-     * Mark old DCID for retirement.
-     */
-    retire_dcid(conn, dces[1]);
+    retire_dcid(conn, current);
 }
 
 
@@ -3141,7 +3177,6 @@ ietf_full_conn_ci_destroy (struct lsquic_conn *lconn)
     struct ietf_full_conn *conn = (struct ietf_full_conn *) lconn;
     struct lsquic_stream **streamp, *stream;
     struct stream_id_to_ss *sits;
-    struct dcid_elem **dcep, *dce;
     struct lsquic_hash_elem *el;
     unsigned i;
 
@@ -3165,21 +3200,7 @@ ietf_full_conn_ci_destroy (struct lsquic_conn *lconn)
         lsquic_qdh_cleanup(&conn->ifc_qdh);
         lsquic_qeh_cleanup(&conn->ifc_qeh);
     }
-    for (dcep = conn->ifc_dces; dcep < conn->ifc_dces + sizeof(conn->ifc_dces)
-                                            / sizeof(conn->ifc_dces[0]); ++dcep)
-        if (*dcep)
-        {
-            if ((*dcep)->de_hash_el.qhe_flags & QHE_HASHED)
-                lsquic_hash_erase(conn->ifc_enpub->enp_srst_hash,
-                                                        &(*dcep)->de_hash_el);
-            lsquic_malo_put(*dcep);
-        }
-    while ((dce = TAILQ_FIRST(&conn->ifc_to_retire)))
-    {
-        TAILQ_REMOVE(&conn->ifc_to_retire, dce, de_next_to_ret);
-        --conn->ifc_n_to_retire;
-        lsquic_malo_put(dce);
-    }
+    lsquic_dcid_set_cleanup(&conn->ifc_dcids);
     lsquic_send_ctl_cleanup(&conn->ifc_send_ctl);
     for (i = 0; i < N_PNS; ++i)
         lsquic_rechist_cleanup(&conn->ifc_rechist[i]);
@@ -3335,20 +3356,6 @@ handshake_failed (struct lsquic_conn *lconn)
 }
 
 
-static struct dcid_elem *
-get_new_dce (struct ietf_full_conn *conn)
-{
-    struct dcid_elem **el;
-
-    for (el = conn->ifc_dces; el < conn->ifc_dces + sizeof(conn->ifc_dces)
-                                            / sizeof(conn->ifc_dces[0]); ++el)
-        if (!*el)
-            return *el = lsquic_malo_get(conn->ifc_pub.mm->malo.dcid_elem);
-
-    return NULL;
-}
-
-
 static void
 queue_streams_blocked_frame (struct ietf_full_conn *conn, enum stream_dir sd)
 {
@@ -3370,22 +3377,28 @@ queue_streams_blocked_frame (struct ietf_full_conn *conn, enum stream_dir sd)
 }
 
 
-static enum { BM_MIGRATING, BM_NOT_MIGRATING, BM_ERROR, }
-try_to_begin_migration (struct ietf_full_conn *conn,
-                                        const struct transport_params *params)
+static void
+maybe_start_migration (struct ietf_full_conn *conn)
 {
+    struct lsquic_conn *const lconn = &conn->ifc_conn;
+    const struct transport_params *params;
     struct conn_path *copath;
-    struct dcid_elem *dce;
+    struct dcid_elem **slot;
     int is_ipv6;
     union {
         struct sockaddr_in  v4;
         struct sockaddr_in6 v6;
     } sockaddr;
 
+    params = lconn->cn_esf.i->esfi_get_peer_transport_params(
+                                                        lconn->cn_enc_session);
+    if (!(params->tp_set & (1 << TPI_PREFERRED_ADDRESS)))
+        return;
+
     if (!conn->ifc_settings->es_allow_migration)
     {
         LSQ_DEBUG("Migration disabled by local settings");
-        return BM_NOT_MIGRATING;
+        return;
     }
 
     is_ipv6 = NP_IS_IPv6(CUR_NPATH(conn));
@@ -3398,41 +3411,15 @@ try_to_begin_migration (struct ietf_full_conn *conn,
          */
         LSQ_DEBUG("Cannot migrate from IPv%u to IPv%u", is_ipv6 ? 6 : 4,
             is_ipv6 ? 4 : 6);
-        return BM_NOT_MIGRATING;
+        return;
     }
 
-    if (0 == params->tp_preferred_address.cid.len)
+    slot = lsquic_dcid_set_find(&conn->ifc_dcids,
+                                        &params->tp_preferred_address.cid, 0);
+    if (!slot || (*slot)->de_seqno != 1 || ((*slot)->de_flags & DE_ASSIGNED))
     {
-        /* TODO: mark with a new flag and begin migration when a non-zero length
-         * DCID becomes available.
-         */
-        LSQ_DEBUG("Cannot migrate using zero-length DCID");
-        return BM_NOT_MIGRATING;
-    }
-
-    dce = get_new_dce(conn);
-    if (!dce)
-    {
-        ABORT_WARN("cannot allocate DCE");
-        return BM_ERROR;
-    }
-
-    memset(dce, 0, sizeof(*dce));
-    dce->de_cid = params->tp_preferred_address.cid;
-    dce->de_seqno = 1;
-    dce->de_flags = DE_SRST;
-    memcpy(dce->de_srst, params->tp_preferred_address.srst,
-                                                    sizeof(dce->de_srst));
-    if (conn->ifc_enpub->enp_srst_hash)
-    {
-        if (!lsquic_hash_insert(conn->ifc_enpub->enp_srst_hash,
-                dce->de_srst, sizeof(dce->de_srst), &conn->ifc_conn,
-                &dce->de_hash_el))
-        {
-            lsquic_malo_put(dce);
-            ABORT_WARN("cannot insert DCE");
-            return BM_ERROR;
-        }
+        LSQ_DEBUG("Preferred-address DCID no longer available");
+        return;
     }
 
     if (is_ipv6)
@@ -3453,42 +3440,9 @@ try_to_begin_migration (struct ietf_full_conn *conn,
     copath = &conn->ifc_paths[1];
     assert(!(conn->ifc_used_paths & (1 << (copath - conn->ifc_paths))));
 
-    migra_begin(conn, copath, dce, (struct sockaddr *) &sockaddr, params);
-    return BM_MIGRATING;
-}
-
-
-static void
-maybe_start_migration (struct ietf_full_conn *conn)
-{
-    struct lsquic_conn *const lconn = &conn->ifc_conn;
-    const struct transport_params *params;
-
-    params = lconn->cn_esf.i->esfi_get_peer_transport_params(
-                                                        lconn->cn_enc_session);
-    if (params->tp_set & (1 << TPI_PREFERRED_ADDRESS))
-        switch (try_to_begin_migration(conn, params))
-        {
-        case BM_MIGRATING:
-            break;
-        case BM_NOT_MIGRATING:
-/*
- * [draft-ietf-quic-transport-28] Section 5.1.1:
- "                         Connection IDs that are issued and not
- " retired are considered active; any active connection ID is valid for
- " use with the current connection at any time, in any packet type.
- " This includes the connection ID issued by the server via the
- " preferred_address transport parameter.
- */
-            LSQ_DEBUG("not migrating: save DCID from transport params");
-            (void) insert_new_dcid(conn, 1,
-                        &params->tp_preferred_address.cid,
-                        params->tp_preferred_address.srst, 0);
-            break;
-        case BM_ERROR:
-            ABORT_QUIETLY(0, TEC_INTERNAL_ERROR, "error initiating migration");
-            break;
-        }
+    if (0 != migra_begin(conn, copath, *slot,
+                                        (struct sockaddr *) &sockaddr, params))
+        ABORT_QUIETLY(0, TEC_INTERNAL_ERROR, "error initiating migration");
 }
 
 
@@ -3774,10 +3728,39 @@ maybe_install_noprogress_timer (struct ietf_full_conn *conn)
 
 
 static int
+seed_dcids (struct ietf_full_conn *conn, const struct transport_params *params)
+{
+    const unsigned char *token;
+    struct dcid_elem *dce;
+
+    token = NULL;
+    if (params->tp_set & (1 << TPI_STATELESS_RESET_TOKEN))
+        token = params->tp_stateless_reset_token;
+    dce = lsquic_dcid_set_add_from_tp(&conn->ifc_dcids, 0, CUR_DCID(conn),
+                                                                        token);
+    if (!dce)
+    {
+        ABORT_WARN("cannot allocate DCE");
+        return -1;
+    }
+    if (0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn)))
+        return -1;
+
+    /* Retire Prior To can cover the preferred-address CID before
+     * handshake confirmation.  See [RFC 9000], Section 19.15.
+     */
+    if (params->tp_set & (1 << TPI_PREFERRED_ADDRESS))
+        return insert_new_dcid(conn, 1, &params->tp_preferred_address.cid,
+                                        params->tp_preferred_address.srst, 0);
+    else
+        return 0;
+}
+
+
+static int
 handshake_ok (struct lsquic_conn *lconn)
 {
     struct ietf_full_conn *const conn = (struct ietf_full_conn *) lconn;
-    struct dcid_elem *dce;
     const struct transport_params *params;
     char buf[MAX_TP_STR_SZ];
 
@@ -3801,34 +3784,8 @@ handshake_ok (struct lsquic_conn *lconn)
     if (0 != apply_trans_params(conn, params))
         return -1;
 
-    dce = get_new_dce(conn);
-    if (!dce)
-    {
-        ABORT_WARN("cannot allocate DCE");
+    if (0 != seed_dcids(conn, params))
         return -1;
-    }
-
-    memset(dce, 0, sizeof(*dce));
-    dce->de_cid = *CUR_DCID(conn);
-    dce->de_seqno = 0;
-    if (params->tp_set & (1 << TPI_STATELESS_RESET_TOKEN))
-    {
-        memcpy(dce->de_srst, params->tp_stateless_reset_token,
-                                                    sizeof(dce->de_srst));
-        dce->de_flags = DE_SRST | DE_ASSIGNED;
-        if (conn->ifc_enpub->enp_srst_hash)
-        {
-            if (!lsquic_hash_insert(conn->ifc_enpub->enp_srst_hash,
-                    dce->de_srst, sizeof(dce->de_srst), &conn->ifc_conn,
-                    &dce->de_hash_el))
-            {
-                ABORT_WARN("cannot insert DCE");
-                return -1;
-            }
-        }
-    }
-    else
-        dce->de_flags = DE_ASSIGNED;
 
     if (!(conn->ifc_flags & IFC_SERVER)
         && (params->tp_set & (1 << TPI_VERSION_INFORMATION)))
@@ -3978,6 +3935,8 @@ ietf_full_conn_ci_is_tickable (struct lsquic_conn *lconn)
             LSQ_DEBUG("tickable: has sendable packets");
             return 1;   /* Don't check can_send: already on scheduled queue */
         }
+        if (!TAILQ_EMPTY(&conn->ifc_send_ctl.sc_tosplit_packets))
+            goto check_can_send;
         if (conn->ifc_conn.cn_flags & LSCONN_SEND_BLOCKED)
         {
             LSQ_DEBUG("tickable: send DATA_BLOCKED frame");
@@ -5143,14 +5102,23 @@ process_path_challenge_frame (struct ietf_full_conn *conn,
     struct lsquic_packet_in *packet_in, const unsigned char *p, size_t len)
 {
     struct conn_path *const path = &conn->ifc_paths[packet_in->pi_path_id];
+    uint64_t path_chal;
     int parsed_len;
     char hexbuf[sizeof(path->cop_inc_chal) * 2 + 1];
 
     parsed_len = conn->ifc_conn.cn_pf->pf_parse_path_chal_frame(p, len,
-        /* It's OK to overwrite incoming challenge, only reply to latest */
-                                                        &path->cop_inc_chal);
+                                                            &path_chal);
     if (parsed_len > 0)
     {
+        if ((packet_in->pi_flags & PI_RETIRED_PATH)
+            || !(conn->ifc_used_paths & (1 << packet_in->pi_path_id)))
+        {
+            LSQ_DEBUG("ignore path challenge on retired path #%hhu",
+                                                    packet_in->pi_path_id);
+            return parsed_len;
+        }
+        /* It's OK to overwrite incoming challenge, only reply to latest. */
+        path->cop_inc_chal = path_chal;
         LSQ_DEBUG("received path challenge %s for path #%hhu",
             HEXSTR((unsigned char *) &path->cop_inc_chal,
                 sizeof(path->cop_inc_chal), hexbuf), packet_in->pi_path_id);
@@ -5166,31 +5134,36 @@ process_path_challenge_frame (struct ietf_full_conn *conn,
  * enough CIDs and we had to reuse one.  See init_new_path().
  */
 static void
-maybe_retire_dcid (struct ietf_full_conn *conn, const lsquic_cid_t *dcid)
+maybe_retire_dcid (struct ietf_full_conn *conn, const lsquic_cid_t *dcid,
+                                                            int require_live)
 {
     struct conn_path *copath;
     struct dcid_elem **dce;
-    unsigned eqs;
+    unsigned active_uses, path_id;
 
-    eqs = 0;
+    active_uses = 0;
     for (copath = conn->ifc_paths; copath < conn->ifc_paths
             + sizeof(conn->ifc_paths) / sizeof(conn->ifc_paths[0]); ++copath)
-        eqs += LSQUIC_CIDS_EQ(&copath->cop_path.np_dcid, dcid);
-
-    if (eqs > 1)
     {
-        LSQ_INFOC("cannot retire %"CID_FMT", as it is used on more than one"
-            "path ", CID_BITS(dcid));
+        path_id = copath - conn->ifc_paths;
+        active_uses += (conn->ifc_used_paths & (1 << path_id))
+                    && (copath->cop_flags & COP_INITIALIZED)
+                    && !(copath->cop_flags & COP_RETIRED)
+                    && LSQUIC_CIDS_EQ(&copath->cop_path.np_dcid, dcid);
+    }
+
+    if (active_uses > 0)
+    {
+        LSQ_INFOC("cannot retire %"CID_FMT", as it is used on another path",
+                                                            CID_BITS(dcid));
         return;
     }
 
-    for (dce = conn->ifc_dces; dce < DCES_END(conn); ++dce)
-        if (*dce && ((*dce)->de_flags & DE_ASSIGNED)
-                            && LSQUIC_CIDS_EQ(&(*dce)->de_cid, dcid))
-            break;
-
-    if (dce < DCES_END(conn))
+    dce = lsquic_dcid_set_find(&conn->ifc_dcids, dcid, DE_ASSIGNED);
+    if (dce)
         retire_dcid(conn, dce);
+    else if (require_live)
+        ABORT_WARN("cannot find assigned DCID to retire");
 }
 
 
@@ -5247,7 +5220,7 @@ switch_path_to (struct ietf_full_conn *conn, unsigned char path_id)
     conn->ifc_conn.cn_cur_cce_idx = CUR_CPATH(conn)->cop_cce_idx;
     lsquic_send_ctl_repath(&conn->ifc_send_ctl, old_path,
                                     CUR_NPATH(conn), keep_path_properties);
-    maybe_retire_dcid(conn, &old_path->np_dcid);
+    maybe_retire_dcid(conn, &old_path->np_dcid, 1);
     conn->ifc_send_flags &= ~(SF_SEND_PATH_CHAL << old_path_id);
     conn->ifc_send_flags &= ~(SF_SEND_PATH_RESP << old_path_id);
     lsquic_alarmset_unset(&conn->ifc_alset, AL_PATH_CHAL + old_path_id);
@@ -6283,32 +6256,51 @@ process_max_streams_frame (struct ietf_full_conn *conn,
 }
 
 
-/* Returns true if current DCID was retired.  In this case, it must be
- * replaced.
- */
-static int
-retire_dcids_prior_to (struct ietf_full_conn *conn, unsigned retire_prior_to)
+struct dcid_retire_ctx
 {
-    struct dcid_elem **el;
-    int update_cur_dcid = 0;
-#if LSQUIC_LOWEST_LOG_LEVEL >= LSQ_LOG_DEBUG
-    unsigned count = 0;
-#endif
+    struct ietf_full_conn       *drc_conn;
+    struct lsquic_packet_in     *drc_packet_in;
+    int                          drc_update_cur_dcid;
+};
 
-    for (el = conn->ifc_dces; el < conn->ifc_dces + sizeof(conn->ifc_dces)
-                                            / sizeof(conn->ifc_dces[0]); ++el)
-        if (*el && (*el)->de_seqno < retire_prior_to)
+
+static void
+on_dcid_retire (void *ctx, const struct lsquic_cid *cid)
+{
+    struct dcid_retire_ctx *const retire_ctx = ctx;
+    struct ietf_full_conn *const conn = retire_ctx->drc_conn;
+    struct lsquic_packet_in *const packet_in = retire_ctx->drc_packet_in;
+    unsigned path_id;
+
+    for (path_id = 0; path_id < N_PATHS; ++path_id)
+        if ((conn->ifc_used_paths & (1 << path_id))
+            && LSQUIC_CIDS_EQ(cid, &conn->ifc_paths[path_id].cop_path.np_dcid))
         {
-            update_cur_dcid |= LSQUIC_CIDS_EQ(&(*el)->de_cid, CUR_DCID(conn));
-            retire_dcid(conn, el);
-#if LSQUIC_LOWEST_LOG_LEVEL >= LSQ_LOG_DEBUG
-            ++count;
-#endif
+            if (path_id == conn->ifc_cur_path_id)
+                retire_ctx->drc_update_cur_dcid = 1;
+            else
+            {
+                drop_path(conn, path_id);
+                if (packet_in && packet_in->pi_path_id == path_id)
+                    packet_in->pi_flags |= PI_RETIRED_PATH;
+            }
         }
+}
 
-    LSQ_DEBUG("retired %u DCID%s due to Retire Prior To=%u", count,
-        count != 1 ? "s" : "", retire_prior_to);
-    return update_cur_dcid;
+
+static int
+replace_retired_dcid (struct ietf_full_conn *conn, struct dcid_elem *preferred)
+{
+    if (!preferred || (preferred->de_flags & DE_ASSIGNED))
+        preferred = lsquic_dcid_set_find_unused(&conn->ifc_dcids);
+    if (preferred)
+        return replace_current_dcid(conn, preferred);
+    else
+    {
+        ABORT_QUIETLY(0, TEC_INTERNAL_ERROR,
+                    "cannot replace retired current DCID without reusing one");
+        return -1;
+    }
 }
 
 
@@ -6316,79 +6308,45 @@ static int
 insert_new_dcid (struct ietf_full_conn *conn, uint64_t seqno,
     const lsquic_cid_t *cid, const unsigned char *token, int update_cur_dcid)
 {
-    struct dcid_elem **dce, **el;
-    char tokstr[IQUIC_SRESET_TOKEN_SZ * 2 + 1];
+    struct dcid_elem *dce;
+    enum dcid_status status;
 
-    dce = NULL;
-    for (el = conn->ifc_dces; el < conn->ifc_dces + sizeof(conn->ifc_dces)
-                                            / sizeof(conn->ifc_dces[0]); ++el)
-        if (*el)
-        {
-            if ((*el)->de_seqno == seqno)
-            {
-                if (!LSQUIC_CIDS_EQ(&(*el)->de_cid, cid))
-                {
-                    ABORT_QUIETLY(0, TEC_PROTOCOL_VIOLATION,
-                        "NEW_CONNECTION_ID: already have CID seqno %"PRIu64
-                        " but with a different CID", seqno);
-                    return -1;
-                }
-                else
-                {
-                    LSQ_DEBUG("Ignore duplicate CID seqno %"PRIu64, seqno);
-                    return 0;
-                }
-            }
-            else if (LSQUIC_CIDS_EQ(&(*el)->de_cid, cid))
-            {
-                ABORT_QUIETLY(0, TEC_PROTOCOL_VIOLATION,
-                    "NEW_CONNECTION_ID: received the same CID with sequence "
-                    "numbers %u and %"PRIu64, (*el)->de_seqno, seqno);
-                return -1;
-            }
-            else if (((*el)->de_flags & DE_SRST)
-                    && 0 == memcmp((*el)->de_srst, token,
-                                                    IQUIC_SRESET_TOKEN_SZ))
-            {
-                ABORT_QUIETLY(0, TEC_PROTOCOL_VIOLATION,
-                    "NEW_CONNECTION_ID: received second instance of reset "
-                    "token %s in seqno %"PRIu64", same as in seqno %u",
-                    (lsquic_hexstr(token, IQUIC_SRESET_TOKEN_SZ, tokstr,
-                                                    sizeof(tokstr)), tokstr),
-                    seqno, (*el)->de_seqno);
-                return -1;
-            }
-        }
-        else if (!dce)
-            dce = el;
-
-    if (!dce)
+    status = lsquic_dcid_set_admit(&conn->ifc_dcids, seqno, cid, token, &dce);
+    switch (status)
     {
+    case DCID_DUPLICATE:
+    case DCID_NEW:
+        break;
+    case DCID_SEQ_CONFLICT:
+        ABORT_QUIETLY(0, TEC_PROTOCOL_VIOLATION, "NEW_CONNECTION_ID: "
+            "sequence %"PRIu64" repeated with a different CID", seqno);
+        return -1;
+    case DCID_TOKEN_CHANGED:
+        ABORT_QUIETLY(0, TEC_PROTOCOL_VIOLATION, "NEW_CONNECTION_ID: sequence "
+            "%"PRIu64" repeated with a different reset token", seqno);
+        return -1;
+    case DCID_CID_REUSED:
+    case DCID_TOKEN_REUSED:
+        ABORT_QUIETLY(0, TEC_PROTOCOL_VIOLATION,
+            "NEW_CONNECTION_ID: same %s for sequences %u and %"PRIu64,
+            status == DCID_CID_REUSED ? "CID" : "reset token", dce->de_seqno,
+            seqno);
+        return -1;
+    case DCID_LIMIT:
         ABORT_QUIETLY(0, TEC_CONNECTION_ID_LIMIT_ERROR,
-            "NEW_CONNECTION_ID: received connection ID that is going over the "
-            "limit of %u CIDs", MAX_IETF_CONN_DCIDS);
+            "NEW_CONNECTION_ID exceeds the limit of %u CIDs",
+                                                        MAX_IETF_CONN_DCIDS);
+        return -1;
+    case DCID_NOMEM:
+        ABORT_QUIETLY(0, TEC_INTERNAL_ERROR,
+                        "cannot store DCID sequence %"PRIu64, seqno);
         return -1;
     }
 
-    *dce = lsquic_malo_get(conn->ifc_pub.mm->malo.dcid_elem);
-    if (*dce)
-    {
-        memset(*dce, 0, sizeof(**dce));
-        (*dce)->de_seqno = seqno;
-        (*dce)->de_cid = *cid;
-        memcpy((*dce)->de_srst, token, sizeof((*dce)->de_srst));
-        (*dce)->de_flags |= DE_SRST;
-        if (update_cur_dcid)
-        {
-            *CUR_DCID(conn) = *cid;
-            if (CUR_CPATH(conn)->cop_flags & COP_SPIN_BIT)
-                CUR_CPATH(conn)->cop_spin_bit = 0;
-        }
-    }
+    if (update_cur_dcid)
+        return replace_retired_dcid(conn, dce);
     else
-        LSQ_WARN("cannot allocate dce to insert DCID seqno %"PRIu64, seqno);
-
-    return 0;
+        return 0;
 }
 
 
@@ -6396,11 +6354,14 @@ static unsigned
 process_new_connection_id_frame (struct ietf_full_conn *conn,
         struct lsquic_packet_in *packet_in, const unsigned char *p, size_t len)
 {
+    struct dcid_retire_ctx retire_ctx = {
+        .drc_conn = conn, .drc_packet_in = packet_in,
+    };
     const unsigned char *token;
     const char *action_str;
     lsquic_cid_t cid;
     uint64_t seqno, retire_prior_to;
-    int parsed_len, update_cur_dcid;
+    int parsed_len, retirement_status;
 
     parsed_len = conn->ifc_conn.cn_pf->pf_parse_new_conn_id(p, len,
                                         &seqno, &retire_prior_to, &cid, &token);
@@ -6436,22 +6397,39 @@ process_new_connection_id_frame (struct ietf_full_conn *conn,
         return 0;
     }
 
-    if (seqno < conn->ifc_last_retire_prior_to)
+    /* Even a CID we retired locally can carry a higher Retire Prior To.
+     * See [RFC 9000], Sections 5.1.2 and 19.15.
+     */
+    if (lsquic_dcid_set_maybe_retire_prior_to(&conn->ifc_dcids, retire_prior_to,
+                                                on_dcid_retire, &retire_ctx))
+        conn->ifc_send_flags |= SF_SEND_RETIRE_CID;
+
+    if (lsquic_dcid_set_is_retired(&conn->ifc_dcids, seqno))
     {
-        retire_seqno(conn, seqno);
-        action_str = "Ignored (seqno smaller than last retire_prior_to";
+        if (retire_ctx.drc_update_cur_dcid
+                                    && 0 != replace_retired_dcid(conn, NULL))
+            return 0;
+        action_str = "Ignored (sequence already retired)";
         goto end;
     }
 
-    if (retire_prior_to > conn->ifc_last_retire_prior_to)
+    retirement_status = lsquic_dcid_set_maybe_queue_retirement(&conn->ifc_dcids,
+                                                                        seqno);
+    if (retirement_status < 0)
     {
-        conn->ifc_last_retire_prior_to = retire_prior_to;
-        update_cur_dcid = retire_dcids_prior_to(conn, retire_prior_to);
+        ABORT_QUIETLY(0, TEC_INTERNAL_ERROR,
+                        "cannot retire DCID sequence %"PRIu64, seqno);
+        return 0;
     }
-    else
-        update_cur_dcid = 0;
+    else if (retirement_status > 0)
+    {
+        conn->ifc_send_flags |= SF_SEND_RETIRE_CID;
+        action_str = "Ignored (sequence below Retire Prior To)";
+        goto end;
+    }
 
-    if (0 != insert_new_dcid(conn, seqno, &cid, token, update_cur_dcid))
+    if (0 != insert_new_dcid(conn, seqno, &cid, token,
+                                                retire_ctx.drc_update_cur_dcid))
         return 0;
     action_str = "Saved";
 
@@ -6924,19 +6902,6 @@ process_packet_frame (struct ietf_full_conn *conn,
 }
 
 
-static struct dcid_elem *
-find_unassigned_dcid (struct ietf_full_conn *conn)
-{
-    struct dcid_elem **dce;
-
-    for (dce = conn->ifc_dces; dce < DCES_END(conn); ++dce)
-        if (*dce && !((*dce)->de_flags & DE_ASSIGNED))
-            return *dce;
-
-    return NULL;
-}
-
-
 static struct conn_cid_elem *
 find_cce_by_cid (struct ietf_full_conn *conn, const lsquic_cid_t *cid)
 {
@@ -6958,13 +6923,13 @@ init_new_path (struct ietf_full_conn *conn, struct conn_path *path,
 {
     struct dcid_elem *dce;
 
-    dce = find_unassigned_dcid(conn);
+    dce = lsquic_dcid_set_find_unused(&conn->ifc_dcids);
     if (dce)
     {
         LSQ_DEBUGC("assigned new DCID %"CID_FMT" to new path %u",
                 CID_BITS(&dce->de_cid), (unsigned) (path - conn->ifc_paths));
-        path->cop_path.np_dcid = dce->de_cid;
-        dce->de_flags |= DE_ASSIGNED;
+        if (0 != assign_dce_to_path(conn, dce, &path->cop_path))
+            return -1;
     }
     else if (!dcid_changed || CUR_DCID(conn)->len == 0)
     {
@@ -7364,15 +7329,7 @@ is_stateless_reset (struct ietf_full_conn *conn,
     el = lsquic_hash_find(conn->ifc_enpub->enp_srst_hash,
             packet_in->pi_data + packet_in->pi_data_sz - IQUIC_SRESET_TOKEN_SZ,
             IQUIC_SRESET_TOKEN_SZ);
-    if (!el)
-        return 0;
-
-#ifndef NDEBUG
-    const struct lsquic_conn *reset_lconn;
-    reset_lconn = lsquic_hashelem_getdata(el);
-    assert(reset_lconn == &conn->ifc_conn);
-#endif
-    return 1;
+    return el && lsquic_hashelem_getdata(el) == &conn->ifc_conn;
 }
 
 
@@ -10098,6 +10055,1850 @@ lsquic_ietf_full_conn_test_stop_sending_critical (unsigned results[4])
 }
 
 
+#if LSQUIC_TEST_DCID_HOOKS || LSQUIC_TEST_DCID_RETIREMENT
+static int
+dcid_set_is_seeded (const struct dcid_set *set)
+{
+    struct dcid_elem *const *el;
+
+    if (set->dcs_retire_prior_to > 0 || lsquic_dcid_set_has_pending(set))
+        return 1;
+    for (el = set->dcs_live; el < DCE_END(set); ++el)
+        if (*el)
+            return 1;
+    return 0;
+}
+
+
+/* Return NULL if the peer-issued DCID invariants hold.  Otherwise, return
+ * a description of the first violated invariant.  The description is
+ * stored in a static buffer.
+ */
+static const char *
+check_dcid_invariants (struct ietf_full_conn *conn)
+{
+    static char errbuf[200];
+    struct lsquic_hash *const hash = conn->ifc_enpub->enp_srst_hash;
+    struct dcid_set *const set = &conn->ifc_dcids;
+    struct dcid_elem **el, **el2, **slot;
+    const struct dcid_elem *dce, *dce2;
+    const struct conn_path *copath;
+    const struct lsquic_packet_out *packet_out;
+    struct lsquic_hash_elem *hash_el;
+    unsigned path_id, n_hashed, n_expected;
+
+#define DCID_INVARIANT_FAIL(...) do {                                       \
+    snprintf(errbuf, sizeof(errbuf), __VA_ARGS__);                          \
+    return errbuf;                                                          \
+} while (0)
+
+    if (!dcid_set_is_seeded(set))
+        return NULL;
+
+    n_expected = 0;
+    for (el = set->dcs_live; el < DCE_END(set); ++el)
+    {
+        if (!(dce = *el))
+            continue;
+        if (dce->de_seqno < set->dcs_retire_prior_to)
+            DCID_INVARIANT_FAIL("live DCID seqno %u is below Retire Prior To "
+                "%u", dce->de_seqno, set->dcs_retire_prior_to);
+        for (el2 = el + 1; el2 < DCE_END(set); ++el2)
+            if ((dce2 = *el2) && (dce2->de_seqno == dce->de_seqno
+                                || LSQUIC_CIDS_EQ(&dce2->de_cid, &dce->de_cid)))
+                DCID_INVARIANT_FAIL("live DCIDs seqno %u and %u collide",
+                                            dce->de_seqno, dce2->de_seqno);
+        if (!hash || !(dce->de_flags & DE_SRST))
+            continue;
+        hash_el = lsquic_hash_find(hash, dce->de_srst, sizeof(dce->de_srst));
+        if (dce->de_flags & DE_ASSIGNED)
+        {
+            ++n_expected;
+            if (hash_el != &dce->de_hash_el)
+                DCID_INVARIANT_FAIL("reset token of assigned DCID seqno %u is "
+                                        "not registered", dce->de_seqno);
+        }
+        else if ((dce->de_hash_el.qhe_flags & QHE_HASHED)
+                || (hash_el && lsquic_hashelem_getdata(hash_el)
+                                                    == &conn->ifc_conn))
+            DCID_INVARIANT_FAIL("reset token of unused DCID seqno %u is "
+                                            "registered", dce->de_seqno);
+    }
+
+    TAILQ_FOREACH(dce, &set->dcs_pending, de_next_to_ret)
+    {
+        for (el = set->dcs_live; el < DCE_END(set); ++el)
+            if (*el && (*el)->de_seqno == dce->de_seqno)
+                DCID_INVARIANT_FAIL("DCID seqno %u is both live and pending "
+                                        "retirement", dce->de_seqno);
+        for (dce2 = TAILQ_NEXT(dce, de_next_to_ret); dce2;
+                                    dce2 = TAILQ_NEXT(dce2, de_next_to_ret))
+            if (dce2->de_seqno == dce->de_seqno)
+                DCID_INVARIANT_FAIL("DCID seqno %u is queued for retirement "
+                                                "twice", dce->de_seqno);
+        if (hash && (dce->de_flags & DE_SRST)
+                && (hash_el = lsquic_hash_find(hash, dce->de_srst,
+                                                    sizeof(dce->de_srst)))
+                && lsquic_hashelem_getdata(hash_el) == &conn->ifc_conn)
+            DCID_INVARIANT_FAIL("reset token of retired DCID seqno %u is "
+                                        "still registered", dce->de_seqno);
+    }
+
+    if (hash)
+    {
+        n_hashed = 0;
+        for (hash_el = lsquic_hash_first(hash); hash_el;
+                                        hash_el = lsquic_hash_next(hash))
+            n_hashed += lsquic_hashelem_getdata(hash_el) == &conn->ifc_conn;
+        if (n_hashed != n_expected)
+            DCID_INVARIANT_FAIL("%u reset tokens registered, expected %u",
+                                                    n_hashed, n_expected);
+    }
+
+    if (conn->ifc_flags & (IFC_IMMEDIATE_CLOSE_FLAGS|IFC_CLOSING))
+        return NULL;
+
+    if (!(conn->ifc_used_paths & (1 << conn->ifc_cur_path_id)))
+        DCID_INVARIANT_FAIL("current path %u is not in use",
+                                            (unsigned) conn->ifc_cur_path_id);
+
+    for (copath = conn->ifc_paths; copath < conn->ifc_paths
+            + sizeof(conn->ifc_paths) / sizeof(conn->ifc_paths[0]); ++copath)
+    {
+        path_id = copath - conn->ifc_paths;
+        if (!(conn->ifc_used_paths & (1 << path_id))
+                || !(copath->cop_flags & COP_INITIALIZED)
+                || (copath->cop_flags & COP_RETIRED)
+                || copath->cop_path.np_dcid.len == 0)
+            continue;
+        slot = lsquic_dcid_set_find(set, &copath->cop_path.np_dcid,
+                                                                DE_ASSIGNED);
+        if (!slot)
+            DCID_INVARIANT_FAIL("path %u uses a DCID that is not a live "
+                                                "assigned DCID", path_id);
+    }
+
+    TAILQ_FOREACH(packet_out, &conn->ifc_send_ctl.sc_scheduled_packets,
+                                                                po_next)
+    {
+        if (!packet_out->po_path)
+            continue;
+        path_id = packet_out->po_path->np_path_id;
+        if (packet_out->po_path != &conn->ifc_paths[path_id].cop_path
+                || !(conn->ifc_used_paths & (1 << path_id)))
+            DCID_INVARIANT_FAIL("scheduled packet %"PRIu64" is on unused "
+                                "path %u", packet_out->po_packno, path_id);
+        if ((packet_out->po_flags & (PO_ENCRYPTED|PO_LONGHEAD))
+                                                        == PO_ENCRYPTED
+                && packet_out->po_enc_data_sz > packet_out->po_path->np_dcid.len
+                && 0 != memcmp(packet_out->po_enc_data + 1,
+                            packet_out->po_path->np_dcid.idbuf,
+                            packet_out->po_path->np_dcid.len))
+            DCID_INVARIANT_FAIL("encrypted packet %"PRIu64" carries a stale "
+                                        "DCID", packet_out->po_packno);
+    }
+
+#undef DCID_INVARIANT_FAIL
+    return NULL;
+}
+
+
+#endif
+
+
+#if LSQUIC_TEST_DCID_HOOKS
+const char *
+lsquic_ietf_full_conn_test_check_dcids (struct lsquic_conn *lconn)
+{
+    if ((lconn->cn_flags & (LSCONN_IETF|LSCONN_MINI)) != LSCONN_IETF)
+        return NULL;
+    else
+        return check_dcid_invariants((struct ietf_full_conn *) lconn);
+}
+
+
+/* Do not issue more than `cap' CIDs to the peer.  Zero means no cap. */
+void
+lsquic_ietf_full_conn_test_cap_scids (struct lsquic_conn *lconn,
+                                                                unsigned cap)
+{
+    struct ietf_full_conn *const conn = (struct ietf_full_conn *) lconn;
+
+    conn->ifc_test_max_active_cids = cap;
+}
+
+
+/* Issue one new SCID.  Its NEW_CONNECTION_ID frame carries the specified
+ * Retire Prior To; UINT_MAX stands for the sequence number of the new CID.
+ * Return the sequence number of the new CID or -1 if no new CID can be
+ * issued.
+ */
+int
+lsquic_ietf_full_conn_test_issue_scid (struct lsquic_conn *lconn,
+                                                    unsigned retire_prior_to)
+{
+    struct ietf_full_conn *const conn = (struct ietf_full_conn *) lconn;
+
+    if (retire_prior_to == UINT_MAX)
+        retire_prior_to = conn->ifc_scid_seqno;
+    if ((lconn->cn_flags & (LSCONN_IETF|LSCONN_MINI)) != LSCONN_IETF
+            || !(lconn->cn_flags & LSCONN_HANDSHAKE_DONE)
+            || retire_prior_to > conn->ifc_scid_seqno
+            || ((1u << lconn->cn_n_cces) - 1) == lconn->cn_cces_mask
+            || conn->ifc_active_cids_count >= conn->ifc_active_cids_limit
+            || (conn->ifc_send_flags & SF_SEND_NEW_CID))
+        return -1;
+
+    if (conn->ifc_test_max_active_cids
+            && conn->ifc_active_cids_count >= conn->ifc_test_max_active_cids)
+        conn->ifc_test_max_active_cids = conn->ifc_active_cids_count + 1;
+    conn->ifc_test_ncid_rpt = retire_prior_to;
+    conn->ifc_send_flags |= SF_SEND_NEW_CID;
+    lsquic_engine_add_conn_to_tickable(conn->ifc_enpub, lconn);
+    return (int) conn->ifc_scid_seqno;
+}
+
+
+#endif
+
+
+#if LSQUIC_TEST_DCID_RETIREMENT
+enum dcid_retirement_test_result
+{
+    DRTR_PRIMARY_SETUP,
+    DRTR_INITIAL_CIDS_ACCEPTED,
+    DRTR_NEW_CID_ACCEPTED,
+    DRTR_PATHS_DROPPED,
+    DRTR_PATH_WORK_CANCELED,
+    DRTR_OLD_CIDS_QUEUED,
+    DRTR_TOKENS_RECONCILED,
+    DRTR_REPLACEMENT_CURRENT,
+    DRTR_REPLACEMENT_ASSIGNED,
+    DRTR_SPIN_RESET,
+    DRTR_STALE_RESPONSE_IGNORED,
+    DRTR_STALE_RESPONSE_NO_REVIVE,
+    DRTR_DUP_SETUP,
+    DRTR_DUP_CID_STORED,
+    DRTR_DUP_CID_ACCEPTED,
+    DRTR_DUP_OLD_CID_QUEUED,
+    DRTR_DUP_REPLACEMENT_CURRENT,
+    DRTR_DUP_REPLACEMENT_ASSIGNED,
+    DRTR_DUP_TOKEN_REGISTERED_ONCE,
+    DRTR_DUP_SPIN_RESET,
+    DRTR_UNUSED_TOKEN_NOT_REGISTERED,
+    DRTR_RETIRED_INGRESS_NOT_REVIVED,
+    DRTR_DUP_TOKEN_MISMATCH_REJECTED,
+    DRTR_ASSIGNED_REPLACEMENT_SKIPPED,
+    DRTR_REPLACEMENT_EXHAUSTION_CLOSED,
+    DRTR_RETIRED_CID_RAISED_RPT,
+    DRTR_RETIRED_CID_EXHAUSTION_CLOSED,
+    DRTR_MANUAL_RETIRE_RECONCILED,
+    DRTR_SUCCESSFUL_MIGRATION_RETIRED,
+    N_DCID_RETIREMENT_TEST_RESULTS,
+};
+
+
+struct dcid_retirement_test_ctx
+{
+    struct ietf_full_conn        conn;
+    struct lsquic_engine_public  enpub;
+    struct ver_neg               ver_neg;
+    signed char                  mm_inited;
+    signed char                  send_ctl_inited;
+    signed char                  rechist_inited;
+};
+
+
+static int
+init_dcid_retirement_test_ctx (struct dcid_retirement_test_ctx *ctx)
+{
+    struct ietf_full_conn *const conn = &ctx->conn;
+    struct lsquic_engine_public *const enpub = &ctx->enpub;
+    unsigned path_id;
+
+    memset(ctx, 0, sizeof(*ctx));
+    conn->ifc_conn.cn_cces = conn->ifc_cces;
+    conn->ifc_conn.cn_n_cces = sizeof(conn->ifc_cces)
+                                            / sizeof(conn->ifc_cces[0]);
+    conn->ifc_conn.cn_cces_mask = 1;
+    conn->ifc_conn.cn_flags = LSCONN_IETF | LSCONN_SERVER
+                                             | LSCONN_HANDSHAKE_DONE;
+    conn->ifc_conn.cn_version = LSQVER_I001;
+    conn->ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
+    conn->ifc_conn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
+    conn->ifc_flags = IFC_SERVER;
+    conn->ifc_enpub = enpub;
+    lsquic_engine_init_settings(&enpub->enp_settings, LSENG_SERVER);
+    conn->ifc_settings = &enpub->enp_settings;
+    conn->ifc_pub.mm = &enpub->enp_mm;
+    conn->ifc_pub.enpub = enpub;
+    conn->ifc_pub.lconn = &conn->ifc_conn;
+    lsquic_dcid_set_init(&conn->ifc_dcids, &conn->ifc_pub);
+    ctx->mm_inited = 1;
+    if (0 != lsquic_mm_init(&enpub->enp_mm))
+        return -1;
+    conn->ifc_pub.path = CUR_NPATH(conn);
+    conn->ifc_pub.packet_out_malo
+                        = lsquic_malo_create(sizeof(struct lsquic_packet_out));
+    if (!conn->ifc_pub.packet_out_malo)
+        return -1;
+    enpub->enp_srst_hash = lsquic_hash_create();
+    if (!enpub->enp_srst_hash)
+        return -1;
+    lsquic_alarmset_init(&conn->ifc_alset, &conn->ifc_conn);
+    lsquic_send_ctl_init(&conn->ifc_send_ctl, &conn->ifc_alset, enpub,
+                            &ctx->ver_neg, &conn->ifc_pub, SC_IETF);
+    ctx->send_ctl_inited = 1;
+    conn->ifc_send_ctl.sc_flags &= ~SC_PACE;
+    for (path_id = 0; path_id < N_PATHS; ++path_id)
+        conn->ifc_paths[path_id].cop_path.np_path_id = path_id;
+    conn->ifc_paths[0].cop_path.np_pack_size = IQUIC_MIN_INIT_PACKET_SZ;
+    conn->ifc_paths[0].cop_flags = COP_INITIALIZED | COP_VALIDATED;
+    conn->ifc_used_paths = 1;
+    lsquic_rechist_init(&conn->ifc_rechist[PNS_APP], 1, 32);
+    ctx->rechist_inited = 1;
+    return 0;
+}
+
+
+static void
+cleanup_dcid_retirement_test_ctx (struct dcid_retirement_test_ctx *ctx)
+{
+    struct ietf_full_conn *const conn = &ctx->conn;
+
+    if (ctx->send_ctl_inited)
+        lsquic_send_ctl_cleanup(&conn->ifc_send_ctl);
+    if (ctx->rechist_inited)
+        lsquic_rechist_cleanup(&conn->ifc_rechist[PNS_APP]);
+    if (ctx->mm_inited)
+    {
+        lsquic_dcid_set_cleanup(&conn->ifc_dcids);
+        if (conn->ifc_pub.packet_out_malo)
+            lsquic_malo_destroy(conn->ifc_pub.packet_out_malo);
+        if (ctx->enpub.enp_srst_hash)
+            lsquic_hash_destroy(ctx->enpub.enp_srst_hash);
+        lsquic_mm_cleanup(&ctx->enpub.enp_mm);
+    }
+    free(conn->ifc_errmsg);
+}
+
+
+static void
+init_test_cid (lsquic_cid_t *cid, unsigned char value)
+{
+    cid->len = 8;
+    memset(cid->idbuf, value, cid->len);
+}
+
+
+static unsigned
+write_new_cid_test_frame (unsigned char *frame, const lsquic_cid_t *cid,
+        unsigned seqno, unsigned retire_prior_to, unsigned char token_value)
+{
+    unsigned char *p;
+
+    p = frame;
+    *p++ = 0x18;
+    *p++ = seqno;
+    *p++ = retire_prior_to;
+    *p++ = cid->len;
+    memcpy(p, cid->idbuf, cid->len);
+    p += cid->len;
+    memset(p, token_value, IQUIC_SRESET_TOKEN_SZ);
+    p += IQUIC_SRESET_TOKEN_SZ;
+    return p - frame;
+}
+
+
+static struct dcid_elem *
+find_test_dce (struct ietf_full_conn *conn, const lsquic_cid_t *cid)
+{
+    struct dcid_elem **slot;
+
+    slot = lsquic_dcid_set_find(&conn->ifc_dcids, cid, 0);
+    return slot ? *slot : NULL;
+}
+
+
+static unsigned
+retired_test_seqno_mask (const struct ietf_full_conn *conn)
+{
+    const struct dcid_elem *dce;
+    unsigned mask;
+
+    mask = 0;
+    TAILQ_FOREACH(dce, &conn->ifc_dcids.dcs_pending, de_next_to_ret)
+        if (dce->de_seqno < sizeof(mask) * 8)
+            mask |= 1u << dce->de_seqno;
+    return mask;
+}
+
+
+static int
+schedule_test_path_challenge (struct ietf_full_conn *conn, unsigned path_id)
+{
+    struct lsquic_packet_out *packet_out;
+
+    packet_out = lsquic_send_ctl_new_packet_out(&conn->ifc_send_ctl, 1,
+                    PNS_APP, &conn->ifc_paths[path_id].cop_path);
+    if (!packet_out)
+        return -1;
+    packet_out->po_frame_types = QUIC_FTBIT_PATH_CHALLENGE;
+    lsquic_send_ctl_scheduled_one(&conn->ifc_send_ctl, packet_out);
+    return 0;
+}
+
+
+static struct dcid_elem *
+accept_test_dce (struct ietf_full_conn *conn, const lsquic_cid_t *cid,
+            unsigned seqno, unsigned retire_prior_to, unsigned char token_value)
+{
+    unsigned char frame[64];
+    unsigned frame_sz;
+
+    frame_sz = write_new_cid_test_frame(frame, cid, seqno, retire_prior_to,
+                                                            token_value);
+    if (process_new_connection_id_frame(conn, NULL, frame, frame_sz)
+                                                                != frame_sz)
+        return NULL;
+    return find_test_dce(conn, cid);
+}
+
+
+static int
+test_retired_ingress_path (int challenge_first)
+{
+    struct dcid_retirement_test_ctx ctx;
+    struct ietf_full_conn *conn;
+    struct dcid_elem *dce;
+    struct lsquic_packet_in packet_in;
+    lsquic_cid_t cids[3];
+    unsigned char packet[96], *p;
+    const uint64_t challenge = 0x1234567890ABCDEF;
+    unsigned frame_sz;
+    int packet_status, s, success;
+
+    if (0 != init_dcid_retirement_test_ctx(&ctx))
+        return 0;
+    conn = &ctx.conn;
+    init_test_cid(&cids[0], 0xA0);
+    init_test_cid(&cids[1], 0xA1);
+    init_test_cid(&cids[2], 0xA2);
+    *CUR_DCID(conn) = cids[0];
+    dce = accept_test_dce(conn, &cids[0], 0, 0, 0xB0);
+    if (!dce || 0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn)))
+        goto err;
+    dce = accept_test_dce(conn, &cids[1], 1, 0, 0xB1);
+    if (!dce || 0 != assign_dce_to_path(conn, dce,
+                                    &conn->ifc_paths[1].cop_path))
+        goto err;
+    conn->ifc_paths[1].cop_flags = COP_INITIALIZED;
+    conn->ifc_paths[1].cop_path.np_pack_size = IQUIC_MIN_INIT_PACKET_SZ;
+    NP_LOCAL_SA(&conn->ifc_paths[1].cop_path)->sa_family = AF_INET;
+    NP_PEER_SA(&conn->ifc_paths[1].cop_path)->sa_family = AF_INET;
+    conn->ifc_used_paths = 3;
+    conn->ifc_conn.cn_cces[0].cce_cid = cids[0];
+
+    p = packet;
+    if (challenge_first)
+    {
+        s = conn->ifc_conn.cn_pf->pf_gen_path_chal_frame(p,
+                                            packet + sizeof(packet) - p,
+                                            challenge);
+        if (s <= 0)
+            goto err;
+        p += s;
+    }
+    frame_sz = write_new_cid_test_frame(p, &cids[2], 2, 2, 0xB2);
+    p += frame_sz;
+    if (!challenge_first)
+    {
+        s = conn->ifc_conn.cn_pf->pf_gen_path_chal_frame(p,
+                                            packet + sizeof(packet) - p,
+                                            challenge);
+        if (s <= 0)
+            goto err;
+        p += s;
+    }
+
+    memset(&packet_in, 0, sizeof(packet_in));
+    packet_in.pi_data = packet;
+    packet_in.pi_data_sz = p - packet;
+    packet_in.pi_header_type = HETY_SHORT;
+    packet_in.pi_flags = PI_DECRYPTED
+                                | (ENC_LEV_APP << PIBIT_ENC_LEV_SHIFT);
+    packet_in.pi_path_id = 1;
+    packet_in.pi_packno = challenge_first ? 1 : 2;
+    packet_in.pi_received = packet_in.pi_packno;
+    packet_in.pi_dcid = cids[0];
+    packet_status = process_regular_packet(conn, &packet_in);
+    success = 0 == packet_status
+        && (packet_in.pi_flags & PI_RETIRED_PATH)
+        && conn->ifc_used_paths == 1
+        && conn->ifc_paths[1].cop_flags == 0
+        && NP_LOCAL_SA(&conn->ifc_paths[1].cop_path)->sa_family == AF_UNSPEC
+        && NP_PEER_SA(&conn->ifc_paths[1].cop_path)->sa_family == AF_UNSPEC
+        && !(conn->ifc_send_flags
+                    & ((SF_SEND_PATH_CHAL | SF_SEND_PATH_RESP) << 1))
+        && LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[2]);
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return success;
+
+  err:
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return 0;
+}
+
+
+static int
+test_duplicate_token_mismatch (void)
+{
+    struct dcid_retirement_test_ctx ctx;
+    lsquic_cid_t cid;
+    unsigned char frame[64];
+    unsigned frame_sz;
+    int success;
+
+    if (0 != init_dcid_retirement_test_ctx(&ctx))
+        return 0;
+    init_test_cid(&cid, 0xA0);
+    *CUR_DCID(&ctx.conn) = cid;
+    if (!accept_test_dce(&ctx.conn, &cid, 0, 0, 0xB0))
+        success = 0;
+    else
+    {
+        frame_sz = write_new_cid_test_frame(frame, &cid, 0, 0, 0xB1);
+        success = 0 == process_new_connection_id_frame(&ctx.conn, NULL,
+                                                        frame, frame_sz)
+            && (ctx.conn.ifc_flags & IFC_ERROR)
+            && (ctx.conn.ifc_mflags & MF_ERROR_CODE_SET)
+            && ctx.conn.ifc_error.u.err == TEC_PROTOCOL_VIOLATION;
+    }
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return success;
+}
+
+
+static int
+test_assigned_replacement (int provide_unused)
+{
+    struct dcid_retirement_test_ctx ctx;
+    struct ietf_full_conn *conn;
+    struct dcid_elem *dce;
+    lsquic_cid_t cids[3];
+    unsigned char frame[64];
+    unsigned frame_sz;
+    int success;
+
+    if (0 != init_dcid_retirement_test_ctx(&ctx))
+        return 0;
+    conn = &ctx.conn;
+    init_test_cid(&cids[0], 0xA0);
+    init_test_cid(&cids[1], 0xA1);
+    init_test_cid(&cids[2], 0xA2);
+    *CUR_DCID(conn) = cids[0];
+    dce = accept_test_dce(conn, &cids[0], 0, 0, 0xB0);
+    if (!dce || 0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn)))
+        goto err;
+    dce = accept_test_dce(conn, &cids[1], 1, 0, 0xB1);
+    if (!dce || 0 != assign_dce_to_path(conn, dce,
+                                    &conn->ifc_paths[1].cop_path))
+        goto err;
+    conn->ifc_paths[1].cop_flags = COP_INITIALIZED;
+    conn->ifc_paths[1].cop_path.np_pack_size = IQUIC_MIN_INIT_PACKET_SZ;
+    conn->ifc_used_paths = 3;
+    if (provide_unused && !accept_test_dce(conn, &cids[2], 2, 0, 0xB2))
+        goto err;
+
+    frame_sz = write_new_cid_test_frame(frame, &cids[1], 1, 1, 0xB1);
+    (void) process_new_connection_id_frame(conn, NULL, frame, frame_sz);
+    if (provide_unused)
+        success = !(conn->ifc_flags & IFC_ERROR)
+            && LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[2])
+            && LSQUIC_CIDS_EQ(&conn->ifc_paths[1].cop_path.np_dcid,
+                                                            &cids[1]);
+    else
+        success = (conn->ifc_flags & IFC_ERROR)
+            && (conn->ifc_mflags & MF_ERROR_CODE_SET)
+            && conn->ifc_error.u.err == TEC_INTERNAL_ERROR;
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return success;
+
+  err:
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return 0;
+}
+
+
+/* Receive 2 before 1, switch from 0 to 2 to 1, then receive an
+ * updated frame for 2 that retires the current CID.
+ */
+static int
+test_retired_cid_raises_rpt (int provide_unused)
+{
+    struct dcid_retirement_test_ctx ctx;
+    struct ietf_full_conn *const conn = &ctx.conn;
+    struct dcid_elem *dce;
+    lsquic_cid_t cids[4];
+    unsigned char frame[64];
+    unsigned i, frame_sz, parsed;
+    int success = 0;
+
+    if (0 != init_dcid_retirement_test_ctx(&ctx))
+        goto end;
+    for (i = 0; i < sizeof(cids) / sizeof(cids[0]); ++i)
+        init_test_cid(&cids[i], 0xA0 + i);
+    *CUR_DCID(conn) = cids[0];
+    dce = accept_test_dce(conn, &cids[0], 0, 0, 0xB0);
+    if (!dce || 0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn))
+            || !accept_test_dce(conn, &cids[2], 2, 0, 0xB2))
+        goto end;
+    ietf_full_conn_ci_retire_cid(&conn->ifc_conn);
+    if (!accept_test_dce(conn, &cids[1], 1, 0, 0xB1))
+        goto end;
+    ietf_full_conn_ci_retire_cid(&conn->ifc_conn);
+    if (!LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[1])
+            || !lsquic_dcid_set_is_retired(&conn->ifc_dcids, 2))
+        goto end;
+    if (provide_unused && !accept_test_dce(conn, &cids[3], 3, 0, 0xB3))
+        goto end;
+
+    frame_sz = write_new_cid_test_frame(frame, &cids[2], 2, 2, 0xB2);
+    parsed = process_new_connection_id_frame(conn, NULL, frame, frame_sz);
+    if (conn->ifc_dcids.dcs_retire_prior_to != 2
+            || find_test_dce(conn, &cids[2])
+            || lsquic_dcid_set_n_pending(&conn->ifc_dcids) != 3
+            || retired_test_seqno_mask(conn) != 7
+            || check_dcid_invariants(conn))
+        goto end;
+    if (provide_unused)
+        success = parsed == frame_sz && !(conn->ifc_flags & IFC_ERROR)
+            && LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[3])
+            && lsquic_hash_count(ctx.enpub.enp_srst_hash) == 1;
+    else
+        success = !parsed && (conn->ifc_flags & IFC_ERROR)
+            && (conn->ifc_mflags & MF_ERROR_CODE_SET)
+            && conn->ifc_error.u.err == TEC_INTERNAL_ERROR
+            && lsquic_hash_count(ctx.enpub.enp_srst_hash) == 0;
+
+  end:
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return success;
+}
+
+
+static int
+test_manual_retire_reconciled (void)
+{
+    struct dcid_retirement_test_ctx ctx;
+    struct ietf_full_conn *conn;
+    struct dcid_elem *dce;
+    lsquic_cid_t cids[2];
+    int success;
+
+    if (0 != init_dcid_retirement_test_ctx(&ctx))
+        return 0;
+    conn = &ctx.conn;
+    init_test_cid(&cids[0], 0xA0);
+    init_test_cid(&cids[1], 0xA1);
+    *CUR_DCID(conn) = cids[0];
+    dce = accept_test_dce(conn, &cids[0], 0, 0, 0xB0);
+    if (!dce || 0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn)))
+        goto err;
+    conn->ifc_paths[1].cop_path.np_dcid = cids[0];
+    conn->ifc_paths[1].cop_flags = COP_INITIALIZED;
+    conn->ifc_used_paths = 3;
+    if (!accept_test_dce(conn, &cids[1], 1, 0, 0xB1))
+        goto err;
+    ietf_full_conn_ci_retire_cid(&conn->ifc_conn);
+    dce = find_test_dce(conn, &cids[1]);
+    success = conn->ifc_used_paths == 1
+        && LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[1])
+        && dce && (dce->de_flags & DE_ASSIGNED)
+        && lsquic_dcid_set_n_pending(&conn->ifc_dcids) == 1
+        && retired_test_seqno_mask(conn) == 1;
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return success;
+
+  err:
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return 0;
+}
+
+
+static int
+test_successful_migration_retired (void)
+{
+    struct dcid_retirement_test_ctx ctx;
+    struct ietf_full_conn *conn;
+    struct dcid_elem *dce;
+    lsquic_cid_t cids[3];
+    unsigned char frame[16];
+    const uint64_t response = 0x1234567890ABCDEF;
+    unsigned frame_sz;
+    int success;
+
+    if (0 != init_dcid_retirement_test_ctx(&ctx))
+        return 0;
+    conn = &ctx.conn;
+    init_test_cid(&cids[0], 0xA0);
+    init_test_cid(&cids[1], 0xA1);
+    *CUR_DCID(conn) = cids[0];
+    dce = accept_test_dce(conn, &cids[0], 0, 0, 0xB0);
+    if (!dce || 0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn)))
+        goto err;
+    dce = accept_test_dce(conn, &cids[1], 1, 0, 0xB1);
+    if (!dce || 0 != assign_dce_to_path(conn, dce,
+                                    &conn->ifc_paths[1].cop_path))
+        goto err;
+    conn->ifc_paths[1].cop_flags = COP_INITIALIZED | COP_CHAL_FULL_SIZE
+                                                        | COP_GOT_NONPROB;
+    conn->ifc_paths[1].cop_path.np_pack_size = IQUIC_MIN_INIT_PACKET_SZ;
+    conn->ifc_paths[1].cop_n_chals = 1;
+    conn->ifc_paths[1].cop_path_chals[0] = response;
+    conn->ifc_used_paths = 3;
+    init_test_cid(&cids[2], 0xA2);
+    dce = accept_test_dce(conn, &cids[2], 2, 1, 0xB2);
+    if (!dce || !LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[2]))
+        goto err;
+    frame_sz = conn->ifc_conn.cn_pf->pf_gen_path_resp_frame(frame,
+                                        sizeof(frame), response);
+    if (0 == frame_sz)
+        goto err;
+    success = frame_sz == process_path_response_frame(conn, NULL, frame,
+                                                                frame_sz)
+        && conn->ifc_cur_path_id == 1
+        && conn->ifc_used_paths == 2
+        && LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[1])
+        && lsquic_dcid_set_n_pending(&conn->ifc_dcids) == 2
+        && retired_test_seqno_mask(conn) == ((1u << 0) | (1u << 2));
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return success;
+
+  err:
+    cleanup_dcid_retirement_test_ctx(&ctx);
+    return 0;
+}
+
+
+void
+lsquic_ietf_full_conn_test_dcid_retirement (
+                    unsigned results[N_DCID_RETIREMENT_TEST_RESULTS])
+{
+    struct dcid_retirement_test_ctx ctx;
+    struct ietf_full_conn *conn;
+    struct dcid_elem *dce;
+    struct lsquic_hash_elem *hash_el;
+    lsquic_cid_t cids[3];
+    unsigned char frame[64], path_resp_frame[16];
+    unsigned char tokens[3][IQUIC_SRESET_TOKEN_SZ];
+    const uint64_t stale_response = 0x1234567890ABCDEF;
+    unsigned frame_sz, path_resp_sz;
+    int path_packet_scheduled;
+
+    memset(results, 0,
+                sizeof(results[0]) * N_DCID_RETIREMENT_TEST_RESULTS);
+    init_test_cid(&cids[0], 0xA0);
+    init_test_cid(&cids[1], 0xA1);
+    init_test_cid(&cids[2], 0xA2);
+    memset(tokens[0], 0xB0, sizeof(tokens[0]));
+    memset(tokens[1], 0xB1, sizeof(tokens[1]));
+    memset(tokens[2], 0xB2, sizeof(tokens[2]));
+
+    if (0 == init_dcid_retirement_test_ctx(&ctx))
+    {
+        results[DRTR_PRIMARY_SETUP] = 1;
+        conn = &ctx.conn;
+        *CUR_DCID(conn) = cids[0];
+        frame_sz = write_new_cid_test_frame(frame, &cids[0], 0, 0, 0xB0);
+        results[DRTR_INITIAL_CIDS_ACCEPTED]
+            = process_new_connection_id_frame(conn, NULL, frame, frame_sz)
+                                                                == frame_sz;
+        dce = find_test_dce(conn, &cids[0]);
+        if (dce)
+            results[DRTR_INITIAL_CIDS_ACCEPTED]
+                &= 0 == assign_dce_to_path(conn, dce, CUR_NPATH(conn));
+        frame_sz = write_new_cid_test_frame(frame, &cids[1], 1, 0, 0xB1);
+        results[DRTR_INITIAL_CIDS_ACCEPTED]
+            &= process_new_connection_id_frame(conn, NULL, frame, frame_sz)
+                                                                == frame_sz;
+        dce = find_test_dce(conn, &cids[1]);
+        if (dce)
+        {
+            results[DRTR_INITIAL_CIDS_ACCEPTED]
+                &= 0 == assign_dce_to_path(conn, dce,
+                                    &conn->ifc_paths[1].cop_path);
+            conn->ifc_paths[2].cop_path.np_dcid = dce->de_cid;
+        }
+        conn->ifc_paths[1].cop_flags = COP_INITIALIZED;
+        conn->ifc_paths[2].cop_flags = COP_INITIALIZED;
+        conn->ifc_paths[1].cop_path.np_pack_size = IQUIC_MIN_INIT_PACKET_SZ;
+        conn->ifc_paths[2].cop_path.np_pack_size = IQUIC_MIN_INIT_PACKET_SZ;
+        conn->ifc_paths[1].cop_n_chals = 1;
+        conn->ifc_paths[1].cop_path_chals[0] = stale_response;
+        conn->ifc_paths[2].cop_n_chals = 1;
+        conn->ifc_paths[2].cop_path_chals[0] = stale_response + 1;
+        conn->ifc_used_paths = 7;
+        conn->ifc_send_flags |= (SF_SEND_PATH_CHAL | SF_SEND_PATH_RESP) << 1;
+        conn->ifc_send_flags |= (SF_SEND_PATH_CHAL | SF_SEND_PATH_RESP) << 2;
+        lsquic_alarmset_set(&conn->ifc_alset, AL_PATH_CHAL_1, 1000);
+        lsquic_alarmset_set(&conn->ifc_alset, AL_PATH_CHAL_2, 1000);
+        path_packet_scheduled = schedule_test_path_challenge(conn, 1);
+        conn->ifc_paths[0].cop_flags |= COP_SPIN_BIT;
+        conn->ifc_paths[0].cop_spin_bit = 1;
+
+        frame_sz = write_new_cid_test_frame(frame, &cids[2], 2, 2, 0xB2);
+        results[DRTR_NEW_CID_ACCEPTED]
+            = process_new_connection_id_frame(conn, NULL, frame, frame_sz)
+                                                                == frame_sz;
+        results[DRTR_PATHS_DROPPED]
+            = conn->ifc_used_paths == 1
+                && conn->ifc_paths[1].cop_flags == 0
+                && conn->ifc_paths[2].cop_flags == 0;
+        results[DRTR_PATH_WORK_CANCELED]
+            = path_packet_scheduled == 0
+                && conn->ifc_send_ctl.sc_n_scheduled == 0
+                && !(conn->ifc_send_flags
+                    & (((SF_SEND_PATH_CHAL | SF_SEND_PATH_RESP) << 1)
+                      | ((SF_SEND_PATH_CHAL | SF_SEND_PATH_RESP) << 2)))
+                && !lsquic_alarmset_is_set(&conn->ifc_alset, AL_PATH_CHAL_1)
+                && !lsquic_alarmset_is_set(&conn->ifc_alset, AL_PATH_CHAL_2);
+        results[DRTR_OLD_CIDS_QUEUED]
+            = lsquic_dcid_set_n_pending(&conn->ifc_dcids) == 2
+                                && retired_test_seqno_mask(conn) == 3;
+        dce = find_test_dce(conn, &cids[2]);
+        hash_el = lsquic_hash_find(ctx.enpub.enp_srst_hash, tokens[2],
+                                                        sizeof(tokens[2]));
+        results[DRTR_TOKENS_RECONCILED]
+            = !lsquic_hash_find(ctx.enpub.enp_srst_hash, tokens[0],
+                                                        sizeof(tokens[0]))
+                && !lsquic_hash_find(ctx.enpub.enp_srst_hash, tokens[1],
+                                                        sizeof(tokens[1]))
+                && hash_el == (dce ? &dce->de_hash_el : NULL)
+                && lsquic_hash_count(ctx.enpub.enp_srst_hash) == 1;
+        results[DRTR_REPLACEMENT_CURRENT]
+                            = LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[2]);
+        results[DRTR_REPLACEMENT_ASSIGNED]
+                                = dce && (dce->de_flags & DE_ASSIGNED);
+        results[DRTR_SPIN_RESET] = conn->ifc_paths[0].cop_spin_bit == 0;
+
+        path_resp_sz = conn->ifc_conn.cn_pf->pf_gen_path_resp_frame(
+                    path_resp_frame, sizeof(path_resp_frame), stale_response);
+        results[DRTR_STALE_RESPONSE_IGNORED]
+            = path_resp_sz == process_path_response_frame(conn, NULL,
+                                                path_resp_frame, path_resp_sz)
+                                        && !(conn->ifc_flags & IFC_ERROR);
+        results[DRTR_STALE_RESPONSE_NO_REVIVE]
+            = conn->ifc_cur_path_id == 0 && conn->ifc_used_paths == 1
+                && LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[2])
+                && conn->ifc_paths[1].cop_flags == 0;
+    }
+    cleanup_dcid_retirement_test_ctx(&ctx);
+
+    if (0 == init_dcid_retirement_test_ctx(&ctx))
+    {
+        results[DRTR_DUP_SETUP] = 1;
+        conn = &ctx.conn;
+        *CUR_DCID(conn) = cids[0];
+        frame_sz = write_new_cid_test_frame(frame, &cids[0], 0, 0, 0xB0);
+        process_new_connection_id_frame(conn, NULL, frame, frame_sz);
+        dce = find_test_dce(conn, &cids[0]);
+        if (dce)
+            (void) assign_dce_to_path(conn, dce, CUR_NPATH(conn));
+        frame_sz = write_new_cid_test_frame(frame, &cids[2], 2, 0, 0xB2);
+        results[DRTR_DUP_CID_STORED]
+            = process_new_connection_id_frame(conn, NULL, frame, frame_sz)
+                                                                == frame_sz;
+        results[DRTR_UNUSED_TOKEN_NOT_REGISTERED]
+            = lsquic_hash_count(ctx.enpub.enp_srst_hash) == 1
+                && !lsquic_hash_find(ctx.enpub.enp_srst_hash, tokens[2],
+                                                        sizeof(tokens[2]));
+        conn->ifc_paths[0].cop_flags |= COP_SPIN_BIT;
+        conn->ifc_paths[0].cop_spin_bit = 1;
+        frame_sz = write_new_cid_test_frame(frame, &cids[2], 2, 2, 0xB2);
+        results[DRTR_DUP_CID_ACCEPTED]
+            = process_new_connection_id_frame(conn, NULL, frame, frame_sz)
+                                                                == frame_sz;
+        results[DRTR_DUP_OLD_CID_QUEUED]
+            = lsquic_dcid_set_n_pending(&conn->ifc_dcids) == 1
+                                && retired_test_seqno_mask(conn) == 1;
+        dce = find_test_dce(conn, &cids[2]);
+        results[DRTR_DUP_REPLACEMENT_CURRENT]
+                            = LSQUIC_CIDS_EQ(CUR_DCID(conn), &cids[2]);
+        results[DRTR_DUP_REPLACEMENT_ASSIGNED]
+                                = dce && (dce->de_flags & DE_ASSIGNED);
+        hash_el = lsquic_hash_find(ctx.enpub.enp_srst_hash, tokens[2],
+                                                        sizeof(tokens[2]));
+        results[DRTR_DUP_TOKEN_REGISTERED_ONCE]
+            = hash_el == (dce ? &dce->de_hash_el : NULL)
+                && lsquic_hash_count(ctx.enpub.enp_srst_hash) == 1;
+        results[DRTR_DUP_SPIN_RESET]
+                                = conn->ifc_paths[0].cop_spin_bit == 0;
+    }
+    cleanup_dcid_retirement_test_ctx(&ctx);
+
+    results[DRTR_RETIRED_INGRESS_NOT_REVIVED]
+        = test_retired_ingress_path(0) && test_retired_ingress_path(1);
+    results[DRTR_DUP_TOKEN_MISMATCH_REJECTED]
+                                            = test_duplicate_token_mismatch();
+    results[DRTR_ASSIGNED_REPLACEMENT_SKIPPED]
+                                            = test_assigned_replacement(1);
+    results[DRTR_REPLACEMENT_EXHAUSTION_CLOSED]
+                                            = test_assigned_replacement(0);
+    results[DRTR_RETIRED_CID_RAISED_RPT] = test_retired_cid_raises_rpt(1);
+    results[DRTR_RETIRED_CID_EXHAUSTION_CLOSED]
+                                            = test_retired_cid_raises_rpt(0);
+    results[DRTR_MANUAL_RETIRE_RECONCILED]
+                                            = test_manual_retire_reconciled();
+    results[DRTR_SUCCESSFUL_MIGRATION_RETIRED]
+                                        = test_successful_migration_retired();
+}
+
+
+/* Model-based randomized test of peer-issued DCID management.
+ *
+ * A simulated client sends packets with NEW_CONNECTION_ID, PATH_CHALLENGE,
+ * PATH_RESPONSE, PING, and PADDING frames from a small pool of addresses
+ * to a server connection.  Other steps let the server generate its frames,
+ * expire path validation alarms, and retire the current DCID voluntarily.
+ * After each step, the connection is compared with a reference model of
+ * the peer-issued sequence numbers, and check_dcid_invariants() is run.
+ *
+ * Each step uses its own PRNG seeded from the run seed and the step index.
+ * Skipping steps therefore leaves the choices made by other steps intact,
+ * which allows the driver to minimize failing runs.
+ */
+enum {
+    DCM_MAX_SEQNOS  = 512,
+    DCM_MAX_SENT    = 128,
+    DCM_N_PORTS     = 6,
+    DCM_BASE_PORT   = 2000,
+    DCM_MAX_PENDING = 64,
+};
+
+
+enum dcm_seqno_state { DCMS_NONE, DCMS_LIVE, DCMS_RETIRED, };
+
+
+struct lsquic_dcid_model_stats
+{
+    unsigned    dms_steps;
+    unsigned    dms_ncids;
+    unsigned    dms_rpt_raises;
+    unsigned    dms_paths_initialized;
+    unsigned    dms_switches;
+    unsigned    dms_paths_dropped;
+    unsigned    dms_assigned_retired_by_rpt;
+    unsigned    dms_candidate_retired_by_rpt;
+    unsigned    dms_rcids;
+    unsigned    dms_dup_rcids;
+    unsigned    dms_voluntary;
+    unsigned    dms_alarms;
+    unsigned    dms_closes;
+};
+
+
+struct dcm_ncid
+{
+    unsigned short  dmn_seqno;
+    unsigned short  dmn_rpt;
+};
+
+
+struct dcid_model
+{
+    struct dcid_retirement_test_ctx  dcm_ctx;
+    struct lsquic_dcid_model_stats  *dcm_stats;
+    char                            *dcm_errbuf;
+    size_t                           dcm_errbuf_sz;
+    uint64_t                         dcm_rng;
+    lsquic_time_t                    dcm_now;
+    lsquic_packno_t                  dcm_packno;
+    lsquic_packno_t                  dcm_hole;
+    unsigned                         dcm_floor;
+    unsigned                         dcm_peer_next;
+    unsigned                         dcm_peer_rpt;
+    unsigned                         dcm_n_sent;
+    int                              dcm_adversarial;
+    unsigned char                    dcm_state[DCM_MAX_SEQNOS];
+    lsquic_cid_t                     dcm_cids[DCM_MAX_SEQNOS];
+    unsigned char                    dcm_tokens[DCM_MAX_SEQNOS]
+                                                [IQUIC_SRESET_TOKEN_SZ];
+    unsigned char                    dcm_peer_retired[DCM_MAX_SEQNOS];
+    unsigned short                   dcm_n_rcids[DCM_MAX_SEQNOS];
+    struct dcm_ncid                  dcm_sent[DCM_MAX_SENT];
+    unsigned                         dcm_consumed[DCM_MAX_PENDING];
+    unsigned                         dcm_n_consumed;
+};
+
+
+static unsigned
+dcm_rand (struct dcid_model *m)
+{
+    uint64_t x;
+
+    x = m->dcm_rng;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    m->dcm_rng = x;
+    return (unsigned) (x >> 32);
+}
+
+
+static void
+dcm_seqno_cid (unsigned seqno, lsquic_cid_t *cid)
+{
+    cid->len = 4 + seqno % 17;
+    memset(cid->idbuf, 0x5A, cid->len);
+    cid->idbuf[0] = 0xD0;
+    cid->idbuf[1] = seqno >> 8;
+    cid->idbuf[2] = seqno;
+}
+
+
+static void
+dcm_seqno_token (unsigned seqno, unsigned char *token)
+{
+    memset(token, 0xA5, IQUIC_SRESET_TOKEN_SZ);
+    token[0] = 0xE0;
+    token[1] = seqno >> 8;
+    token[2] = seqno;
+}
+
+
+/* Write a NEW_CONNECTION_ID frame using two-byte varints.  [RFC 9000],
+ * Section 16 permits encodings longer than the minimum.
+ */
+static unsigned
+dcm_write_ncid (unsigned char *p, unsigned seqno, unsigned rpt,
+                    const lsquic_cid_t *cid, const unsigned char *token)
+{
+    p[0] = 0x18;
+    p[1] = 0x40 | (seqno >> 8);
+    p[2] = seqno;
+    p[3] = 0x40 | (rpt >> 8);
+    p[4] = rpt;
+    p[5] = cid->len;
+    memcpy(p + 6, cid->idbuf, cid->len);
+    memcpy(p + 6 + cid->len, token, IQUIC_SRESET_TOKEN_SZ);
+    return 6 + cid->len + IQUIC_SRESET_TOKEN_SZ;
+}
+
+
+static void
+dcm_sockaddr (struct sockaddr_in *sin, unsigned host, unsigned port)
+{
+    memset(sin, 0, sizeof(*sin));
+    sin->sin_family = AF_INET;
+    sin->sin_port = htons(port);
+    sin->sin_addr.s_addr = htonl(0x0A000000 | host);
+}
+
+
+static int
+dcm_path_seqno (struct ietf_full_conn *conn, unsigned path_id)
+{
+    struct dcid_elem **slot;
+
+    slot = lsquic_dcid_set_find(&conn->ifc_dcids,
+                                &conn->ifc_paths[path_id].cop_path.np_dcid, 0);
+    if (slot)
+        return (*slot)->de_seqno;
+    else
+        return -1;
+}
+
+
+static int
+dcm_fail (struct dcid_model *m, const char *fmt, ...)
+{
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(m->dcm_errbuf, m->dcm_errbuf_sz, fmt, ap);
+    va_end(ap);
+    return -1;
+}
+
+
+/* Apply the frame to the model the way [RFC 9000], Section 19.15
+ * prescribes.
+ */
+static void
+dcm_model_ncid (struct dcid_model *m, unsigned seqno, unsigned rpt,
+                    const lsquic_cid_t *cid, const unsigned char *token)
+{
+    unsigned s;
+
+    if (rpt > m->dcm_floor)
+    {
+        for (s = m->dcm_floor; s < rpt; ++s)
+            if (m->dcm_state[s] == DCMS_LIVE)
+                m->dcm_state[s] = DCMS_RETIRED;
+        m->dcm_floor = rpt;
+    }
+    if (seqno < m->dcm_floor)
+        m->dcm_state[seqno] = DCMS_RETIRED;
+    else if (m->dcm_state[seqno] == DCMS_NONE)
+    {
+        m->dcm_state[seqno] = DCMS_LIVE;
+        m->dcm_cids[seqno] = *cid;
+        memcpy(m->dcm_tokens[seqno], token, IQUIC_SRESET_TOKEN_SZ);
+    }
+}
+
+
+/* Choose a NEW_CONNECTION_ID frame that a conformant peer could send next.
+ * The peer never has more than MAX_IETF_CONN_DCIDS active CIDs, which is
+ * the active_connection_id_limit LSQUIC advertises.
+ */
+static int
+dcm_peer_new_ncid (struct dcid_model *m, unsigned *seqno, unsigned *rpt)
+{
+    unsigned n_active, n_unacked, s, r;
+
+    if (m->dcm_peer_next >= DCM_MAX_SEQNOS)
+        return -1;
+    r = m->dcm_peer_rpt;
+    if (0 == dcm_rand(m) % 6)
+        r += dcm_rand(m) % (m->dcm_peer_next - r + 1);
+    for (;;)
+    {
+        n_active = 1;
+        for (s = r; s < m->dcm_peer_next; ++s)
+            n_active += !m->dcm_peer_retired[s];
+        if (n_active <= MAX_IETF_CONN_DCIDS)
+            break;
+        ++r;
+    }
+    /* [RFC 9000], Section 5.1.2 lets the receiver close the connection
+     * when more than twice its limit of connection IDs await retirement.
+     */
+    n_unacked = 0;
+    for (s = 0; s < r; ++s)
+        n_unacked += !m->dcm_peer_retired[s];
+    if (n_unacked > 2 * MAX_IETF_CONN_DCIDS)
+        return -1;
+    if (r > m->dcm_peer_rpt)
+    {
+        m->dcm_peer_rpt = r;
+        ++m->dcm_stats->dms_rpt_raises;
+    }
+    *seqno = m->dcm_peer_next++;
+    *rpt = r;
+    if (m->dcm_n_sent < DCM_MAX_SENT)
+        s = m->dcm_n_sent++;
+    else
+        s = dcm_rand(m) % DCM_MAX_SENT;
+    m->dcm_sent[s].dmn_seqno = *seqno;
+    m->dcm_sent[s].dmn_rpt = *rpt;
+    return 0;
+}
+
+
+static unsigned
+dcm_gen_ncid (struct dcid_model *m, unsigned char *p, int kind,
+                        unsigned *seqno, unsigned *rpt, lsquic_cid_t *cid,
+                        unsigned char *token, char *desc)
+{
+    unsigned i;
+
+    switch (kind)
+    {
+    case 0:
+        if (0 != dcm_peer_new_ncid(m, seqno, rpt))
+            return 0;
+        desc[0] = 'N';
+        break;
+    case 1:
+        if (m->dcm_n_sent == 0)
+            return 0;
+        i = dcm_rand(m) % m->dcm_n_sent;
+        *seqno = m->dcm_sent[i].dmn_seqno;
+        *rpt = m->dcm_sent[i].dmn_rpt;
+        desc[0] = 'D';
+        break;
+    default:
+        /* Unconstrained sequence number and Retire Prior To.  The CID and
+         * the token still match the sequence number.
+         */
+        *seqno = dcm_rand(m) % (m->dcm_peer_next + 4);
+        if (*seqno >= DCM_MAX_SEQNOS)
+            *seqno = DCM_MAX_SEQNOS - 1;
+        *rpt = dcm_rand(m) % (*seqno + 1);
+        desc[0] = 'A';
+        break;
+    }
+    dcm_seqno_cid(*seqno, cid);
+    dcm_seqno_token(*seqno, token);
+    if (kind > 2)
+    {
+        /* Protocol violations: changed token, reused CID, or Retire Prior
+         * To larger than the sequence number.
+         */
+        switch (dcm_rand(m) % 3)
+        {
+        case 0:
+            token[3] ^= 1;
+            desc[0] = 'T';
+            break;
+        case 1:
+            dcm_seqno_cid(*seqno + 1, cid);
+            desc[0] = 'C';
+            break;
+        default:
+            *rpt = *seqno + 1;
+            desc[0] = 'R';
+            break;
+        }
+    }
+    return dcm_write_ncid(p, *seqno, *rpt, cid, token);
+}
+
+
+static int
+dcm_ingress (struct dcid_model *m, char *desc, size_t desc_sz)
+{
+    struct ietf_full_conn *const conn = &m->dcm_ctx.conn;
+    struct lsquic_packet_in packet_in;
+    struct sockaddr_in local, peer;
+    unsigned char packet[1500], *p;
+    struct {
+        unsigned        seqno, rpt;
+        lsquic_cid_t    cid;
+        unsigned char   token[IQUIC_SRESET_TOKEN_SZ];
+    } ncids[4];
+    uint64_t chal;
+    unsigned n_frames, n_ncids, i, j, port, seqno, rpt, n_chals, size, kind;
+    unsigned char path_id;
+    int w, off;
+    char ncid_desc[2];
+
+    if (dcm_rand(m) % 2)
+        port = ntohs(((struct sockaddr_in *)
+                                NP_PEER_SA(CUR_NPATH(conn)))->sin_port);
+    else
+        port = DCM_BASE_PORT + dcm_rand(m) % DCM_N_PORTS;
+    dcm_sockaddr(&local, 1, 443);
+    dcm_sockaddr(&peer, 2, port);
+    path_id = ietf_full_conn_ci_record_addrs(&conn->ifc_conn, NULL,
+                    (struct sockaddr *) &local, (struct sockaddr *) &peer);
+    off = snprintf(desc, desc_sz, "in port=%u path=%u:", port,
+                                                        (unsigned) path_id);
+
+    p = packet;
+    n_ncids = 0;
+    n_frames = 1 + dcm_rand(m) % 4;
+    for (i = 0; i < n_frames; ++i)
+    {
+        w = 0;
+        switch (dcm_rand(m) % 8)
+        {
+        case 0:
+            *p = 0x01;
+            w = 1;
+            off += snprintf(desc + off, desc_sz - off, " PING");
+            break;
+        case 1:
+            w = conn->ifc_conn.cn_pf->pf_gen_path_chal_frame(p,
+                            packet + sizeof(packet) - p, dcm_rand(m));
+            off += snprintf(desc + off, desc_sz - off, " CHAL");
+            break;
+        case 2:
+        case 3:
+            n_chals = 0;
+            for (j = 0; j < N_PATHS; ++j)
+                if (conn->ifc_used_paths & (1 << j))
+                    n_chals += conn->ifc_paths[j].cop_n_chals;
+            chal = dcm_rand(m);
+            if (n_chals && dcm_rand(m) % 4)
+            {
+                n_chals = dcm_rand(m) % n_chals;
+                for (j = 0; j < N_PATHS; ++j)
+                    if (conn->ifc_used_paths & (1 << j))
+                    {
+                        if (n_chals < conn->ifc_paths[j].cop_n_chals)
+                        {
+                            chal = conn->ifc_paths[j].cop_path_chals[n_chals];
+                            break;
+                        }
+                        n_chals -= conn->ifc_paths[j].cop_n_chals;
+                    }
+                off += snprintf(desc + off, desc_sz - off, " RESP(%u)", j);
+            }
+            else
+                off += snprintf(desc + off, desc_sz - off, " RESP(stale)");
+            w = conn->ifc_conn.cn_pf->pf_gen_path_resp_frame(p,
+                                    packet + sizeof(packet) - p, chal);
+            break;
+        default:
+            if (n_ncids >= sizeof(ncids) / sizeof(ncids[0]))
+                break;
+            kind = 0 == dcm_rand(m) % 3;
+            if (m->dcm_adversarial && 0 == dcm_rand(m) % 4)
+                kind = 2 + (0 == dcm_rand(m) % 8);
+            w = dcm_gen_ncid(m, p, kind, &seqno, &rpt, &ncids[n_ncids].cid,
+                                        ncids[n_ncids].token, ncid_desc);
+            if (w > 0)
+            {
+                ncids[n_ncids].seqno = seqno;
+                ncids[n_ncids].rpt = rpt;
+                ++n_ncids;
+                off += snprintf(desc + off, desc_sz - off, " %cNCID(%u,%u)",
+                                                    ncid_desc[0], seqno, rpt);
+            }
+            break;
+        }
+        if (w < 0)
+            return dcm_fail(m, "cannot generate frame");
+        p += w;
+        if (off >= (int) desc_sz)
+            off = desc_sz - 1;
+    }
+    if (p == packet)
+    {
+        *p++ = 0x01;
+        off += snprintf(desc + off, desc_sz - off, " PING");
+    }
+    if (dcm_rand(m) % 2)
+    {
+        size = 1200;
+        memset(p, 0, packet + size - p);
+        p = packet + size;
+        snprintf(desc + off, desc_sz - off, " PAD");
+    }
+
+    memset(&packet_in, 0, sizeof(packet_in));
+    packet_in.pi_data = packet;
+    packet_in.pi_data_sz = p - packet;
+    packet_in.pi_header_type = HETY_SHORT;
+    packet_in.pi_flags = PI_DECRYPTED | (ENC_LEV_APP << PIBIT_ENC_LEV_SHIFT);
+    packet_in.pi_path_id = path_id;
+    /* Packet numbers are never repeated, so every packet is processed.  A
+     * skipped number may be used later to deliver a reordered packet.
+     */
+    if (m->dcm_hole && 0 == dcm_rand(m) % 4)
+    {
+        packet_in.pi_packno = m->dcm_hole;
+        m->dcm_hole = 0;
+        snprintf(desc + strlen(desc), desc_sz - strlen(desc), " REORD");
+    }
+    else
+    {
+        if (0 == dcm_rand(m) % 4)
+            m->dcm_hole = ++m->dcm_packno;
+        packet_in.pi_packno = ++m->dcm_packno;
+    }
+    packet_in.pi_received = m->dcm_now;
+    packet_in.pi_dcid = conn->ifc_conn.cn_cces[dcm_rand(m) % 3].cce_cid;
+    (void) process_regular_packet(conn, &packet_in);
+    m->dcm_stats->dms_ncids += n_ncids;
+    for (i = 0; i < n_ncids; ++i)
+        dcm_model_ncid(m, ncids[i].seqno, ncids[i].rpt, &ncids[i].cid,
+                                                        ncids[i].token);
+    return 0;
+}
+
+
+struct dcm_snapshot
+{
+    unsigned        dms_used_paths;
+    unsigned        dms_floor;
+    unsigned char   dms_cur_path_id;
+    unsigned        dms_path_flags[N_PATHS];
+    int             dms_path_seqno[N_PATHS];
+    unsigned char   dms_assigned[DCM_MAX_SEQNOS];
+};
+
+
+static void
+dcm_take_snapshot (struct dcid_model *m, struct dcm_snapshot *snap)
+{
+    struct ietf_full_conn *const conn = &m->dcm_ctx.conn;
+    struct dcid_set *const set = &conn->ifc_dcids;
+    struct dcid_elem **el;
+    unsigned path_id;
+
+    memset(snap, 0, sizeof(*snap));
+    snap->dms_used_paths = conn->ifc_used_paths;
+    snap->dms_floor = set->dcs_retire_prior_to;
+    snap->dms_cur_path_id = conn->ifc_cur_path_id;
+    for (path_id = 0; path_id < N_PATHS; ++path_id)
+    {
+        snap->dms_path_flags[path_id] = conn->ifc_paths[path_id].cop_flags;
+        snap->dms_path_seqno[path_id] = dcm_path_seqno(conn, path_id);
+    }
+    for (el = set->dcs_live; el < DCE_END(set); ++el)
+        if (*el && ((*el)->de_flags & DE_ASSIGNED)
+                                    && (*el)->de_seqno < DCM_MAX_SEQNOS)
+            snap->dms_assigned[(*el)->de_seqno] = 1;
+}
+
+
+/* Count interesting transitions.  The counts show which states a run
+ * reached; they are not checked.
+ */
+static void
+dcm_count_transitions (struct dcid_model *m, const struct dcm_snapshot *snap)
+{
+    struct ietf_full_conn *const conn = &m->dcm_ctx.conn;
+    struct lsquic_dcid_model_stats *const stats = m->dcm_stats;
+    const int rpt_raised = conn->ifc_dcids.dcs_retire_prior_to
+                                                        > snap->dms_floor;
+    unsigned path_id, seqno;
+    int s;
+
+    if (conn->ifc_cur_path_id != snap->dms_cur_path_id)
+        ++stats->dms_switches;
+    for (path_id = 0; path_id < N_PATHS; ++path_id)
+    {
+        if ((snap->dms_used_paths & (1 << path_id))
+                && (snap->dms_path_flags[path_id] & COP_INITIALIZED)
+                && !(conn->ifc_paths[path_id].cop_flags & COP_INITIALIZED))
+            ++stats->dms_paths_dropped;
+        else if (!(snap->dms_path_flags[path_id] & COP_INITIALIZED)
+                && (conn->ifc_paths[path_id].cop_flags & COP_INITIALIZED))
+            ++stats->dms_paths_initialized;
+        s = snap->dms_path_seqno[path_id];
+        if (rpt_raised && s >= 0
+                && (unsigned) s < conn->ifc_dcids.dcs_retire_prior_to
+                && path_id != snap->dms_cur_path_id
+                && (snap->dms_used_paths & (1 << path_id))
+                && (snap->dms_path_flags[path_id]
+                            & (COP_INITIALIZED|COP_VALIDATED))
+                                                        == COP_INITIALIZED)
+            ++stats->dms_candidate_retired_by_rpt;
+    }
+    if (rpt_raised)
+        for (seqno = snap->dms_floor;
+                seqno < conn->ifc_dcids.dcs_retire_prior_to
+                                    && seqno < DCM_MAX_SEQNOS; ++seqno)
+            stats->dms_assigned_retired_by_rpt += snap->dms_assigned[seqno];
+}
+
+
+/* Compare the connection with the model.  Live sequence numbers that the
+ * connection retired on its own, for example when it abandoned a path,
+ * become retired in the model.
+ */
+static int
+dcm_reconcile (struct dcid_model *m)
+{
+    struct ietf_full_conn *const conn = &m->dcm_ctx.conn;
+    const struct dcid_set *const set = &conn->ifc_dcids;
+    struct dcid_elem *const *el;
+    const struct dcid_elem *dce;
+    unsigned char live[DCM_MAX_SEQNOS], pending[DCM_MAX_SEQNOS];
+    const char *errmsg;
+    unsigned seqno, n_live, i;
+
+    errmsg = check_dcid_invariants(conn);
+    if (errmsg)
+        return dcm_fail(m, "invariant: %s", errmsg);
+
+    if (set->dcs_retire_prior_to != m->dcm_floor)
+        return dcm_fail(m, "Retire Prior To is %u, model has %u",
+                                    set->dcs_retire_prior_to, m->dcm_floor);
+
+    memset(live, 0, sizeof(live));
+    memset(pending, 0, sizeof(pending));
+    n_live = 0;
+    for (el = set->dcs_live; el < DCE_END(set); ++el)
+    {
+        if (!(dce = *el))
+            continue;
+        ++n_live;
+        seqno = dce->de_seqno;
+        if (seqno >= DCM_MAX_SEQNOS || m->dcm_state[seqno] != DCMS_LIVE)
+            return dcm_fail(m, "seqno %u is live, but model has it %s", seqno,
+                seqno < DCM_MAX_SEQNOS && m->dcm_state[seqno] == DCMS_RETIRED
+                                                    ? "retired" : "unknown");
+        if (!LSQUIC_CIDS_EQ(&m->dcm_cids[seqno], &dce->de_cid))
+            return dcm_fail(m, "seqno %u has wrong CID", seqno);
+        if (seqno > 0 && (!(dce->de_flags & DE_SRST)
+                    || 0 != memcmp(m->dcm_tokens[seqno], dce->de_srst,
+                                                IQUIC_SRESET_TOKEN_SZ)))
+            return dcm_fail(m, "seqno %u has wrong reset token", seqno);
+        live[seqno] = 1;
+    }
+    if (n_live > MAX_IETF_CONN_DCIDS)
+        return dcm_fail(m, "%u live DCIDs", n_live);
+
+    TAILQ_FOREACH(dce, &set->dcs_pending, de_next_to_ret)
+        if (dce->de_seqno < DCM_MAX_SEQNOS)
+            pending[dce->de_seqno] = 1;
+    for (i = 0; i < m->dcm_n_consumed; ++i)
+        pending[m->dcm_consumed[i]] = 1;
+
+    for (seqno = 0; seqno < DCM_MAX_SEQNOS; ++seqno)
+    {
+        if (m->dcm_state[seqno] == DCMS_LIVE && !live[seqno])
+        {
+            if (!pending[seqno])
+                return dcm_fail(m, "seqno %u disappeared without being "
+                                                        "retired", seqno);
+            m->dcm_state[seqno] = DCMS_RETIRED;
+        }
+        if (pending[seqno] && m->dcm_state[seqno] != DCMS_RETIRED)
+            return dcm_fail(m, "seqno %u is pending retirement, but model "
+                                                    "has it unknown", seqno);
+    }
+    return 0;
+}
+
+
+static void
+dcm_send (struct dcid_model *m, int drain)
+{
+    struct ietf_full_conn *const conn = &m->dcm_ctx.conn;
+    const struct dcid_elem *dce;
+    unsigned before[DCM_MAX_PENDING];
+    unsigned n_before, n_after, send, i;
+
+    /* The previous step's packets are now on the wire. */
+    lsquic_send_ctl_drop_scheduled(&conn->ifc_send_ctl);
+
+    n_before = 0;
+    TAILQ_FOREACH(dce, &conn->ifc_dcids.dcs_pending, de_next_to_ret)
+        if (n_before < DCM_MAX_PENDING)
+            before[n_before++] = dce->de_seqno;
+
+    do
+    {
+        for (send = 0; send < N_SEND; ++send)
+            if (conn->ifc_send_flags & (1 << send)
+                    & (SF_SEND_RETIRE_CID
+                        |SF_SEND_PATH_CHAL_PATH_0|SF_SEND_PATH_CHAL_PATH_1
+                        |SF_SEND_PATH_CHAL_PATH_2|SF_SEND_PATH_CHAL_PATH_3
+                        |SF_SEND_PATH_RESP_PATH_0|SF_SEND_PATH_RESP_PATH_1
+                        |SF_SEND_PATH_RESP_PATH_2|SF_SEND_PATH_RESP_PATH_3))
+                send_funcs[send](conn, m->dcm_now);
+        if (drain)
+            lsquic_send_ctl_drop_scheduled(&conn->ifc_send_ctl);
+    }
+    while (drain && lsquic_dcid_set_has_pending(&conn->ifc_dcids)
+                    && !(conn->ifc_flags & IFC_IMMEDIATE_CLOSE_FLAGS)
+                    && --drain > 0);
+
+    n_after = lsquic_dcid_set_n_pending(&conn->ifc_dcids);
+    m->dcm_n_consumed = 0;
+    for (i = 0; i + n_after < n_before; ++i)
+    {
+        m->dcm_consumed[m->dcm_n_consumed++] = before[i];
+        if (before[i] < DCM_MAX_SEQNOS)
+        {
+            m->dcm_stats->dms_dup_rcids += m->dcm_n_rcids[before[i]] > 0;
+            ++m->dcm_n_rcids[before[i]];
+            m->dcm_peer_retired[before[i]] = 1;
+        }
+        ++m->dcm_stats->dms_rcids;
+    }
+}
+
+
+static int
+dcm_init (struct dcid_model *m)
+{
+    struct ietf_full_conn *conn;
+    struct dcid_elem *dce;
+    struct sockaddr_in local, peer;
+    lsquic_cid_t cid;
+    unsigned i;
+
+    if (0 != init_dcid_retirement_test_ctx(&m->dcm_ctx))
+        return dcm_fail(m, "cannot initialize connection");
+    conn = &m->dcm_ctx.conn;
+    conn->ifc_enpub->enp_flags |= ENPUB_CAN_SEND;
+    conn->ifc_max_udp_payload = 1500;
+    conn->ifc_max_ack_delay = ACK_TIMEOUT;
+    for (i = 0; i < N_PATHS; ++i)
+        lsquic_alarmset_init_alarm(&conn->ifc_alset, AL_PATH_CHAL + i,
+                                            path_chal_alarm_expired, conn);
+    lsquic_alarmset_init_alarm(&conn->ifc_alset, AL_ACK_APP,
+                                                    ack_alarm_expired, conn);
+
+    /* The server has three SCIDs, so the peer can change its DCID. */
+    for (i = 0; i < 3; ++i)
+    {
+        conn->ifc_cces[i].cce_cid.len = 8;
+        memset(conn->ifc_cces[i].cce_cid.idbuf, 0x5C, 8);
+        conn->ifc_cces[i].cce_cid.idbuf[7] = i;
+        conn->ifc_cces[i].cce_seqno = i;
+        conn->ifc_cces[i].cce_flags = CCE_SEQNO;
+    }
+    conn->ifc_cces[0].cce_flags |= CCE_USED;
+    conn->ifc_conn.cn_cces_mask = 7;
+
+    dcm_sockaddr(&local, 1, 443);
+    dcm_sockaddr(&peer, 2, DCM_BASE_PORT);
+    record_to_path(conn, &conn->ifc_paths[0], NULL,
+                    (struct sockaddr *) &local, (struct sockaddr *) &peer);
+    conn->ifc_paths[0].cop_flags = COP_INITIALIZED | COP_VALIDATED;
+    conn->ifc_paths[0].cop_path.np_pack_size = IQUIC_MIN_INIT_PACKET_SZ;
+
+    /* Sequence number 0 comes from the handshake and has no reset token. */
+    dcm_seqno_cid(0, &cid);
+    *CUR_DCID(conn) = cid;
+    dce = lsquic_dcid_set_add_from_tp(&conn->ifc_dcids, 0, &cid, NULL);
+    if (!dce || 0 != assign_dce_to_path(conn, dce, CUR_NPATH(conn)))
+        return dcm_fail(m, "cannot set up DCID 0");
+    m->dcm_state[0] = DCMS_LIVE;
+    m->dcm_cids[0] = cid;
+    m->dcm_peer_next = 1;
+    m->dcm_now = 1000000;
+    return 0;
+}
+
+
+/* A positive result ends an adversarial run successfully. */
+static int
+dcm_check_close (struct dcid_model *m)
+{
+    struct ietf_full_conn *const conn = &m->dcm_ctx.conn;
+    const char *errmsg;
+
+    ++m->dcm_stats->dms_closes;
+    errmsg = check_dcid_invariants(conn);
+    if (errmsg)
+        return dcm_fail(m, "invariant after close: %s", errmsg);
+    else if (m->dcm_adversarial)
+        return 1;
+    else
+        return dcm_fail(m, "conformant peer caused close: error 0x%X%s%s",
+                (unsigned) conn->ifc_error.u.err,
+                conn->ifc_errmsg ? ": " : "",
+                conn->ifc_errmsg ? conn->ifc_errmsg : "");
+}
+
+
+/* Return 0 to continue, 1 for an expected close, and -1 on failure. */
+static int
+dcm_step (struct dcid_model *m, unsigned step, char *desc, size_t desc_sz)
+{
+    struct ietf_full_conn *const conn = &m->dcm_ctx.conn;
+    struct dcm_snapshot snap;
+    unsigned choice, path_id, n;
+
+    dcm_take_snapshot(m, &snap);
+    m->dcm_n_consumed = 0;
+    m->dcm_now += 1000 + dcm_rand(m) % 50000;
+    choice = dcm_rand(m) % 100;
+    if (choice < 60)
+    {
+        if (0 != dcm_ingress(m, desc, desc_sz))
+            return -1;
+    }
+    else if (choice < 85)
+    {
+        snprintf(desc, desc_sz, "send");
+        dcm_send(m, 0);
+    }
+    else if (choice < 95)
+    {
+        n = 0;
+        for (path_id = 0; path_id < N_PATHS; ++path_id)
+            n += lsquic_alarmset_is_set(&conn->ifc_alset,
+                                                    AL_PATH_CHAL + path_id);
+        if (n > 0)
+        {
+            n = dcm_rand(m) % n;
+            for (path_id = 0; path_id < N_PATHS; ++path_id)
+                if (lsquic_alarmset_is_set(&conn->ifc_alset,
+                                            AL_PATH_CHAL + path_id) && 0 == n--)
+                    break;
+            snprintf(desc, desc_sz, "alarm path=%u", path_id);
+            lsquic_alarmset_unset(&conn->ifc_alset, AL_PATH_CHAL + path_id);
+            path_chal_alarm_expired(AL_PATH_CHAL + path_id, conn,
+                                                    m->dcm_now, m->dcm_now);
+            ++m->dcm_stats->dms_alarms;
+        }
+        else
+            snprintf(desc, desc_sz, "alarm (none set)");
+    }
+    else
+    {
+        snprintf(desc, desc_sz, "retire current DCID");
+        ietf_full_conn_ci_retire_cid(&conn->ifc_conn);
+        ++m->dcm_stats->dms_voluntary;
+    }
+
+    if (conn->ifc_flags & (IFC_IMMEDIATE_CLOSE_FLAGS|IFC_CLOSING))
+        return dcm_check_close(m);
+
+    if (0 != dcm_reconcile(m))
+        return -1;
+    dcm_count_transitions(m, &snap);
+    (void) step;
+    return 0;
+}
+
+
+/* Verify that every retired sequence number reaches the peer. */
+static int
+dcm_finish (struct dcid_model *m)
+{
+    struct ietf_full_conn *const conn = &m->dcm_ctx.conn;
+    unsigned seqno;
+
+    dcm_send(m, 100);
+    if (conn->ifc_flags & (IFC_IMMEDIATE_CLOSE_FLAGS|IFC_CLOSING))
+        return dcm_check_close(m);
+    if (0 != dcm_reconcile(m))
+        return -1;
+    if (lsquic_dcid_set_has_pending(&conn->ifc_dcids))
+        return dcm_fail(m, "retirements still pending after drain");
+    for (seqno = 0; seqno < DCM_MAX_SEQNOS; ++seqno)
+        if (m->dcm_state[seqno] == DCMS_RETIRED && m->dcm_n_rcids[seqno] == 0)
+            return dcm_fail(m, "retired seqno %u never sent", seqno);
+    return 0;
+}
+
+
+static void
+dcm_test_ncid (struct dcid_model *m, unsigned seqno, unsigned rpt)
+{
+    unsigned char token[IQUIC_SRESET_TOKEN_SZ], frame[64];
+    struct ietf_full_conn *const conn = &m->dcm_ctx.conn;
+    lsquic_cid_t cid;
+    unsigned len;
+
+    dcm_seqno_cid(seqno, &cid);
+    dcm_seqno_token(seqno, token);
+    m->dcm_n_consumed = 0;
+    len = dcm_write_ncid(frame, seqno, rpt, &cid, token);
+    assert(len == process_new_connection_id_frame(conn, NULL, frame, len));
+    dcm_model_ncid(m, seqno, rpt, &cid, token);
+    assert(0 == dcm_reconcile(m));
+}
+
+
+void
+lsquic_ietf_full_conn_test_dcid_model_drain (int adversarial)
+{
+    struct lsquic_dcid_model_stats stats = { 0 };
+    struct dcid_model *m;
+    char errbuf[256];
+    unsigned seqno;
+    int result;
+
+    m = calloc(1, sizeof(*m));
+    assert(m);
+    m->dcm_stats = &stats;
+    m->dcm_errbuf = errbuf;
+    m->dcm_errbuf_sz = sizeof(errbuf);
+    m->dcm_adversarial = adversarial;
+    assert(0 == dcm_init(m));
+    /* Direct frame delivery bypasses validation in process_regular_packet. */
+    lsquic_send_ctl_path_validated(&m->dcm_ctx.conn.ifc_send_ctl);
+
+    /* A replay after retirement can raise the watermark. */
+    dcm_test_ncid(m, 100, 0);
+    ietf_full_conn_ci_retire_cid(&m->dcm_ctx.conn.ifc_conn);
+    dcm_test_ncid(m, 1, 0);
+    ietf_full_conn_ci_retire_cid(&m->dcm_ctx.conn.ifc_conn);
+    assert(0 == dcm_finish(m));
+    assert(m->dcm_n_rcids[100] == 1);
+    dcm_test_ncid(m, 101, 0);
+    dcm_test_ncid(m, 100, 100);
+    assert(m->dcm_floor == 100);
+
+    /* A late arrival in the gap needs exactly one retirement. */
+    dcm_test_ncid(m, 2, 0);
+    dcm_test_ncid(m, 2, 0);
+    assert(0 == dcm_finish(m));
+    dcm_test_ncid(m, 2, 0);
+    assert(0 == dcm_finish(m));
+    assert(m->dcm_n_rcids[2] == 1 && !stats.dms_dup_rcids);
+
+    /* Reach the backlog limit so the next send closes the connection. */
+    for (seqno = 3; seqno < 3 + 3 * MAX_IETF_CONN_DCIDS; ++seqno)
+        dcm_test_ncid(m, seqno, 0);
+    assert(!(m->dcm_ctx.conn.ifc_flags & IFC_IMMEDIATE_CLOSE_FLAGS));
+    result = dcm_finish(m);
+    assert(stats.dms_closes == 1);
+    assert(m->dcm_ctx.conn.ifc_error.u.err == TEC_CONNECTION_ID_LIMIT_ERROR);
+    if (adversarial)
+        assert(result == 1);
+    else
+        assert(result == -1 && strstr(errbuf, "conformant peer caused close"));
+    cleanup_dcid_retirement_test_ctx(&m->dcm_ctx);
+    free(m);
+}
+
+
+/* Run the model.  Steps whose `skip' entry is set are not executed.
+ * Return -1 if the run passes or the index of the failing step; the
+ * final drain counts as step `n_steps'.  `trace', if not NULL, is called
+ * with a description of each executed step.
+ */
+int
+lsquic_ietf_full_conn_test_dcid_model (unsigned seed, unsigned n_steps,
+        int adversarial, const unsigned char *skip,
+        struct lsquic_dcid_model_stats *stats,
+        void (*trace)(void *, unsigned, const char *), void *trace_ctx,
+        char *errbuf, size_t errbuf_sz)
+{
+    struct dcid_model *m;
+    char desc[256];
+    unsigned step;
+    int s, failed_step;
+
+    m = calloc(1, sizeof(*m));
+    if (!m)
+    {
+        snprintf(errbuf, errbuf_sz, "out of memory");
+        return 0;
+    }
+    memset(stats, 0, sizeof(*stats));
+    m->dcm_stats = stats;
+    m->dcm_errbuf = errbuf;
+    m->dcm_errbuf_sz = errbuf_sz;
+    m->dcm_adversarial = adversarial;
+    failed_step = -1;
+    if (0 != dcm_init(m))
+    {
+        failed_step = 0;
+        goto end;
+    }
+
+    for (step = 0; step < n_steps; ++step)
+    {
+        if (skip && skip[step])
+            continue;
+        m->dcm_rng = ((uint64_t) seed << 32 | step) * 0x9E3779B97F4A7C15ULL
+                                                        | 1;
+        (void) dcm_rand(m);
+        desc[0] = '\0';
+        s = dcm_step(m, step, desc, sizeof(desc));
+        if (trace)
+            trace(trace_ctx, step, desc);
+        ++stats->dms_steps;
+        if (s < 0)
+        {
+            failed_step = step;
+            goto end;
+        }
+        else if (s > 0)
+            goto end;
+    }
+    if (dcm_finish(m) < 0)
+    {
+        if (trace)
+            trace(trace_ctx, n_steps, "final drain");
+        failed_step = n_steps;
+    }
+
+  end:
+    cleanup_dcid_retirement_test_ctx(&m->dcm_ctx);
+    free(m);
+    return failed_step;
+}
+
+
+#endif /* LSQUIC_TEST_DCID_RETIREMENT */
+
+
 #ifndef NDEBUG
 static void
 run_send_ctl_test (unsigned flags, void (*test)(struct ietf_full_conn *))
@@ -10299,6 +12100,7 @@ path_test_init (struct path_probe_test *test, unsigned flags, unsigned mtu)
     conn->ifc_pub.mm = &enpub->enp_mm;
     conn->ifc_pub.enpub = enpub;
     conn->ifc_pub.lconn = &conn->ifc_conn;
+    lsquic_dcid_set_init(&conn->ifc_dcids, &conn->ifc_pub);
     conn->ifc_pub.path = CUR_NPATH(conn);
     conn->ifc_used_paths = 3;
     conn->ifc_mig_path_id = 1;
@@ -10332,6 +12134,7 @@ path_test_init (struct path_probe_test *test, unsigned flags, unsigned mtu)
 static void
 path_test_cleanup (struct path_probe_test *test)
 {
+    lsquic_dcid_set_cleanup(&test->ppt_conn.ifc_dcids);
     lsquic_send_ctl_cleanup(&test->ppt_conn.ifc_send_ctl);
     lsquic_rechist_cleanup(&test->ppt_conn.ifc_rechist[PNS_APP]);
     lsquic_malo_destroy(test->ppt_conn.ifc_pub.packet_out_malo);
@@ -10659,7 +12462,8 @@ lsquic_ietf_full_conn_test_probe_review (unsigned flags, unsigned version)
     struct ietf_full_conn *const conn = &test.ppt_conn;
     struct conn_path *const path = &conn->ifc_paths[1];
     struct parse_funcs pf;
-    struct dcid_elem dcids[2];
+    struct dcid_elem *dce;
+    lsquic_cid_t candidate_cid;
     struct conn_cid_elem saved_cce;
     struct sockaddr_in peer;
     struct lsquic_packet_out *packet;
@@ -10755,16 +12559,13 @@ lsquic_ietf_full_conn_test_probe_review (unsigned flags, unsigned version)
     packet = ietf_full_conn_ci_next_packet_to_send(&conn->ifc_conn, NULL);
     assert(packet);
     ietf_full_conn_ci_packet_not_sent(&conn->ifc_conn, packet);
-    memset(dcids, 0, sizeof(dcids));
-    TAILQ_INIT(&conn->ifc_to_retire);
-    dcids[0].de_cid = path->cop_path.np_dcid;
-    dcids[0].de_cid.idbuf[0] = 1;
-    dcids[0].de_flags = DE_ASSIGNED;
-    dcids[1].de_cid = conn->ifc_paths[0].cop_path.np_dcid;
-    dcids[1].de_flags = DE_ASSIGNED;
-    conn->ifc_dces[0] = &dcids[0];
-    conn->ifc_dces[1] = &dcids[1];
-    path->cop_path.np_dcid = dcids[0].de_cid;
+    candidate_cid = path->cop_path.np_dcid;
+    candidate_cid.idbuf[0] = 1;
+    dce = lsquic_dcid_set_add_from_tp(&conn->ifc_dcids, 1, &candidate_cid,
+                                                                        NULL);
+    assert(dce && 0 == assign_dce_to_path(conn, dce, &path->cop_path));
+    dce = lsquic_dcid_set_add_from_tp(&conn->ifc_dcids, 0, CUR_DCID(conn), NULL);
+    assert(dce && 0 == assign_dce_to_path(conn, dce, CUR_NPATH(conn)));
     conn->ifc_used_paths = (1 << N_PATHS) - 1;
     for (i = 1; i < N_PATHS; ++i)
     {
@@ -10778,7 +12579,7 @@ lsquic_ietf_full_conn_test_probe_review (unsigned flags, unsigned version)
                                             path_chal_alarm_expired, conn);
         lsquic_alarmset_set(&conn->ifc_alset, AL_PATH_CHAL + i, deadline);
     }
-    conn->ifc_paths[2].cop_path.np_dcid = dcids[1].de_cid;
+    conn->ifc_paths[2].cop_path.np_dcid = *CUR_DCID(conn);
     conn->ifc_paths[2].cop_flags |= COP_CHAL_PENDING | COP_RESP_PENDING;
     conn->ifc_paths[3].cop_path.np_dcid.len = 8;
     conn->ifc_paths[3].cop_path.np_dcid.idbuf[0] = 3;
@@ -10792,8 +12593,10 @@ lsquic_ietf_full_conn_test_probe_review (unsigned flags, unsigned version)
     lsquic_alarmset_ring_expired(&conn->ifc_alset, deadline + 1);
     assert(conn->ifc_used_paths == 1);
     assert(conn->ifc_send_ctl.sc_n_scheduled == 0);
-    assert(conn->ifc_dces[0] == NULL && conn->ifc_dces[1] == &dcids[1]);
-    assert(conn->ifc_n_to_retire == 1);
+    assert(!lsquic_dcid_set_find(&conn->ifc_dcids, &candidate_cid, 0));
+    assert(lsquic_dcid_set_find(&conn->ifc_dcids, CUR_DCID(conn), 0));
+    assert(lsquic_dcid_set_peek_retirement(&conn->ifc_dcids) == 1);
+    assert(lsquic_dcid_set_n_pending(&conn->ifc_dcids) == 1);
     assert(0 == memcmp(&saved_cce, &conn->ifc_cces[0], sizeof(saved_cce)));
     for (i = 1; i < N_PATHS; ++i)
     {
@@ -11028,6 +12831,7 @@ lsquic_ietf_full_conn_test_repath (unsigned flags, unsigned old_mtu,
 }
 
 
+#if LSQUIC_TEST_DCID_RETIREMENT
 static struct transport_params *
 get_test_peer_transport_params (enc_session_t *session)
 {
@@ -11036,48 +12840,18 @@ get_test_peer_transport_params (enc_session_t *session)
 
 
 void
-lsquic_ietf_full_conn_test_declined_preferred_address (void)
+lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6,
+                                                int allow_migration, int retire)
 {
     static const struct enc_session_funcs_iquic esf = {
         .esfi_get_peer_transport_params = get_test_peer_transport_params,
     };
-    struct ietf_full_conn conn = { 0 };
-    struct lsquic_engine_public enpub = { 0 };
     struct transport_params params = { .tp_set = 1 << TPI_PREFERRED_ADDRESS };
-    struct dcid_elem *dce;
-
-    lsquic_engine_init_settings(&enpub.enp_settings, 0);
-    enpub.enp_settings.es_allow_migration = 0;
-    conn.ifc_settings = &enpub.enp_settings;
-    conn.ifc_enpub = &enpub;
-    conn.ifc_pub.mm = &enpub.enp_mm;
-    assert(0 == lsquic_mm_init(&enpub.enp_mm));
-    enpub.enp_srst_hash = lsquic_hash_create();
-    assert(enpub.enp_srst_hash);
-    TAILQ_INIT(&conn.ifc_to_retire);
-    params.tp_preferred_address.cid.len = 8;
-    conn.ifc_conn.cn_esf.i = &esf;
-    conn.ifc_conn.cn_enc_session = &params;
-    maybe_start_migration(&conn);
-    dce = find_unassigned_dcid(&conn);
-    assert(dce && dce->de_seqno == 1);
-    assert(LSQUIC_CIDS_EQ(&dce->de_cid, &params.tp_preferred_address.cid));
-    assert(!(dce->de_hash_el.qhe_flags & QHE_HASHED));
-    assert(TAILQ_EMPTY(&conn.ifc_to_retire));
-    lsquic_malo_put(dce);
-    lsquic_hash_destroy(enpub.enp_srst_hash);
-    lsquic_mm_cleanup(&enpub.enp_mm);
-}
-
-
-void
-lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6)
-{
+    struct lsquic_cid replacement;
     struct ietf_full_conn conn;
     struct lsquic_engine_public enpub;
     struct ver_neg ver_neg = { 0 };
-    struct dcid_elem dce = { .de_cid = { .len = 8 } };
-    struct sockaddr_storage preferred = { 0 };
+    struct dcid_elem *dce;
     struct conn_path *const copath = &conn.ifc_paths[1];
     const struct lsquic_packet_out *packet_out;
 
@@ -11095,14 +12869,17 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6)
     conn.ifc_settings = &enpub.enp_settings;
     conn.ifc_max_udp_payload = IQUIC_MIN_INIT_PACKET_SZ;
     conn.ifc_used_paths = 1 << 0;
-    preferred.ss_family = ipv6 ? AF_INET6 : AF_INET;
-    NP_LOCAL_SA(CUR_NPATH(&conn))->sa_family = preferred.ss_family;
+    enpub.enp_settings.es_allow_migration = allow_migration;
+    conn.ifc_conn.cn_esf.i = &esf;
+    conn.ifc_conn.cn_enc_session = &params;
+    NP_LOCAL_SA(CUR_NPATH(&conn))->sa_family = ipv6 ? AF_INET6 : AF_INET;
     CUR_NPATH(&conn)->np_pack_size = calc_base_packet_size(&conn, ipv6);
     copath->cop_path.np_path_id = 1;
     lsquic_mm_init(&enpub.enp_mm);
     conn.ifc_pub.mm = &enpub.enp_mm;
     conn.ifc_pub.enpub = &enpub;
     conn.ifc_pub.lconn = &conn.ifc_conn;
+    lsquic_dcid_set_init(&conn.ifc_dcids, &conn.ifc_pub);
     conn.ifc_pub.path = CUR_NPATH(&conn);
     conn.ifc_pub.packet_out_malo =
                         lsquic_malo_create(sizeof(struct lsquic_packet_out));
@@ -11113,7 +12890,49 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6)
     conn.ifc_send_ctl.sc_flags &= ~SC_PACE;
     lsquic_send_ctl_path_validated(&conn.ifc_send_ctl);
 
-    migra_begin(&conn, copath, &dce, (struct sockaddr *) &preferred, NULL);
+    enpub.enp_srst_hash = lsquic_hash_create();
+    assert(enpub.enp_srst_hash);
+    init_test_cid(CUR_DCID(&conn), 0xA0);
+    init_test_cid(&params.tp_preferred_address.cid, 0xA1);
+    params.tp_preferred_address.ipv4_addr[0] = 127;
+    params.tp_preferred_address.ipv4_port = 443;
+    params.tp_preferred_address.ipv6_addr[15] = 1;
+    params.tp_preferred_address.ipv6_port = 443;
+    assert(0 == seed_dcids(&conn, &params));
+    dce = lsquic_dcid_set_find_unused(&conn.ifc_dcids);
+    assert(dce && dce->de_seqno == 1);
+    assert(LSQUIC_CIDS_EQ(&dce->de_cid, &params.tp_preferred_address.cid));
+    assert(!(dce->de_hash_el.qhe_flags & QHE_HASHED));
+
+    if (retire)
+    {
+        init_test_cid(&replacement, 0xA2);
+        assert(accept_test_dce(&conn, &replacement, 2, 2, 0xB2));
+        assert(LSQUIC_CIDS_EQ(CUR_DCID(&conn), &replacement));
+        assert(retired_test_seqno_mask(&conn) == 3);
+    }
+    maybe_start_migration(&conn);
+    assert(!(conn.ifc_flags & IFC_IMMEDIATE_CLOSE_FLAGS));
+    if (retire || !allow_migration)
+    {
+        assert(conn.ifc_used_paths == 1);
+        assert(!(conn.ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1));
+        if (retire)
+        {
+            assert(lsquic_dcid_set_is_retired(&conn.ifc_dcids, 1));
+            assert(lsquic_dcid_set_n_pending(&conn.ifc_dcids) == 2);
+        }
+        else
+        {
+            assert(lsquic_dcid_set_find_unused(&conn.ifc_dcids) == dce);
+            assert(!(dce->de_hash_el.qhe_flags & QHE_HASHED));
+            assert(lsquic_dcid_set_n_pending(&conn.ifc_dcids) == 0);
+        }
+        goto cleanup;
+    }
+    assert(dce->de_flags & DE_ASSIGNED);
+    assert(dce->de_hash_el.qhe_flags & QHE_HASHED);
+    assert(LSQUIC_CIDS_EQ(&copath->cop_path.np_dcid, &dce->de_cid));
     assert(conn.ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1);
     generate_path_chal_1(&conn, 1000000);
     packet_out = TAILQ_FIRST(&conn.ifc_send_ctl.sc_scheduled_packets);
@@ -11125,10 +12944,16 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6)
                                                     == IQUIC_MIN_INIT_PACKET_SZ);
     assert(!(copath->cop_flags & COP_VALIDATED));
 
+  cleanup:
+    lsquic_dcid_set_cleanup(&conn.ifc_dcids);
+    lsquic_hash_destroy(enpub.enp_srst_hash);
     lsquic_send_ctl_cleanup(&conn.ifc_send_ctl);
     lsquic_malo_destroy(conn.ifc_pub.packet_out_malo);
     lsquic_mm_cleanup(&enpub.enp_mm);
 }
+
+
+#endif /* LSQUIC_TEST_DCID_RETIREMENT */
 
 
 /* Exercise ACK generation through the full connection, including its choice

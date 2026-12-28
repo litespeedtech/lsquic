@@ -106,13 +106,14 @@ struct hq_filter
 #define hqfi_type hqfi_vint2_state.vr2s_one
     struct varint_read_state    hqfi_vint1_state;
     enum {
-        HQFI_FLAG_MALFORMED     = 1 << 0,   /* Message is malformed */
+        HQFI_FLAG_TRUNCATED_DATA = 1 << 0,
         HQFI_FLAG_ERROR         = 1 << 1,
         HQFI_FLAG_BEGIN         = 1 << 2,
         HQFI_FLAG_BLOCKED       = 1 << 3,
         HQFI_FLAG_HEADER        = 1 << 4,
         HQFI_FLAG_DATA          = 1 << 5,
         HQFI_FLAG_TRAILER       = 1 << 6,
+        HQFI_FLAG_MALFORMED     = 1 << 7,   /* Message is malformed */
     }                           hqfi_flags:8;
     enum {
         HQFI_STATE_FRAME_HEADER_BEGIN,
@@ -342,7 +343,9 @@ struct lsquic_stream
                                         unsigned, const struct network_path *,
                                         const struct lsquic_stream *);
 
-    /* This element is optional */
+    /* Optional generic filter.  HQ filter state in sm_hq_filter is valid
+     * when sm_sfi points to hq_stream_filter_if.
+     */
     const struct stream_filter_if  *sm_sfi;
 
     uint64_t                        sm_last_frame_off;

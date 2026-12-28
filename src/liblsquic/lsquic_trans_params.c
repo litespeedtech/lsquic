@@ -653,7 +653,8 @@ lsquic_tp_decode (const unsigned char *const buf, size_t bufsz,
             EXPECT_AT_LEAST(1);
             tlen = *q;
             q += 1;
-            if (tlen > MAX_CID_LEN)
+            /* [RFC 9000], Section 18.2 requires a non-zero CID. */
+            if (tlen == 0 || tlen > MAX_CID_LEN)
             {
                 LSQ_DEBUG("preferred server address contains invalid "
                     "CID length of %"PRIu16" bytes", tlen);

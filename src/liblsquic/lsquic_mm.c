@@ -30,7 +30,9 @@
 #include "lsquic_parse.h"
 #include "lsquic_mm.h"
 #include "lsquic_engine_public.h"
-#include "lsquic_full_conn.h"
+#include "lsquic_ietf.h"
+#include "lsquic_set.h"
+#include "lsquic_dcid_set.h"
 #include "lsquic_varint.h"
 #include "lsquic_hq.h"
 #include "lsquic_sfcw.h"
@@ -471,6 +473,7 @@ lsquic_mm_get_packet_out (struct lsquic_mm *mm, struct malo *malo,
 
     memset(packet_out, 0, sizeof(*packet_out));
     packet_out->po_n_alloc = size;
+    packet_out->po_data_limit = size;
     packet_out->po_data = (unsigned char *) pob;
 
     return packet_out;

@@ -106,6 +106,9 @@ send_ctl_purge_bw_sampler_state (struct lsquic_send_ctl *ctl)
     TAILQ_FOREACH(packet_out, &ctl->sc_lost_packets, po_next)
         send_ctl_clear_bw_sampler_state(packet_out);
 
+    TAILQ_FOREACH(packet_out, &ctl->sc_tosplit_packets, po_next)
+        send_ctl_clear_bw_sampler_state(packet_out);
+
     TAILQ_FOREACH(packet_out, &ctl->sc_0rtt_stash, po_next)
         send_ctl_clear_bw_sampler_state(packet_out);
 
@@ -253,7 +256,8 @@ static int
 send_ctl_can_send (struct lsquic_send_ctl *ctl);
 
 static int
-split_lost_packet (struct lsquic_send_ctl *, struct lsquic_packet_out *const);
+split_rescheduled_packet (struct lsquic_send_ctl *,
+                                        struct lsquic_packet_out *const);
 
 #ifdef NDEBUG
 static
@@ -575,6 +579,7 @@ lsquic_send_ctl_init (lsquic_send_ctl_t *ctl, struct lsquic_alarmset *alset,
     TAILQ_INIT(&ctl->sc_unacked_packets[PNS_HSK]);
     TAILQ_INIT(&ctl->sc_unacked_packets[PNS_APP]);
     TAILQ_INIT(&ctl->sc_lost_packets);
+    TAILQ_INIT(&ctl->sc_tosplit_packets);
     TAILQ_INIT(&ctl->sc_0rtt_stash);
     ctl->sc_enpub = enpub;
     ctl->sc_alset = alset;
@@ -1380,7 +1385,7 @@ send_ctl_process_loss_chain_pkt (struct lsquic_send_ctl *ctl,
     unsigned packet_sz;
     const char *state;
     enum packnum_space pns;
-    switch (chain_cur->po_flags & (PO_SCHED|PO_UNACKED|PO_LOST))
+    switch (chain_cur->po_flags & (PO_SCHED|PO_UNACKED|PO_LOST|PO_TOSPLIT))
     {
     case PO_SCHED:
         send_ctl_maybe_renumber_sched_to_right(ctl, chain_cur);
@@ -1400,6 +1405,10 @@ send_ctl_process_loss_chain_pkt (struct lsquic_send_ctl *ctl,
             send_ctl_unacked_remove(ctl, chain_cur, packet_sz);
             state = "unacked";
         }
+        break;
+    case PO_TOSPLIT:
+        TAILQ_REMOVE(&ctl->sc_tosplit_packets, chain_cur, po_next);
+        state = "pending split";
         break;
     case PO_LOST:
         TAILQ_REMOVE(&ctl->sc_lost_packets, chain_cur, po_next);
@@ -1500,8 +1509,8 @@ send_ctl_record_loss (struct lsquic_send_ctl *ctl,
     {
         memset(loss_record, 0, sizeof(*loss_record));
         loss_record->po_flags = PO_UNACKED|PO_LOSS_REC|PO_SENT_SZ;
-        loss_record->po_flags |=
-            ((packet_out->po_flags >> POPNS_SHIFT) & 3) << POPNS_SHIFT;
+        lsquic_packet_out_set_pns(loss_record,
+                                        lsquic_packet_out_pns(packet_out));
         /* Copy values used in ACK processing: */
         loss_record->po_packno = packet_out->po_packno;
         loss_record->po_sent = packet_out->po_sent;
@@ -2143,30 +2152,44 @@ lsquic_send_ctl_smallest_unacked (lsquic_send_ctl_t *ctl)
 
 
 static struct lsquic_packet_out *
-send_ctl_next_lost (lsquic_send_ctl_t *ctl)
+send_ctl_next_rescheduled (lsquic_send_ctl_t *ctl, int *was_lost_q)
 {
     struct lsquic_conn *const lconn = ctl->sc_conn_pub->lconn;
-    struct lsquic_packet_out *lost_packet;
+    struct lsquic_packet_out *packet_out;
+    struct lsquic_packets_tailq *queue;
+    unsigned queue_flag;
+    size_t size, capacity;
 
-  get_next_lost:
-    lost_packet = TAILQ_FIRST(&ctl->sc_lost_packets);
-    if (lost_packet)
+  get_next_rescheduled:
+    *was_lost_q = !TAILQ_EMPTY(&ctl->sc_lost_packets);
+    if (*was_lost_q)
     {
-        if (lost_packet->po_frame_types & (1 << QUIC_FRAME_STREAM))
+        queue = &ctl->sc_lost_packets;
+        queue_flag = PO_LOST;
+    }
+    else
+    {
+        queue = &ctl->sc_tosplit_packets;
+        queue_flag = PO_TOSPLIT;
+    }
+    packet_out = TAILQ_FIRST(queue);
+    if (packet_out)
+    {
+        if (packet_out->po_frame_types & (1 << QUIC_FRAME_STREAM))
         {
-            if (0 == (lost_packet->po_flags & PO_MINI))
+            if (0 == (packet_out->po_flags & PO_MINI))
             {
-                lsquic_packet_out_elide_reset_stream_frames(lost_packet,
+                lsquic_packet_out_elide_reset_stream_frames(packet_out,
                                                                     UINT64_MAX);
-                if (lost_packet->po_regen_sz >= lost_packet->po_data_sz)
+                if (packet_out->po_regen_sz >= packet_out->po_data_sz)
                 {
-                    LSQ_DEBUG("Dropping packet #%"PRIu64" from lost queue",
-                        lost_packet->po_packno);
-                    TAILQ_REMOVE(&ctl->sc_lost_packets, lost_packet, po_next);
-                    lost_packet->po_flags &= ~PO_LOST;
-                    send_ctl_destroy_chain(ctl, lost_packet, NULL);
-                    send_ctl_destroy_packet(ctl, lost_packet);
-                    goto get_next_lost;
+                    LSQ_DEBUG("Dropping packet #%"PRIu64" before rescheduling",
+                        packet_out->po_packno);
+                    TAILQ_REMOVE(queue, packet_out, po_next);
+                    packet_out->po_flags &= ~queue_flag;
+                    send_ctl_destroy_chain(ctl, packet_out, NULL);
+                    send_ctl_destroy_packet(ctl, packet_out);
+                    goto get_next_rescheduled;
                 }
             }
             else
@@ -2181,45 +2204,57 @@ send_ctl_next_lost (lsquic_send_ctl_t *ctl)
         if (!lsquic_send_ctl_can_send(ctl))
             return NULL;
 
-  pop_lost_packet:	
-        if (packet_out_total_sz(lost_packet) <= SC_PACK_SIZE(ctl))
+  pop_packet_out:
+        size = packet_out_total_sz(packet_out);
+        if (size <= packet_out->po_path->np_pack_size)
         {
-            TAILQ_REMOVE(&ctl->sc_lost_packets, lost_packet, po_next);
-            lost_packet->po_flags &= ~PO_LOST;
-            lost_packet->po_flags |= PO_RETX;
+            TAILQ_REMOVE(queue, packet_out, po_next);
+            packet_out->po_flags &= ~queue_flag;
+            if (*was_lost_q)
+                packet_out->po_flags |= PO_RETX;
+            else
+            {
+                capacity = packet_out->po_path->np_pack_size
+                                        - (size - packet_out->po_data_sz);
+                if (capacity < packet_out->po_n_alloc)
+                    packet_out->po_data_limit = capacity;
+                else
+                    packet_out->po_data_limit = packet_out->po_n_alloc;
+            }
         }
         else
         {
             /* We delay resizing lost packets as long as possible, hoping that
              * it may be ACKed.  At this point, however, we have to resize.
              */
-            if (0 == split_lost_packet(ctl, lost_packet))
+            if (0 == split_rescheduled_packet(ctl, packet_out))
             {
-                lost_packet = TAILQ_FIRST(&ctl->sc_lost_packets);
-                while (lost_packet != NULL && lost_packet->po_regen_sz >= lost_packet->po_data_sz)
+                packet_out = TAILQ_FIRST(queue);
+                while (packet_out != NULL
+                        && packet_out->po_regen_sz >= packet_out->po_data_sz)
                 {
                     LSQ_DEBUG("Dropping packet %"PRIu64
-                              " from lost queue, data size: %d, frames: %x",
-                              lost_packet->po_packno, lost_packet->po_data_sz,
-                              lost_packet->po_frame_types);
-                    TAILQ_REMOVE(&ctl->sc_lost_packets, lost_packet, po_next);
-                    lost_packet->po_flags &= ~PO_LOST;
-                    send_ctl_destroy_chain(ctl, lost_packet, NULL);
-                    send_ctl_destroy_packet(ctl, lost_packet);
-                    lost_packet = TAILQ_FIRST(&ctl->sc_lost_packets);
+                              " before rescheduling, data size: %d, frames: %x",
+                              packet_out->po_packno, packet_out->po_data_sz,
+                              packet_out->po_frame_types);
+                    TAILQ_REMOVE(queue, packet_out, po_next);
+                    packet_out->po_flags &= ~queue_flag;
+                    send_ctl_destroy_chain(ctl, packet_out, NULL);
+                    send_ctl_destroy_packet(ctl, packet_out);
+                    packet_out = TAILQ_FIRST(queue);
                 }
-                if (!lost_packet)
-                    return NULL;
-              	else 
-                    goto pop_lost_packet;
+                if (!packet_out)
+                    goto get_next_rescheduled;
+                else
+                    goto pop_packet_out;
             }
             lconn->cn_if->ci_internal_error(lconn,
-                                                "error resizing lost packet");
+                                                "error resizing queued packet");
             return NULL;
         }
     }
 
-    return lost_packet;
+    return packet_out;
 }
 
 
@@ -2275,6 +2310,12 @@ lsquic_send_ctl_cleanup (lsquic_send_ctl_t *ctl)
     {
         TAILQ_REMOVE(&ctl->sc_lost_packets, packet_out, po_next);
         packet_out->po_flags &= ~PO_LOST;
+        send_ctl_destroy_packet(ctl, packet_out);
+    }
+    while ((packet_out = TAILQ_FIRST(&ctl->sc_tosplit_packets)))
+    {
+        TAILQ_REMOVE(&ctl->sc_tosplit_packets, packet_out, po_next);
+        packet_out->po_flags &= ~PO_TOSPLIT;
         send_ctl_destroy_packet(ctl, packet_out);
     }
     while ((packet_out = TAILQ_FIRST(&ctl->sc_0rtt_stash)))
@@ -2951,6 +2992,10 @@ lsquic_send_ctl_have_outgoing_stream_frames (const lsquic_send_ctl_t *ctl)
         if (packet_out->po_frame_types &
                     ((1 << QUIC_FRAME_STREAM) | (1 << QUIC_FRAME_RST_STREAM)))
             return 1;
+    TAILQ_FOREACH(packet_out, &ctl->sc_tosplit_packets, po_next)
+        if (packet_out->po_frame_types &
+                    (QUIC_FTBIT_STREAM | QUIC_FTBIT_RST_STREAM))
+            return 1;
     return 0;
 }
 
@@ -2960,6 +3005,9 @@ lsquic_send_ctl_have_outgoing_retx_frames (const lsquic_send_ctl_t *ctl)
 {
     const lsquic_packet_out_t *packet_out;
     TAILQ_FOREACH(packet_out, &ctl->sc_scheduled_packets, po_next)
+        if (packet_out->po_frame_types & ctl->sc_retx_frames)
+            return 1;
+    TAILQ_FOREACH(packet_out, &ctl->sc_tosplit_packets, po_next)
         if (packet_out->po_frame_types & ctl->sc_retx_frames)
             return 1;
     return 0;
@@ -2988,23 +3036,25 @@ send_ctl_set_packet_out_token (const struct lsquic_send_ctl *ctl,
 }
 
 
+static const enum header_type pns2hety[] =
+{
+    [PNS_INIT]  = HETY_INITIAL,
+    [PNS_HSK]   = HETY_HANDSHAKE,
+    [PNS_APP]   = HETY_SHORT,
+};
+
+
 static lsquic_packet_out_t *
 send_ctl_allocate_packet (struct lsquic_send_ctl *ctl, enum packno_bits bits,
-                            unsigned need_at_least, enum packnum_space pns,
-                            const struct network_path *path)
+                        unsigned need_at_least, enum packnum_space pns,
+                        enum header_type hety, const struct network_path *path)
 {
-    static const enum header_type pns2hety[] =
-    {
-        [PNS_INIT]  = HETY_INITIAL,
-        [PNS_HSK]   = HETY_HANDSHAKE,
-        [PNS_APP]   = HETY_SHORT,
-    };
     lsquic_packet_out_t *packet_out;
 
     packet_out = lsquic_packet_out_new(&ctl->sc_enpub->enp_mm,
                     ctl->sc_conn_pub->packet_out_malo,
                     !(ctl->sc_flags & SC_TCID0), ctl->sc_conn_pub->lconn, bits,
-                    ctl->sc_ver_neg->vn_tag, NULL, path, pns2hety[pns],
+                    ctl->sc_ver_neg->vn_tag, NULL, path, hety,
                     pns == PNS_INIT ? ctl->sc_token_sz : 0);
     if (!packet_out)
         return NULL;
@@ -3039,7 +3089,7 @@ send_ctl_allocate_packet (struct lsquic_send_ctl *ctl, enum packno_bits bits,
     }
 
     lsquic_packet_out_set_pns(packet_out, pns);
-    packet_out->po_lflags |= ctl->sc_ecn << POECN_SHIFT;
+    lsquic_packet_out_set_ecn(packet_out, ctl->sc_ecn);
     packet_out->po_loss_chain = packet_out;
     return packet_out;
 }
@@ -3053,7 +3103,8 @@ lsquic_send_ctl_new_packet_out (lsquic_send_ctl_t *ctl, unsigned need_at_least,
     enum packno_bits bits;
 
     bits = lsquic_send_ctl_packno_bits(ctl, pns);
-    packet_out = send_ctl_allocate_packet(ctl, bits, need_at_least, pns, path);
+    packet_out = send_ctl_allocate_packet(ctl, bits, need_at_least, pns,
+                                                        pns2hety[pns], path);
     if (!packet_out)
         return NULL;
 
@@ -3245,8 +3296,9 @@ lsquic_send_ctl_reschedule_packets (lsquic_send_ctl_t *ctl)
 {
     lsquic_packet_out_t *packet_out;
     unsigned n = 0;
+    int was_lost_q;
 
-    while ((packet_out = send_ctl_next_lost(ctl)))
+    while ((packet_out = send_ctl_next_rescheduled(ctl, &was_lost_q)))
     {
         //assert(packet_out->po_regen_sz < packet_out->po_data_sz);
         if (packet_out->po_regen_sz >= packet_out->po_data_sz) {
@@ -3258,7 +3310,8 @@ lsquic_send_ctl_reschedule_packets (lsquic_send_ctl_t *ctl)
         }
         ++n;
 #if LSQUIC_CONN_STATS
-        ++ctl->sc_conn_pub->conn_stats->out.retx_packets;
+        if (was_lost_q)
+            ++ctl->sc_conn_pub->conn_stats->out.retx_packets;
 #endif
         update_for_resending(ctl, packet_out);
         lsquic_send_ctl_scheduled_one(ctl, packet_out);
@@ -3758,7 +3811,7 @@ send_ctl_get_buffered_packet (lsquic_send_ctl_t *ctl,
     }
 
     packet_out = send_ctl_allocate_packet(ctl, bits, need_at_least, PNS_APP,
-                                                                        path);
+                                                            HETY_SHORT, path);
     if (!packet_out)
         return NULL;
 
@@ -3964,9 +4017,18 @@ resize_one_new_packet (void *ctx)
     struct lsquic_packet_out *packet_out;
     enum packno_bits bits;
 
-    bits = lsquic_send_ctl_calc_packno_bits(ctl);
+    if ((ctl->sc_flags & SC_IETF) && one_ctx->pns != PNS_APP)
+        bits = lsquic_send_ctl_packno_bits(ctl, one_ctx->pns);
+    else
+        bits = lsquic_send_ctl_calc_packno_bits(ctl);
     packet_out = send_ctl_allocate_packet(ctl, bits, 0, one_ctx->pns,
-                                                            one_ctx->path);
+                        one_ctx->victim->po_header_type, one_ctx->path);
+    if (packet_out)
+    {
+        packet_out->po_header_type = one_ctx->victim->po_header_type;
+        if (packet_out->po_header_type != HETY_SHORT)
+            packet_out->po_flags |= PO_LONGHEAD;
+    }
     return packet_out;
 }
 
@@ -4041,6 +4103,7 @@ lsquic_send_ctl_schedule_buffered (lsquic_send_ctl_t *ctl,
     const struct parse_funcs *const pf = ctl->sc_conn_pub->lconn->cn_pf;
     lsquic_packet_out_t *packet_out;
     unsigned used;
+    size_t size, capacity;
 
     assert(lsquic_send_ctl_schedule_stream_packets_immediately(ctl));
     const enum packno_bits bits = lsquic_send_ctl_calc_packno_bits(ctl);
@@ -4068,6 +4131,22 @@ lsquic_send_ctl_schedule_buffered (lsquic_send_ctl_t *ctl,
                 continue;
             }
         }
+        if (ctl->sc_flags & SC_CHECK_BUFFERED_SIZE)
+        {
+            size = packet_out_total_sz(packet_out);
+            if (size > packet_out->po_path->np_pack_size)
+            {
+                if (0 != split_buffered_packet(ctl, packet_type, packet_out))
+                    return -1;
+                continue;
+            }
+            capacity = packet_out->po_path->np_pack_size
+                                        - (size - packet_out->po_data_sz);
+            if (capacity < packet_out->po_n_alloc)
+                packet_out->po_data_limit = capacity;
+            else
+                packet_out->po_data_limit = packet_out->po_n_alloc;
+        }
         if (bits != lsquic_packet_out_packno_bits(packet_out))
         {
             used = pf->pf_packno_bits2len(
@@ -4090,6 +4169,9 @@ lsquic_send_ctl_schedule_buffered (lsquic_send_ctl_t *ctl,
         lsquic_send_ctl_scheduled_one(ctl, packet_out);
     }
 
+    if ((ctl->sc_flags & SC_CHECK_BUFFERED_SIZE)
+                                    && !lsquic_send_ctl_has_buffered(ctl))
+        ctl->sc_flags &= ~SC_CHECK_BUFFERED_SIZE;
     return 0;
 }
 
@@ -4135,6 +4217,7 @@ lsquic_send_ctl_mem_used (const struct lsquic_send_ctl *ctl)
         ctl->sc_unacked_packets[PNS_HSK],
         ctl->sc_unacked_packets[PNS_APP],
         ctl->sc_lost_packets,
+        ctl->sc_tosplit_packets,
         ctl->sc_buffered_packets[0].bpq_packets,
         ctl->sc_buffered_packets[1].bpq_packets,
     };
@@ -4179,7 +4262,7 @@ strip_trailing_padding (struct lsquic_packet_out *packet_out)
 
 
 static int
-split_lost_packet (struct lsquic_send_ctl *ctl,
+split_rescheduled_packet (struct lsquic_send_ctl *ctl,
                                 struct lsquic_packet_out *const packet_out)
 {
     struct lsquic_conn *const lconn = ctl->sc_conn_pub->lconn;
@@ -4190,8 +4273,16 @@ split_lost_packet (struct lsquic_send_ctl *ctl,
                     lsquic_packet_out_pns(packet_out), 0, 0,
     };
     unsigned count;
+    enum packet_out_flags queue_flag;
+    struct lsquic_packets_tailq *queue;
 
-    assert(packet_out->po_flags & PO_LOST);
+    queue_flag = packet_out->po_flags & (PO_LOST|PO_TOSPLIT);
+    if (queue_flag == PO_LOST)
+        queue = &ctl->sc_lost_packets;
+    else
+        queue = &ctl->sc_tosplit_packets;
+
+    assert(queue_flag == PO_LOST || queue_flag == PO_TOSPLIT);
 
     lsquic_packet_resize_init(&prctx, ctl->sc_enpub, lconn, &one_ctx,
                                                         &resize_one_funcs);
@@ -4200,26 +4291,28 @@ split_lost_packet (struct lsquic_send_ctl *ctl,
     {
         ++count;
         TAILQ_INSERT_BEFORE(packet_out, new, po_next);
-        new->po_flags |= PO_LOST;
+        new->po_flags |= queue_flag;
     }
     if (lsquic_packet_resize_is_error(&prctx))
     {
-        LSQ_WARN("error resizing lost packet #%"PRIu64, packet_out->po_packno);
+        LSQ_WARN("error resizing queued packet #%"PRIu64,
+                                                    packet_out->po_packno);
         return -1;
     }
-    if (!(count >= 1 && one_ctx.fetched == 1 && one_ctx.discarded == 1))
+    if (!((count >= 1 || (prctx.prc_flags & PRC_DROPPED_DATAGRAM))
+                    && one_ctx.fetched == 1 && one_ctx.discarded == 1))
     {
         /* A bit of insurance, this being new code */
-        LSQ_WARN("unexpected values resizing lost packet: count: %u; "
+        LSQ_WARN("unexpected values resizing queued packet: count: %u; "
             "fetched: %d; discarded: %d", count, one_ctx.fetched,
             one_ctx.discarded);
         return -1;
     }
-    LSQ_DEBUG("added %u packets to the lost queue", count);
+    LSQ_DEBUG("added %u packets to the reschedule queue", count);
 
-    LSQ_DEBUG("drop oversized lost packet #%"PRIu64, packet_out->po_packno);
-    TAILQ_REMOVE(&ctl->sc_lost_packets, packet_out, po_next);
-    packet_out->po_flags &= ~PO_LOST;
+    LSQ_DEBUG("drop oversized queued packet #%"PRIu64, packet_out->po_packno);
+    TAILQ_REMOVE(queue, packet_out, po_next);
+    packet_out->po_flags &= ~queue_flag;
     send_ctl_destroy_chain(ctl, packet_out, NULL);
     send_ctl_destroy_packet(ctl, packet_out);
     return 0;
@@ -4276,7 +4369,7 @@ lsquic_send_ctl_retry (struct lsquic_send_ctl *ctl,
 
         sz = lconn->cn_pf->pf_packout_size(lconn, packet_out);
         if (sz > packet_out->po_path->np_pack_size
-                                && 0 != split_lost_packet(ctl, packet_out))
+                        && 0 != split_rescheduled_packet(ctl, packet_out))
             return -1;
     }
 
@@ -4355,6 +4448,7 @@ lsquic_send_ctl_empty_pns (struct lsquic_send_ctl *ctl, enum packnum_space pns)
     struct lsquic_packets_tailq *const *q;
     struct lsquic_packets_tailq *const queues[] = {
         &ctl->sc_lost_packets,
+        &ctl->sc_tosplit_packets,
         &ctl->sc_buffered_packets[0].bpq_packets,
         &ctl->sc_buffered_packets[1].bpq_packets,
     };
@@ -4420,7 +4514,18 @@ struct resize_many_packet_ctx
     struct lsquic_send_ctl      *ctl;
     struct lsquic_packets_tailq  input_q;
     const struct network_path   *path;
+    enum packnum_space           pns;
+    enum header_type             header_type;
 };
+
+
+static int
+keep_mini_packet (const struct lsquic_send_ctl *ctl,
+                                    const struct lsquic_packet_out *packet)
+{
+    return (packet->po_flags & PO_MINI)
+                && packet_out_total_sz(packet) <= packet->po_path->np_pack_size;
+}
 
 
 static struct lsquic_packet_out *
@@ -4430,9 +4535,12 @@ resize_many_next_packet (void *ctx)
     struct lsquic_packet_out *packet_out;
 
     packet_out = TAILQ_FIRST(&many_ctx->input_q);
-    if (packet_out)
-        TAILQ_REMOVE(&many_ctx->input_q, packet_out, po_next);
+    if (!packet_out || keep_mini_packet(many_ctx->ctl, packet_out)
+                    || lsquic_packet_out_pns(packet_out) != many_ctx->pns
+                    || packet_out->po_header_type != many_ctx->header_type)
+        return NULL;
 
+    TAILQ_REMOVE(&many_ctx->input_q, packet_out, po_next);
     return packet_out;
 }
 
@@ -4456,9 +4564,15 @@ resize_many_new_packet (void *ctx)
     struct lsquic_packet_out *packet_out;
     enum packno_bits bits;
 
-    bits = lsquic_send_ctl_calc_packno_bits(ctl);
-    packet_out = send_ctl_allocate_packet(ctl, bits, 0, PNS_APP,
-                                                            many_ctx->path);
+    bits = lsquic_send_ctl_packno_bits(ctl, many_ctx->pns);
+    packet_out = send_ctl_allocate_packet(ctl, bits, 0, many_ctx->pns,
+                                        many_ctx->header_type, many_ctx->path);
+    if (packet_out)
+    {
+        packet_out->po_header_type = many_ctx->header_type;
+        if (many_ctx->header_type != HETY_SHORT)
+            packet_out->po_flags |= PO_LONGHEAD;
+    }
     return packet_out;
 }
 
@@ -4481,11 +4595,8 @@ send_ctl_resize_q (struct lsquic_send_ctl *ctl, struct lsquic_packets_tailq *q,
     struct packet_resize_ctx prctx;
     const char *q_name;
     unsigned count_src = 0, count_dst = 0;
-    int idx;
-
-#ifdef _MSC_VER
-    idx = 0;
-#endif
+    int dropped_datagram = 0;
+    const int idx = q == &ctl->sc_buffered_packets[1].bpq_packets;
 
     /* Initialize input, removing packets from source queue, filtering by path.
      * Note: this may reorder packets from different paths.
@@ -4514,7 +4625,6 @@ send_ctl_resize_q (struct lsquic_send_ctl *ctl, struct lsquic_packets_tailq *q,
         /* This function only deals with scheduled or buffered queues */
         assert(q == &ctl->sc_buffered_packets[0].bpq_packets
             || q == &ctl->sc_buffered_packets[1].bpq_packets);
-        idx = q == &ctl->sc_buffered_packets[1].bpq_packets;
         q_name = "buffered";
         for (packet_out = TAILQ_FIRST(q); packet_out != NULL; packet_out = next)
         {
@@ -4528,38 +4638,57 @@ send_ctl_resize_q (struct lsquic_send_ctl *ctl, struct lsquic_packets_tailq *q,
             }
         }
     }
-    lsquic_packet_resize_init(&prctx, ctl->sc_enpub, lconn, &many_ctx,
-                                                        &resize_many_funcs);
 
-    /* Get new packets, appending them to appropriate queue */
-    if (q == &ctl->sc_scheduled_packets)
-        while (packet_out = lsquic_packet_resize_next(&prctx), packet_out != NULL)
+    /* Preserve queue order across encryption levels.  Each pass stops at
+     * the next change of packet number space or header type (0-RTT and
+     * 1-RTT share the application packet number space).
+     */
+    while ((packet_out = TAILQ_FIRST(&many_ctx.input_q)))
+    {
+        /* Keep promoted mini packets intact when resizing their neighbors.
+         * The mini connection does not record individual frames.
+         */
+        if (keep_mini_packet(ctl, packet_out))
         {
-            ++count_dst;
+            assert(q == &ctl->sc_scheduled_packets);
+            TAILQ_REMOVE(&many_ctx.input_q, packet_out, po_next);
+            if (packet_out->po_flags & PO_ENCRYPTED)
+                send_ctl_return_enc_data(ctl, packet_out);
             packet_out->po_packno = send_ctl_next_packno(ctl);
             send_ctl_sched_append(ctl, packet_out);
-            LSQ_DEBUG("created packet #%"PRIu64, packet_out->po_packno);
-            EV_LOG_PACKET_CREATED(LSQUIC_LOG_CONN_ID, packet_out);
+            ++count_dst;
+            continue;
         }
-    else
-        while (packet_out = lsquic_packet_resize_next(&prctx), packet_out != NULL)
+        many_ctx.pns = lsquic_packet_out_pns(packet_out);
+        many_ctx.header_type = packet_out->po_header_type;
+        lsquic_packet_resize_init(&prctx, ctl->sc_enpub, lconn, &many_ctx,
+                                                        &resize_many_funcs);
+        while ((packet_out = lsquic_packet_resize_next(&prctx)))
         {
             ++count_dst;
-            TAILQ_INSERT_TAIL(q, packet_out, po_next);
-            ++ctl->sc_buffered_packets[idx].bpq_count;
+            if (q == &ctl->sc_scheduled_packets)
+            {
+                packet_out->po_packno = send_ctl_next_packno(ctl);
+                send_ctl_sched_append(ctl, packet_out);
+                LSQ_DEBUG("created packet #%"PRIu64, packet_out->po_packno);
+                EV_LOG_PACKET_CREATED(LSQUIC_LOG_CONN_ID, packet_out);
+            }
+            else
+            {
+                TAILQ_INSERT_TAIL(q, packet_out, po_next);
+                ++ctl->sc_buffered_packets[idx].bpq_count;
+            }
         }
-
-    /* Verify success */
-    if (lsquic_packet_resize_is_error(&prctx))
-    {
-        LSQ_WARN("error resizing packets in %s queue", q_name);
-        goto err;
+        if (lsquic_packet_resize_is_error(&prctx))
+        {
+            LSQ_WARN("error resizing packets in %s queue", q_name);
+            goto err;
+        }
+        dropped_datagram |= prctx.prc_flags & PRC_DROPPED_DATAGRAM;
     }
-    if (count_dst < 1 || !TAILQ_EMPTY(&many_ctx.input_q))
+    if (count_dst < 1 && !dropped_datagram)
     {
-        /* A bit of insurance, this being new code */
-        LSQ_WARN("unexpected values resizing packets in %s queue: count: %d; "
-            "empty: %d", q_name, count_dst, TAILQ_EMPTY(&many_ctx.input_q));
+        LSQ_WARN("no output packets resizing %s queue", q_name);
         goto err;
     }
     LSQ_DEBUG("resized %u packets in %s queue, outputting %u packets",
@@ -4586,6 +4715,7 @@ lsquic_send_ctl_repath (struct lsquic_send_ctl *ctl,
         &ctl->sc_unacked_packets[PNS_HSK],
         &ctl->sc_unacked_packets[PNS_APP],
         &ctl->sc_lost_packets,
+        &ctl->sc_tosplit_packets,
         &ctl->sc_buffered_packets[0].bpq_packets,
         &ctl->sc_buffered_packets[1].bpq_packets,
     };
@@ -4698,7 +4828,7 @@ lsquic_send_ctl_resize (struct lsquic_send_ctl *ctl)
         &ctl->sc_buffered_packets[0].bpq_packets,
         &ctl->sc_buffered_packets[1].bpq_packets,
     };
-    size_t size;
+    size_t size, capacity;
     int path_ids /* assuming a reasonable number of paths */, q_idxs;
 
     assert(ctl->sc_flags & SC_IETF);
@@ -4726,6 +4856,15 @@ lsquic_send_ctl_resize (struct lsquic_send_ctl *ctl)
                     send_ctl_resize_q(ctl, *q, packet_out->po_path);
                     goto redo_q;
                 }
+                /* A longer DCID or smaller MTU can leave less room for
+                 * future writes even when the current payload fits.
+                 */
+                capacity = packet_out->po_path->np_pack_size
+                                            - (size - packet_out->po_data_sz);
+                if (capacity < packet_out->po_n_alloc)
+                    packet_out->po_data_limit = (unsigned short) capacity;
+                else
+                    packet_out->po_data_limit = packet_out->po_n_alloc;
             }
     }
 
@@ -4779,6 +4918,99 @@ lsquic_send_ctl_cidlen_change (struct lsquic_send_ctl *ctl,
     }
     else
         LSQ_DEBUG("no scheduled packets at the time of DCID change");
+}
+
+
+static void
+send_ctl_dcid_len_changed (struct lsquic_send_ctl *ctl,
+                                                const struct network_path *path)
+{
+    struct lsquic_packet_out *packet_out, *next;
+    size_t size, capacity;
+
+    /* A repathed packet may still be charged for its original DCID. */
+    if (lsquic_send_ctl_has_buffered(ctl))
+        ctl->sc_flags |= SC_CHECK_BUFFERED_SIZE;
+
+    for (packet_out = TAILQ_FIRST(&ctl->sc_scheduled_packets);
+                                                packet_out; packet_out = next)
+    {
+        next = TAILQ_NEXT(packet_out, po_next);
+        if (packet_out->po_path != path)
+            continue;
+        ctl->sc_bytes_scheduled -= packet_out->po_acct_sz;
+        size = packet_out_total_sz(packet_out);
+        packet_out->po_acct_sz = size;
+        ctl->sc_bytes_scheduled += packet_out->po_acct_sz;
+        if (packet_out->po_flags & PO_MTU_PROBE)
+            continue;
+        if (size > path->np_pack_size)
+        {
+            send_ctl_maybe_renumber_sched_to_right(ctl, packet_out);
+            send_ctl_sched_cancel(ctl, packet_out);
+            if (packet_out->po_frame_types & QUIC_FTBIT_ACK)
+                ctl->sc_flags |= SC_LOST_ACK_INIT
+                            << lsquic_packet_out_pns(packet_out);
+            if (packet_out->po_flags & PO_BW_PROBE_FILL)
+            {
+                send_ctl_destroy_chain(ctl, packet_out, NULL);
+                send_ctl_destroy_packet(ctl, packet_out);
+            }
+            else
+            {
+                packet_out->po_flags &= ~PO_REPACKNO;
+                packet_out->po_flags |= PO_TOSPLIT;
+                TAILQ_INSERT_TAIL(&ctl->sc_tosplit_packets, packet_out, po_next);
+            }
+        }
+        else
+        {
+            capacity = path->np_pack_size
+                                    - (size - packet_out->po_data_sz);
+            if (capacity < packet_out->po_n_alloc)
+                packet_out->po_data_limit = capacity;
+            else
+                packet_out->po_data_limit = packet_out->po_n_alloc;
+        }
+    }
+    lsquic_send_ctl_sanity_check(ctl);
+}
+
+
+void
+lsquic_send_ctl_dcid_changed (struct lsquic_send_ctl *ctl,
+                    const struct network_path *path, unsigned old_dcid_len)
+{
+    struct lsquic_packet_out *packet_out;
+    struct lsquic_packets_tailq *const *q;
+    struct lsquic_packets_tailq *const queues[] = {
+        &ctl->sc_scheduled_packets,
+        &ctl->sc_unacked_packets[PNS_INIT],
+        &ctl->sc_unacked_packets[PNS_HSK],
+        &ctl->sc_unacked_packets[PNS_APP],
+        &ctl->sc_lost_packets,
+        &ctl->sc_tosplit_packets,
+        &ctl->sc_buffered_packets[0].bpq_packets,
+        &ctl->sc_buffered_packets[1].bpq_packets,
+    };
+    unsigned count;
+
+    assert(ctl->sc_flags & SC_IETF);
+
+    count = 0;
+    for (q = queues; q < queues + sizeof(queues) / sizeof(queues[0]); ++q)
+        TAILQ_FOREACH(packet_out, *q, po_next)
+            if (packet_out->po_path == path
+                                && (packet_out->po_flags & PO_ENCRYPTED))
+            {
+                send_ctl_return_enc_data(ctl, packet_out);
+                ++count;
+            }
+    LSQ_DEBUG("returned encrypted data for %u packet%.*s after DCID change",
+                                                count, count != 1, "s");
+
+    if (path->np_dcid.len != old_dcid_len)
+        send_ctl_dcid_len_changed(ctl, path);
 }
 
 
@@ -5042,6 +5274,7 @@ lsquic_send_ctl_0rtt_to_1rtt (struct lsquic_send_ctl *ctl)
         &ctl->sc_scheduled_packets,
         &ctl->sc_unacked_packets[PNS_APP],
         &ctl->sc_lost_packets,
+        &ctl->sc_tosplit_packets,
         &ctl->sc_buffered_packets[0].bpq_packets,
         &ctl->sc_buffered_packets[1].bpq_packets,
     };

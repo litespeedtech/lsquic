@@ -1581,6 +1581,10 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
             if (do_filtering && stream->sm_sfi)
             {
                 toread = stream->sm_sfi->sfi_filter_df(stream, data_frame);
+                if (stream->sm_sfi == &hq_stream_filter_if
+                        && (stream->sm_hq_filter.hqfi_flags
+                                                & HQFI_FLAG_TRUNCATED_DATA))
+                    goto end_while;
                 /* The filter may suspend with part of the input frame
                  * unconsumed.
                  */
@@ -1599,7 +1603,7 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
                 nread = readf(ctx, data_frame->df_data + data_frame->df_read_off,
                                                             toread, read_fin);
                 /* hq_read() can block or fail when do_filtering is false. */
-                hqfi_error = stream->sm_sfi
+                hqfi_error = stream->sm_sfi == &hq_stream_filter_if
                     && (stream->sm_hq_filter.hqfi_flags
                                     & (HQFI_FLAG_BLOCKED|HQFI_FLAG_ERROR));
                 if (do_filtering && stream->sm_sfi)
@@ -1612,9 +1616,14 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
             else
             {
                 short_read = 0;
-                hqfi_error = stream->sm_sfi
+                hqfi_error = stream->sm_sfi == &hq_stream_filter_if
                     && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
             }
+
+            if (stream->sm_sfi == &hq_stream_filter_if
+                    && (stream->sm_hq_filter.hqfi_flags
+                                                & HQFI_FLAG_TRUNCATED_DATA))
+                goto end_while;
 
             if (data_frame->df_read_off == data_frame->df_size)
             {
@@ -1707,6 +1716,18 @@ stream_readf (struct lsquic_stream *stream,
         return -1;
     }
 
+    if (stream->sm_sfi == &hq_stream_filter_if
+            && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_TRUNCATED_DATA))
+    {
+        if (total_nread)
+            return total_nread;
+        else
+        {
+            errno = EBADMSG;
+            return -1;
+        }
+    }
+
     nread = read_data_frames(stream, 1, readf, ctx);
     if (nread < 0)
         return nread;
@@ -1718,8 +1739,9 @@ stream_readf (struct lsquic_stream *stream,
 
     if (total_nread)
         return total_nread;
-    else if (stream->sm_sfi
-                && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_MALFORMED))
+    else if (stream->sm_sfi == &hq_stream_filter_if
+                && (stream->sm_hq_filter.hqfi_flags
+                        & (HQFI_FLAG_TRUNCATED_DATA|HQFI_FLAG_MALFORMED)))
     {
         errno = EBADMSG;
         return -1;
@@ -1756,7 +1778,7 @@ lsquic_stream_readf (struct lsquic_stream *stream,
         errno = EBADF;
         return -1;
     }
-    if (stream->sm_sfi
+    if (stream->sm_sfi == &hq_stream_filter_if
                 && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_MALFORMED))
     {
         errno = EBADMSG;
@@ -5197,6 +5219,9 @@ hq_read (void *ctx, const unsigned char *buf, size_t sz, int fin)
         LSQ_INFO("FIN at unexpected place in filter; state: %u",
                                                         filter->hqfi_state);
         filter->hqfi_flags |= HQFI_FLAG_ERROR;
+        if (filter->hqfi_state == HQFI_STATE_READING_PAYLOAD
+                                            && filter->hqfi_type == HQFT_DATA)
+            filter->hqfi_flags |= HQFI_FLAG_TRUNCATED_DATA;
 /* From [draft-ietf-quic-http-28] Section 7.1:
  " When a stream terminates cleanly, if the last frame on the stream was
  " truncated, this MUST be treated as a connection error (Section 8) of
@@ -5256,6 +5281,27 @@ hq_filter_readable (struct lsquic_stream *stream)
 }
 
 
+/* The final size of the stream is known once FIN is received.  If it is
+ * smaller than the end of the current DATA frame, the frame is truncated.
+ */
+static int
+hq_data_frame_is_truncated (const struct lsquic_stream *stream)
+{
+    const struct hq_filter *const filter = &stream->sm_hq_filter;
+
+#if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
+    /* These streams carry no frames: hqfi_left is set to UINT64_MAX */
+    if (stream->sm_bflags & SMBF_WEBTRANSPORT_CLIENT_BIDI_STREAM)
+        return 0;
+#endif
+
+    return filter->hqfi_state == HQFI_STATE_READING_PAYLOAD
+        && filter->hqfi_type == HQFT_DATA
+        && (stream->stream_flags & STREAM_FIN_RECVD)
+        && stream->sm_fin_off - stream->read_offset < filter->hqfi_left;
+}
+
+
 static size_t
 hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame)
 {
@@ -5300,8 +5346,24 @@ hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame)
         data_frame->df_read_off += nr;
         if (filter->hqfi_state == HQFI_STATE_READING_PAYLOAD
                                         && filter->hqfi_type == HQFT_DATA)
+        {
+            if (hq_data_frame_is_truncated(stream))
+            {
+                /* [RFC 9114], Section 7.1 */
+                filter->hqfi_flags |= HQFI_FLAG_ERROR|HQFI_FLAG_TRUNCATED_DATA;
+                LSQ_INFO("FIN at offset %"PRIu64" truncates DATA frame: "
+                    "%"PRIu64" bytes of payload are missing",
+                    stream->sm_fin_off, filter->hqfi_left
+                                - (stream->sm_fin_off - stream->read_offset));
+                stream->conn_pub->lconn->cn_if->ci_abort_error(
+                    stream->conn_pub->lconn, 1, HEC_FRAME_ERROR,
+                    "last HTTP/3 frame on stream %"PRIu64" was truncated",
+                    stream->id);
+                goto err;
+            }
             return MIN(filter->hqfi_left,
                     (unsigned) data_frame->df_size - data_frame->df_read_off);
+        }
         else
         {
             if (!((filter->hqfi_type == HQFT_HEADERS

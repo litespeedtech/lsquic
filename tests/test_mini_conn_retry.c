@@ -311,13 +311,18 @@ test_srej_off (void)
 {
     struct test_ctx ctx;
     struct ietf_mini_conn *conn;
+    struct lsquic_packet_out *ack;
     enum tick_st tick_st;
 
     conn = new_mini_conn(&ctx);
     ctx.tc_enpub.enp_settings.es_support_srej = 0;
+    ctx.tc_enpub.enp_settings.es_ecn = 1;
     tick_st = tick(conn);
     assert(tick_st & TICK_SEND);
     assert(!(tick_st & (TICK_RETRY|TICK_CLOSE)));
+    ack = TAILQ_FIRST(&conn->imc_packets_out);
+    assert(ack && lsquic_packet_out_pns(ack) == PNS_INIT);
+    assert(lsquic_packet_out_ecn(ack) == ECN_ECT0);
     destroy(&ctx, conn);
 }
 

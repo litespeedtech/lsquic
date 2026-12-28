@@ -265,11 +265,12 @@ struct parse_funcs
     (*pf_parse_new_token_frame) (const unsigned char *buf, size_t,
                             const unsigned char **token, size_t *token_size);
     size_t
-    (*pf_new_connection_id_frame_size) (unsigned seqno, unsigned cid_len);
+    (*pf_new_connection_id_frame_size) (unsigned seqno,
+                                    unsigned retire_prior_to, unsigned cid_len);
     int
     (*pf_gen_new_connection_id_frame) (unsigned char *buf, size_t,
-                unsigned seqno, const struct lsquic_cid *,
-                const unsigned char *token, size_t);
+                unsigned seqno, unsigned retire_prior_to,
+                const struct lsquic_cid *, const unsigned char *token, size_t);
     size_t
     (*pf_retire_cid_frame_size) (uint64_t);
     int
