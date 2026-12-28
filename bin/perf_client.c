@@ -141,6 +141,7 @@ struct lsquic_stream_ctx
     }                       write_state;
     struct {
         uint64_t        n_read;
+        signed char     fin_seen;   /* Server confirmed completion */
     }                       read_state;
 };
 
@@ -307,6 +308,7 @@ perf_client_on_read (struct lsquic_stream *stream,
         {
             LSQ_DEBUG("reached fin after reading %"PRIu64" bytes from server",
                 stream_ctx->read_state.n_read);
+            stream_ctx->read_state.fin_seen = 1;
             lsquic_stream_shutdown(stream, 0);
         }
     }
@@ -330,7 +332,15 @@ perf_client_on_close (struct lsquic_stream *stream,
     /* Verify the stream transferred everything the scenario requested; a
      * short read or short write means the transfer did not complete and the
      * process should exit non-zero so the harness does not report success.
+     * The write counters only show what was queued locally.  The server
+     * sends its FIN after it has read ours, so the server's FIN is what
+     * confirms that the upload was delivered.
      */
+    if (!stream_ctx->read_state.fin_seen)
+    {
+        LSQ_WARN("incomplete transfer: stream closed before server's FIN");
+        s_incomplete_transfer = 1;
+    }
     if (stream_ctx->read_state.n_read
                             != stream_ctx->scenario->bytes_to_request)
     {
@@ -353,7 +363,8 @@ perf_client_on_close (struct lsquic_stream *stream,
     conn_ctx = lsquic_conn_get_ctx(conn);
     conn_ctx->bytes_read += stream_ctx->read_state.n_read;
     conn_ctx->bytes_written += stream_ctx->write_state.n_written;
-    if (stream_ctx->read_state.n_read
+    if (stream_ctx->read_state.fin_seen
+        && stream_ctx->read_state.n_read
                             == stream_ctx->scenario->bytes_to_request
         && stream_ctx->write_state.n_written
                             == stream_ctx->scenario->bytes_to_send
