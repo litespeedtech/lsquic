@@ -782,6 +782,12 @@ neither buffered data nor QPACK updates may restart decoding after an error.
 When a DATA frame is truncated, valid bytes already read remain delivered.
 The next read returns ``EBADMSG`` without signaling FIN to the application.
 
+Content-Length is checked before exposing FIN to an application read callback.
+A mismatch preserves bytes already delivered and makes subsequent reads fail
+with ``EBADMSG``.  It cancels each stream direction independently: pending
+writes are reset, while STOP_SENDING retains ``H3_MESSAGE_ERROR`` even when
+request writes were already shut down or acknowledged.
+
 ``hqfi_hist_buf`` and ``hqfi_hist_idx`` are used to record the last few
 incoming headers. This information is used to check for validity, as
 some sequences of HTTP/3 frames are invalid.

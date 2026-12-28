@@ -3128,6 +3128,16 @@ test_invalid_content_length_syntax_is_rejected (void)
 }
 
 
+static size_t
+read_without_fin (void *ctx, const unsigned char *buf, size_t len, int fin)
+{
+    assert(!fin);
+    assert(len <= 4);
+    memcpy(ctx, buf, len);
+    return len;
+}
+
+
 static void
 test_content_length_overrun_blocks_payload_delivery (void)
 {
@@ -3160,7 +3170,7 @@ test_content_length_overrun_blocks_payload_delivery (void)
      * request is not taken for a complete one.
      */
     errno = 0;
-    nr = lsquic_stream_read(stream, buf, sizeof(buf));
+    nr = lsquic_stream_readf(stream, read_without_fin, buf);
     assert(nr == -1);
     assert(errno == EBADMSG);
     assert(s_abort_error.count == 0);
@@ -3228,7 +3238,7 @@ test_request_content_length_without_data (void)
  * delivered.  The read after them fails instead of returning EOF.
  */
 static void
-test_content_length_underrun_fails_read (void)
+test_content_length_underrun_fails_read (int separate_fin)
 {
     struct test_objs tobjs;
     struct lsquic_stream *stream;
@@ -3250,25 +3260,149 @@ test_content_length_underrun_fails_read (void)
     stream->sm_hq_filter.hqfi_flags |= HQFI_FLAG_HEADER;
     assert(0 == lsquic_stream_verify_len(stream, 2));
 
-    frame = new_frame_in_ext(&tobjs, 0, 3, 1,
+    frame = new_frame_in_ext(&tobjs, 0, 3, !separate_fin,
                                     (unsigned char []){ 0, 1, 'a', });
     s = lsquic_stream_frame_in(stream, frame);
     assert(s == 0);
 
-    nr = lsquic_stream_read(stream, buf, sizeof(buf));
+    nr = lsquic_stream_readf(stream, read_without_fin, buf);
     assert(nr == 1);
     assert(buf[0] == 'a');
+    if (separate_fin)
+    {
+        frame = new_frame_in_ext(&tobjs, 3, 0, 1, buf);
+        assert(0 == lsquic_stream_frame_in(stream, frame));
+    }
     errno = 0;
-    nr = lsquic_stream_read(stream, buf, sizeof(buf));
+    nr = lsquic_stream_readf(stream, read_without_fin, buf);
     assert(nr == -1);
     assert(errno == EBADMSG);
     assert(s_abort_error.count == 0);
     assert(stream->sm_qflags & SMQF_SEND_RST);
     assert(stream->error_code == HEC_MESSAGE_ERROR);
+    assert(!(stream->stream_flags & STREAM_FIN_REACHED));
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
 
+    stream_ctor_flags &= ~SCF_IETF;
+}
+
+
+static void
+test_client_content_length_after_shutdown (void)
+{
+    enum { WRITE_BLOCKED, FIN_QUEUED, FIN_IN_FLIGHT, FIN_ACKED } state;
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+    struct lsquic_packet_out *packet;
+    struct stream_frame *frame;
+    struct ack_info ack = { .pns = PNS_APP, .n_ranges = 1 };
+    struct lsxpack_header hdrs[] = {
+        { XHDR(":method", "GET") },
+        { XHDR(":scheme", "https") },
+        { XHDR(":path", "/") },
+        { XHDR(":authority", "example.com") },
+    };
+    struct lsquic_http_headers headers = {
+        .headers = hdrs,
+        .count = sizeof(hdrs) / sizeof(hdrs[0]),
+    };
+    unsigned char buf[4];
+    unsigned underrun;
+    ssize_t nr;
+
+    stream_ctor_flags |= SCF_IETF;
+    for (state = WRITE_BLOCKED; state <= FIN_ACKED; ++state)
+        for (underrun = 0; underrun <= 1; ++underrun)
+        {
+            init_test_ctl_settings(&g_ctl_settings);
+            init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
+            tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+            tobjs.lconn.cn_flags |= LSCONN_HANDSHAKE_DONE;
+            tobjs.send_ctl.sc_flags |= SC_IETF;
+            stream = new_stream(&tobjs, 0, 0x1000);
+            stream->stream_flags |= STREAM_HAVE_UH;
+            stream->sm_hq_filter.hqfi_flags |= HQFI_FLAG_HEADER;
+            assert(HEC_NO_ERROR == lsquic_stream_ss_error_code(stream));
+            assert(0 == lsquic_stream_send_headers(stream, &headers, 0));
+            assert(7 == lsquic_stream_write(stream, "request", 7));
+            if (state == WRITE_BLOCKED)
+                g_ctl_settings.tcs_can_send = 0;
+            assert(0 == lsquic_stream_shutdown(stream, 1));
+            assert(stream->stream_flags & STREAM_U_WRITE_DONE);
+            if (state == WRITE_BLOCKED)
+            {
+                assert(!(stream->stream_flags & STREAM_FIN_SENT));
+                assert(stream->sm_n_buffered > 0);
+            }
+            else
+            {
+                assert(stream->stream_flags & STREAM_FIN_SENT);
+                assert(stream->n_unacked > 0);
+                if (state >= FIN_IN_FLIGHT)
+                {
+                    packet = lsquic_send_ctl_next_packet_to_send(
+                                                        &tobjs.send_ctl, 0);
+                    assert(packet);
+                    ack.ranges[0].low = ack.ranges[0].high = packet->po_packno;
+                    packet->po_sent = 1000;
+                    assert(0 == lsquic_send_ctl_sent_packet(&tobjs.send_ctl,
+                                                                    packet));
+                    if (state == FIN_ACKED)
+                    {
+                        assert(0 == lsquic_send_ctl_got_ack(&tobjs.send_ctl,
+                                                    &ack, 2000, 2000));
+                        assert(0 == stream->n_unacked);
+                    }
+                }
+            }
+
+            if (underrun)
+            {
+                assert(0 == lsquic_stream_verify_len(stream, 2));
+                frame = new_frame_in_ext(&tobjs, 0, 3, 1,
+                                        (unsigned char []){ 0, 1, 'a' });
+            }
+            else
+            {
+                assert(0 == lsquic_stream_verify_len(stream, 1));
+                frame = new_frame_in_ext(&tobjs, 0, 4, 0,
+                                        (unsigned char []){ 0, 2, 'a', 'b' });
+            }
+            assert(0 == lsquic_stream_frame_in(stream, frame));
+            nr = lsquic_stream_readf(stream, read_without_fin, buf);
+            if (underrun)
+                assert(nr == 1 && buf[0] == 'a');
+            else
+                assert(nr == -1 && errno == EBADMSG);
+            assert(-1 == lsquic_stream_readf(stream, read_without_fin, buf));
+            assert(errno == EBADMSG);
+            assert(0 == s_abort_error.count);
+            assert(0 == stream->sm_n_buffered);
+            if (state == FIN_ACKED)
+                assert(!(stream->sm_qflags & SMQF_SEND_RST));
+            else
+            {
+                assert(stream->sm_qflags & SMQF_SEND_RST);
+                assert(stream->error_code == HEC_MESSAGE_ERROR);
+            }
+            assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
+            assert(HEC_MESSAGE_ERROR == lsquic_stream_ss_error_code(stream));
+            assert(0 == lsquic_send_ctl_n_scheduled(&tobjs.send_ctl));
+            assert(TAILQ_FIRST(&tobjs.conn_pub.sending_streams) == stream);
+            assert(TAILQ_NEXT(stream, next_send_stream) == NULL);
+            assert(0 == lsquic_stream_close(stream));
+            assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
+            assert(HEC_MESSAGE_ERROR == lsquic_stream_ss_error_code(stream));
+            if (underrun)
+                assert(!(stream->sm_qflags & SMQF_WAIT_FIN_OFF));
+            else
+                assert(stream->sm_qflags & SMQF_WAIT_FIN_OFF);
+
+            lsquic_stream_destroy(stream);
+            deinit_test_objs(&tobjs);
+        }
     stream_ctor_flags &= ~SCF_IETF;
 }
 
@@ -3449,7 +3583,9 @@ main (int argc, char **argv)
             test_invalid_content_length_syntax_is_rejected();
             test_content_length_overrun_blocks_payload_delivery();
             test_request_content_length_without_data();
-            test_content_length_underrun_fails_read();
+            test_content_length_underrun_fails_read(0);
+            test_content_length_underrun_fails_read(1);
+            test_client_content_length_after_shutdown();
             test_blocked_headers_leave_next_headers_unread();
             test_blocked_hset_stops_before_next_frame();
             test_blocked_trailers();
@@ -3489,7 +3625,9 @@ main (int argc, char **argv)
         test_invalid_content_length_syntax_is_rejected();
         test_content_length_overrun_blocks_payload_delivery();
         test_request_content_length_without_data();
-        test_content_length_underrun_fails_read();
+        test_content_length_underrun_fails_read(0);
+        test_content_length_underrun_fails_read(1);
+        test_client_content_length_after_shutdown();
         test_blocked_headers_leave_next_headers_unread();
         test_blocked_hset_stops_before_next_frame();
         test_blocked_trailers();

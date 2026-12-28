@@ -1437,6 +1437,7 @@ test_other_stream_filter (void)
     stream->sm_hq_filter.hqfi_flags |= HQFI_FLAG_ERROR
                                     | HQFI_FLAG_TRUNCATED_DATA
                                     | HQFI_FLAG_MALFORMED;
+    assert(HEC_NO_ERROR == lsquic_stream_ss_error_code(stream));
 
     errno = 0;
     nr = lsquic_stream_read(stream, buf, sizeof(buf));

@@ -155,6 +155,9 @@ stream_write_buf (struct lsquic_stream *stream, const void *buf, size_t sz);
 static void
 stream_reset (struct lsquic_stream *, uint64_t error_code, int do_close);
 
+static int
+stream_is_incoming_unidir (const struct lsquic_stream *stream);
+
 static size_t
 active_hq_frame_sizes (const struct lsquic_stream *);
 
@@ -1516,13 +1519,38 @@ stream_malformed_message (struct lsquic_stream *stream)
 {
     stream->sm_bflags &= ~SMBF_VERIFY_CL;
     stream->sm_hq_filter.hqfi_flags |= HQFI_FLAG_ERROR|HQFI_FLAG_MALFORMED;
-    lsquic_stream_maybe_reset(stream, HEC_MESSAGE_ERROR, 0);
+    if (!stream_is_incoming_unidir(stream))
+        switch (lsquic_stream_sending_state(stream))
+        {
+        case SSS_READY:
+        case SSS_SEND:
+        case SSS_DATA_SENT:
+            stream_reset(stream, HEC_MESSAGE_ERROR, 0);
+            break;
+        default:
+            break;
+        }
+
+    /* The request may already be fully acknowledged.  Cancel the response
+     * independently, retaining the message error through application close.
+     */
+    if (!(stream->stream_flags & (STREAM_RST_RECVD|STREAM_SS_SENT)))
+    {
+        if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
+            TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
+                                                            next_send_stream);
+        stream->sm_qflags |= SMQF_SEND_STOP_SENDING;
+        if (!(stream->stream_flags & STREAM_FIN_RECVD))
+            stream->sm_qflags |= SMQF_WAIT_FIN_OFF;
+        maybe_conn_to_tickable_if_writeable(stream, 1);
+    }
 }
 
 
-static void
+static int
 verify_cl_on_fin (struct lsquic_stream *stream)
 {
+    stream->sm_bflags &= ~SMBF_VERIFY_CL;
     /* HTTP/3 permits some responses that never have content to carry a
      * non-zero Content-Length.  This stream layer does not track those
      * response semantics, so tighten the zero-payload check only for
@@ -1535,7 +1563,10 @@ verify_cl_on_fin (struct lsquic_stream *stream)
             "content-length specified of %llu", stream->sm_data_in,
             stream->sm_cont_len);
         stream_malformed_message(stream);
+        return -1;
     }
+    else
+        return 0;
 }
 
 
@@ -1583,7 +1614,7 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
                 toread = stream->sm_sfi->sfi_filter_df(stream, data_frame);
                 if (stream->sm_sfi == &hq_stream_filter_if
                         && (stream->sm_hq_filter.hqfi_flags
-                                                & HQFI_FLAG_TRUNCATED_DATA))
+                        & (HQFI_FLAG_TRUNCATED_DATA|HQFI_FLAG_MALFORMED)))
                     goto end_while;
                 /* The filter may suspend with part of the input frame
                  * unconsumed.
@@ -1597,6 +1628,12 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
 
             read_fin = data_frame->df_fin
                 && data_frame->df_read_off + toread == data_frame->df_size;
+            /* Check before exposing FIN to the application.  With filtering
+             * disabled, hq_read() must parse the input before checking below.
+             */
+            if (read_fin && do_filtering
+                                    && (stream->sm_bflags & SMBF_VERIFY_CL))
+                read_fin = 0 == verify_cl_on_fin(stream);
 
             if (toread || read_fin)
             {
@@ -1622,7 +1659,7 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
 
             if (stream->sm_sfi == &hq_stream_filter_if
                     && (stream->sm_hq_filter.hqfi_flags
-                                                & HQFI_FLAG_TRUNCATED_DATA))
+                        & (HQFI_FLAG_TRUNCATED_DATA|HQFI_FLAG_MALFORMED)))
                 goto end_while;
 
             if (data_frame->df_read_off == data_frame->df_size)
@@ -1634,9 +1671,10 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
                     return -1;
                 if (fin)
                 {
+                    if ((stream->sm_bflags & SMBF_VERIFY_CL)
+                                            && verify_cl_on_fin(stream) < 0)
+                        goto end_while;
                     stream->stream_flags |= STREAM_FIN_REACHED;
-                    if (stream->sm_bflags & SMBF_VERIFY_CL)
-                        verify_cl_on_fin(stream);
                     goto end_while;
                 }
             }
@@ -1880,6 +1918,17 @@ lsquic_stream_ss_frame_sent (struct lsquic_stream *stream)
     stream->stream_flags |= STREAM_SS_SENT;
     if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
         TAILQ_REMOVE(&stream->conn_pub->sending_streams, stream, next_send_stream);
+}
+
+
+uint64_t
+lsquic_stream_ss_error_code (const struct lsquic_stream *stream)
+{
+    if (stream->sm_sfi == &hq_stream_filter_if
+                && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_MALFORMED))
+        return HEC_MESSAGE_ERROR;
+    else
+        return HEC_NO_ERROR;
 }
 
 

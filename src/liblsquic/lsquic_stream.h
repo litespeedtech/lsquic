@@ -657,6 +657,9 @@ lsquic_stream_is_blocked (const lsquic_stream_t *stream_)
 void
 lsquic_stream_ss_frame_sent (struct lsquic_stream *);
 
+uint64_t
+lsquic_stream_ss_error_code (const struct lsquic_stream *);
+
 #ifndef NDEBUG
 void
 lsquic_stream_set_pwritev_params (unsigned iovecs, unsigned frames);
