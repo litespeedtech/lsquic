@@ -142,6 +142,15 @@ IF(LSQUIC_BIN)
     GET_TARGET_PROPERTY(CBR_CLIENT_LIBRARIES cbr_client LINK_LIBRARIES)
     TARGET_LINK_LIBRARIES(test_cbr_client ${CBR_CLIENT_LIBRARIES} ${LIB_FLAGS})
     ADD_TEST(cbr_client test_cbr_client)
+
+    ADD_EXECUTABLE(test_perf_client test_perf_client.c ../bin/prog.c
+                                    ../bin/test_common.c ../bin/test_cert.c)
+    TARGET_INCLUDE_DIRECTORIES(test_perf_client PRIVATE
+                                ${PROJECT_BINARY_DIR}/bin ${EVENT_INCLUDE_DIR})
+    GET_TARGET_PROPERTY(PERF_CLIENT_LIBRARIES perf_client LINK_LIBRARIES)
+    TARGET_LINK_LIBRARIES(test_perf_client ${PERF_CLIENT_LIBRARIES}
+                                                                ${LIB_FLAGS})
+    ADD_TEST(perf_client test_perf_client)
 ENDIF()
 
 ADD_EXECUTABLE(test_stream test_stream.c ${ADDL_SOURCES})
