@@ -170,7 +170,7 @@ test_cubic_lazy_enable (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_I001, 0, 0);
 
     assert(t.send_ctl.sc_ci == &lsquic_cong_cubic_if);
     assert(!(t.send_ctl.sc_flags & SC_BW_SAMPLER_INIT));
@@ -252,7 +252,7 @@ test_bbr_keeps_required_sampler (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_BBR, 1, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR, 1, LSQVER_I001, 0, 0);
 
     assert(t.send_ctl.sc_flags & SC_KEEP_BW_SAMPLER);
     assert(t.send_ctl.sc_flags & SC_BW_SAMPLER_INIT);
@@ -285,7 +285,7 @@ test_drop_clears_inflight_packet_states (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out_1, *packet_out_2;
 
-    init_test(&t, LSQUIC_CC_CUBIC, 1, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_CUBIC, 1, LSQVER_I001, 0, 0);
 
     packet_out_1 = new_packet(&t, 1, 1000);
     packet_out_2 = new_packet(&t, 2, 1200);
@@ -313,7 +313,7 @@ test_reinit_after_drop_via_get_bw (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_CUBIC, 1, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_CUBIC, 1, LSQVER_I001, 0, 0);
 
     packet_out = new_packet(&t, 1, 1000);
     assert(0 == lsquic_send_ctl_sent_packet(&t.send_ctl, packet_out));
@@ -339,7 +339,7 @@ test_engine_setting_enables_sampler (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_CUBIC, 1, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_CUBIC, 1, LSQVER_I001, 0, 0);
 
     assert(t.send_ctl.sc_ci == &lsquic_cong_cubic_if);
     assert(t.send_ctl.sc_flags & SC_KEEP_BW_SAMPLER);
@@ -359,7 +359,7 @@ test_bbr3_initializes_sampler (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, 0);
 
     assert(t.send_ctl.sc_ci == &lsquic_cong_bbr3_if);
     assert(t.send_ctl.sc_cong_ctl == &t.send_ctl.sc_cc.bbr3);
@@ -379,7 +379,7 @@ test_bbr3_idle_restart_runs_before_pacing (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, 0);
 
     t.send_ctl.sc_cc.bbr3.bbr3_bw = 1000000;
     t.send_ctl.sc_cc.bbr3.bbr3_pacing_rate = 1;
@@ -413,7 +413,7 @@ test_bbr3_idle_restart_after_timer_drain (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, 0);
 
     t.send_ctl.sc_cc.bbr3.bbr3_bw = 1000000;
 
@@ -459,7 +459,7 @@ test_bbr3_no_idle_restart_on_busy_ack_drain (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, 0);
 
     t.send_ctl.sc_cc.bbr3.bbr3_bw = 1000000;
     t.send_ctl.sc_cc.bbr3.bbr3_pacing_rate = 1;
@@ -492,7 +492,7 @@ test_bbr3_lost_count_tracks_sampler (void)
     uint64_t lost_before;
     unsigned i;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, 0);
 
     for (i = 1; i <= 8; ++i)
     {
@@ -549,7 +549,7 @@ test_bbr3_idle_restart_notifies_exactly_once (void)
     struct lsquic_packet_out *packets[3], *sent;
     unsigned i;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, 0);
 
     counting_bbr3_if = lsquic_cong_bbr3_if;
     counting_bbr3_if.cci_restart_from_idle = counting_restart_from_idle;
@@ -1042,7 +1042,7 @@ test_bbr3_no_idle_restart_when_not_app_limited (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, 0);
 
     t.send_ctl.sc_cc.bbr3.bbr3_bw = 1000000;
     t.send_ctl.sc_cc.bbr3.bbr3_pacing_rate = 1;
@@ -1077,7 +1077,7 @@ test_bbr3_probe_rtt_marks_app_limited (int app_limited)
     struct cong_ctl_if test_if;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, 0);
     test_if = *t.send_ctl.sc_ci;
     t.send_ctl.sc_ci = &test_if;
 
@@ -1146,7 +1146,7 @@ test_bbr3_idle_restart_handles_already_scheduled_packet (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, 0);
 
     /* The application still has data outstanding, so queueing this packet is
      * not a restart from idle and the notification latch stays clear.
@@ -1179,7 +1179,7 @@ test_bbr3_loss_mode_engine_setting_and_runtime_toggle (void)
 {
     struct bw_lifecycle_test t;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, LSQUIC_BBR3_LOSS_HIGH);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, LSQUIC_BBR3_LOSS_HIGH);
 
     assert(t.send_ctl.sc_ci == &lsquic_cong_bbr3_if);
     assert(lsquic_send_ctl_get_bbr3_loss_mode(&t.send_ctl)
@@ -1213,7 +1213,7 @@ test_bbr3_medium_loss_engine_setting (void)
 {
     struct bw_lifecycle_test t;
 
-    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_043, 0, LSQUIC_BBR3_LOSS_MEDIUM);
+    init_test(&t, LSQUIC_CC_BBR3, 0, LSQVER_I001, 0, LSQUIC_BBR3_LOSS_MEDIUM);
 
     assert(t.send_ctl.sc_ci == &lsquic_cong_bbr3_if);
     assert(lsquic_send_ctl_get_bbr3_loss_mode(&t.send_ctl)
@@ -1231,7 +1231,7 @@ test_bbr3_loss_mode_rejects_non_bbr3 (void)
 {
     struct bw_lifecycle_test t;
 
-    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_I001, 0, 0);
 
     assert(t.send_ctl.sc_ci == &lsquic_cong_cubic_if);
     assert(-1 == lsquic_send_ctl_get_bbr3_loss_mode(&t.send_ctl));
@@ -1249,7 +1249,7 @@ test_cubic_runtime_enable (void)
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out;
 
-    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_I001, 0, 0);
 
     lsquic_send_ctl_set_bw_sampler(&t.send_ctl, 1);
     assert(t.send_ctl.sc_ci == &lsquic_cong_cubic_if);
@@ -2331,7 +2331,7 @@ test_bbr1_tlp_is_not_congestion (void)
     lsquic_time_t expiry;
     unsigned i;
 
-    init_test(&t, LSQUIC_CC_BBR, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR, 0, LSQVER_I001, 0, 0);
     t.send_ctl.sc_bw_sampler.bws_flags &= ~BWS_APP_LIMITED;
     for (i = 1; i <= 10; ++i)
     {
@@ -2519,21 +2519,21 @@ test_cc_algo_selection (void)
     struct bw_lifecycle_test t;
     const lsquic_time_t now = 3000000;
 
-    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_I001, 0, 0);
     assert(LSQUIC_CC_CUBIC == lsquic_send_ctl_get_cc_algo(&t.send_ctl));
     assert(t.send_ctl.sc_ci == &lsquic_cong_cubic_if);
     assert(0 == t.send_ctl.sc_ci->cci_bw_probe_fill_wanted(
                                               t.send_ctl.sc_cong_ctl, now));
     cleanup_test(&t);
 
-    init_test(&t, LSQUIC_CC_BBR, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR, 0, LSQVER_I001, 0, 0);
     assert(LSQUIC_CC_BBR == lsquic_send_ctl_get_cc_algo(&t.send_ctl));
     assert(t.send_ctl.sc_ci == &lsquic_cong_bbr_if);
     assert(0 == t.send_ctl.sc_ci->cci_bw_probe_fill_wanted(
                                               t.send_ctl.sc_cong_ctl, now));
     cleanup_test(&t);
 
-    init_test(&t, LSQUIC_CC_BBR_COPILOT, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR_COPILOT, 0, LSQVER_I001, 0, 0);
     assert(LSQUIC_CC_BBR_COPILOT
                         == lsquic_send_ctl_get_cc_algo(&t.send_ctl));
     assert(t.send_ctl.sc_ci == &lsquic_cong_bbr_copilot_if);
@@ -2564,7 +2564,7 @@ test_bbr_copilot_app_data_timestamp (void)
     struct lsquic_bbr *bbr;
     lsquic_time_t now;
 
-    init_test(&t, LSQUIC_CC_BBR_COPILOT, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR_COPILOT, 0, LSQVER_I001, 0, 0);
     bbr = &t.send_ctl.sc_cc.bbr;
     now = lsquic_time_now();
     assert(0 == bbr->bbr_last_app_data_sent);
@@ -2643,7 +2643,7 @@ test_bbr_copilot_probe_rtt_app_limited (void)
     struct lsquic_packet_out *packet_out;
     struct lsquic_bbr *bbr;
 
-    init_test(&t, LSQUIC_CC_BBR_COPILOT, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_BBR_COPILOT, 0, LSQVER_I001, 0, 0);
     bbr = &t.send_ctl.sc_cc.bbr;
     assert(t.send_ctl.sc_flags & SC_BW_SAMPLER_INIT);
 
@@ -3002,7 +3002,7 @@ test_cc_algo_family_switch (void)
 {
     struct bw_lifecycle_test t;
 
-    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_I001, 0, 0);
     assert(0 == lsquic_send_ctl_set_cc_algo(&t.send_ctl,
                                             LSQUIC_CC_BBR_COPILOT));
     assert(t.send_ctl.sc_ci == &lsquic_cong_bbr_copilot_if);
@@ -3030,7 +3030,7 @@ test_cc_algo_default (void)
 {
     struct bw_lifecycle_test t;
 
-    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_043, 0, 0);
+    init_test(&t, LSQUIC_CC_CUBIC, 0, LSQVER_I001, 0, 0);
     assert(0 == lsquic_send_ctl_set_cc_algo(&t.send_ctl,
                                             LSQUIC_CC_DEFAULT));
     assert(LSQUIC_DF_CC_ALGO
@@ -3314,6 +3314,7 @@ main (void)
             for (k = 0; k < 3; ++k)
                 test_bbr3_late_ack_cancels_restart(versions[i], flags[j], k);
     test_bbr3_idle_restart_cancelled_schedule(LSQVER_043, QUIC_FTBIT_STREAM);
+    test_bbr3_idle_restart_cancelled_schedule(LSQVER_I001, QUIC_FTBIT_STREAM);
     test_bbr3_idle_restart_cancelled_schedule(LSQVER_I001, QUIC_FTBIT_DATAGRAM);
     for (i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i)
         for (j = 0; j < 2; ++j)

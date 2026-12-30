@@ -18,7 +18,6 @@
 
 #include "lsquic_int_types.h"
 #include "lsquic_packet_common.h"
-#include "lsquic_packet_gquic.h"
 #include "lsquic_packet_out.h"
 #include "lsquic_conn_flow.h"
 #include "lsquic_sfcw.h"
@@ -36,6 +35,7 @@
 int
 main (void)
 {
+    enum { PACKET_CAPACITY = 64 };
     struct lsquic_engine_public enpub;
     struct packet_out_frec_iter pofi;
     lsquic_packet_out_t *packet_out;
@@ -45,7 +45,7 @@ main (void)
     memset(&enpub, 0, sizeof(enpub));
     memset(&streams, 0, sizeof(streams));
     lsquic_mm_init(&enpub.enp_mm);
-    packet_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL, GQUIC_MAX_PAYLOAD_SZ);
+    packet_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL, PACKET_CAPACITY);
 
     lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[0], QUIC_FRAME_STREAM,  7, 1);
     lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[1], QUIC_FRAME_STREAM,  8, 1);
@@ -91,6 +91,12 @@ main (void)
     assert(frec->fe_frame_type == QUIC_FRAME_STREAM);
 
     assert((void *) 0 == lsquic_pofi_next(&pofi));
+
+    for (unsigned i = 0; i < sizeof(streams) / sizeof(streams[0]); ++i)
+        if (i == 1)
+            assert(streams[i].n_unacked == 2u);
+        else
+            assert(streams[i].n_unacked == 1u);
 
     lsquic_packet_out_destroy(packet_out, &enpub, NULL);
     assert(!lsquic_malo_first(enpub.enp_mm.malo.frame_rec_arr));

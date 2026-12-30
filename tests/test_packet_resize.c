@@ -180,10 +180,13 @@ init_test_ctx (struct test_ctx *ctx, const struct test_spec *spec,
         ctx->stream_cursors[i].data_sz = s_data_sz[i];
     }
     lsquic_mm_init(&ctx->enpub.enp_mm);
+    LSCONN_INITIALIZE(&ctx->lconn);
+    ctx->lconn.cn_version = version;
+    if ((1 << version) & LSQUIC_IETF_VERSIONS)
+        ctx->lconn.cn_flags |= LSCONN_IETF;
     ctx->lconn.cn_flags |= LSCONN_HANDSHAKE_DONE;   /* For short packet headers */
     ctx->lconn.cn_pf = select_pf_by_ver(version);
     ctx->lconn.cn_esf_c = select_esf_common_by_ver(version);
-    LSCONN_INITIALIZE(&ctx->lconn);
     ctx->lconn.cn_cces_buf[0].cce_cid.len = sizeof(spec->lineno);
     memcpy(ctx->lconn.cn_cces_buf[0].cce_cid.idbuf, &spec->lineno, sizeof(spec->lineno));
 }

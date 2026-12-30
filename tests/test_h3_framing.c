@@ -65,8 +65,6 @@
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
-static const struct parse_funcs *g_pf = select_pf_by_ver(LSQVER_I001);
-
 struct test_ctl_settings
 {
     int     tcs_schedule_stream_packets_immediately;
@@ -152,8 +150,6 @@ lsquic_engine_add_conn_to_tickable (struct lsquic_engine_public *enpub,
 
 
 static unsigned n_closed;
-static enum stream_ctor_flags stream_ctor_flags =
-                                        SCF_CALL_ON_NEW|SCF_DI_AUTOSWITCH;
 
 struct test_ctx {
     lsquic_stream_t     *stream;
@@ -296,7 +292,7 @@ write_ack (struct lsquic_conn *conn, struct lsquic_packet_out *packet_out)
     /* We don't need to generate full-blown ACK, as logic in
      * lsquic_send_ctl_rollback() only looks at po_frame_types.
      */
-    packet_out->po_frame_types |= QUIC_FRAME_ACK;
+    packet_out->po_frame_types |= QUIC_FTBIT_ACK;
     s_ack_written = 1;
 }
 
@@ -377,14 +373,25 @@ static struct conn_stats s_conn_stats;
 
 static void
 init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
-                unsigned initial_stream_window, unsigned short packet_sz)
+                unsigned initial_stream_window, unsigned short packet_sz,
+                enum lsquic_version version, int server)
 {
+    unsigned flags = 0;
     int s;
     memset(tobjs, 0, sizeof(*tobjs));
     LSCONN_INITIALIZE(&tobjs->lconn);
-    tobjs->lconn.cn_pf = g_pf;
-    tobjs->lconn.cn_version = LSQVER_I001;
-    tobjs->lconn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
+    tobjs->lconn.cn_version = version;
+    tobjs->lconn.cn_pf = select_pf_by_ver(version);
+    tobjs->lconn.cn_esf_c = select_esf_common_by_ver(version);
+    tobjs->ctor_flags = SCF_CALL_ON_NEW | SCF_DI_AUTOSWITCH;
+    if (server)
+        tobjs->lconn.cn_flags |= LSCONN_SERVER;
+    if ((1 << version) & LSQUIC_IETF_VERSIONS)
+    {
+        tobjs->lconn.cn_flags |= LSCONN_IETF;
+        tobjs->ctor_flags |= SCF_IETF;
+        flags = SC_IETF;
+    }
     network_path.np_pack_size = packet_sz;
     tobjs->lconn.cn_if = &our_conn_if;
     lsquic_mm_init(&tobjs->eng_pub.enp_mm);
@@ -412,22 +419,22 @@ init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
                                          LSQUIC_DF_MAX_HEADER_SETS_CLIENT;
     tobjs->eng_pub.enp_hsi_if = &tobjs->hsi_if;
     lsquic_send_ctl_init(&tobjs->send_ctl, &tobjs->alset, &tobjs->eng_pub,
-        &tobjs->ver_neg, &tobjs->conn_pub, 0);
+                                    &tobjs->ver_neg, &tobjs->conn_pub, flags);
     tobjs->send_ctl.sc_cc.cubic.cu_cwnd = ~0UL;
     tobjs->send_ctl.sc_cong_ctl = &tobjs->send_ctl.sc_cc.cubic;
     tobjs->stream_if = &stream_if;
     tobjs->stream_if_ctx = &test_ctx;
-    tobjs->ctor_flags = stream_ctor_flags;
     s_abort_error.count = 0;
     s_abort_error.is_app = 0;
     s_abort_error.error_code = 0;
-    //if ((1 << tobjs->lconn.cn_version) & LSQUIC_IETF_VERSIONS)
+    if (tobjs->lconn.cn_flags & LSCONN_IETF)
     {
         lsquic_qeh_init(&tobjs->qeh, &tobjs->lconn);
         s = lsquic_qeh_settings(&tobjs->qeh, 0, 0, 0, 0);
         assert(0 == s);
         tobjs->conn_pub.u.ietf.qeh = &tobjs->qeh;
-        lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, 0, &tobjs->eng_pub, 0, 0);
+        lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, server,
+                                                        &tobjs->eng_pub, 0, 0);
         tobjs->conn_pub.u.ietf.qdh = &tobjs->qdh;
     }
 }
@@ -437,12 +444,14 @@ static void
 deinit_test_objs (struct test_objs *tobjs)
 {
     assert(!lsquic_malo_first(tobjs->eng_pub.enp_mm.malo.stream_frame));
-    lsquic_qdh_cleanup(&tobjs->qdh);
+    if (tobjs->lconn.cn_flags & LSCONN_IETF)
+    {
+        lsquic_qdh_cleanup(&tobjs->qdh);
+        lsquic_qeh_cleanup(&tobjs->qeh);
+    }
     lsquic_send_ctl_cleanup(&tobjs->send_ctl);
     lsquic_malo_destroy(tobjs->conn_pub.packet_out_malo);
     lsquic_mm_cleanup(&tobjs->eng_pub.enp_mm);
-    //if ((1 << tobjs->lconn.cn_version) & LSQUIC_IETF_VERSIONS)
-        lsquic_qeh_cleanup(&tobjs->qeh);
 }
 
 
@@ -544,8 +553,9 @@ use_test_hset_if_with_qpack (struct test_objs *tobjs,
     lsquic_qdh_cleanup(&tobjs->qdh);
     tobjs->eng_pub.enp_hsi_if = &test_hset_if;
     tobjs->eng_pub.enp_hsi_ctx = NULL;
-    lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, 0, &tobjs->eng_pub,
-                                dyn_table_size, max_risked_streams);
+    lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn,
+                        !!(tobjs->lconn.cn_flags & LSCONN_SERVER),
+                        &tobjs->eng_pub, dyn_table_size, max_risked_streams);
     tobjs->conn_pub.u.ietf.qdh = &tobjs->qdh;
 }
 
@@ -760,10 +770,10 @@ test_hq_framing (int sched_immed, int dispatch_once, unsigned wsize,
     init_test_ctl_settings(&g_ctl_settings);
     g_ctl_settings.tcs_schedule_stream_packets_immediately = sched_immed;
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, conn_limit ? conn_limit : buf_out_sz, buf_out_sz, packet_sz);
+    init_test_objs(&tobjs, conn_limit ? conn_limit : buf_out_sz,
+                                    buf_out_sz, packet_sz, LSQVER_I001, 0);
     tobjs.stream_if_ctx = &packet_stream_ctx;
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    tobjs.ctor_flags |= SCF_HTTP;
     if (sched_immed)
     {
         g_ctl_settings.tcs_can_send = n_packets;
@@ -856,8 +866,6 @@ test_hq_framing (int sched_immed, int dispatch_once, unsigned wsize,
     deinit_test_objs(&tobjs);
     free(buf_in);
     free(buf_out);
-
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -1015,7 +1023,6 @@ pwritev_on_write (lsquic_stream_t *stream, lsquic_stream_ctx_t *ctx)
 }
 
 
-
 static const struct lsquic_stream_if pwritev_stream_if = {
     .on_new_stream          = packetization_on_new_stream,
     .on_close               = packetization_on_close,
@@ -1037,7 +1044,6 @@ test_pwritev (enum lsquic_version version, int http, int sched_immed,
     const size_t buf_in_sz = MAX(n_packets * packet_sz, 0x1000),
                  buf_out_sz = (float) buf_in_sz * 1.1;
     const int ietf = (1 << version) & LSQUIC_IETF_VERSIONS;
-    const enum stream_ctor_flags ietf_flags = ietf ? SCF_IETF : 0;
 
     s_snapshot_state = 0;
     s_ack_written = 0;
@@ -1065,12 +1071,10 @@ test_pwritev (enum lsquic_version version, int http, int sched_immed,
     init_test_ctl_settings(&g_ctl_settings);
     g_ctl_settings.tcs_schedule_stream_packets_immediately = sched_immed;
 
-    stream_ctor_flags |= ietf_flags;
-    init_test_objs(&tobjs, buf_out_sz, buf_out_sz, packet_sz);
-    tobjs.lconn.cn_version = version;
-    tobjs.lconn.cn_esf_c = select_esf_common_by_ver(version);
+    init_test_objs(&tobjs, buf_out_sz, buf_out_sz, packet_sz, version, 0);
     tobjs.stream_if_ctx = &pwritev_stream_ctx;
-    tobjs.ctor_flags |= (http ? SCF_HTTP : 0)|ietf_flags;
+    if (http)
+        tobjs.ctor_flags |= SCF_HTTP;
     if (sched_immed)
     {
         g_ctl_settings.tcs_can_send = n_packets;
@@ -1087,7 +1091,10 @@ test_pwritev (enum lsquic_version version, int http, int sched_immed,
         tobjs.stream_if = &pwritev_stream_if;
     }
 
-    stream = new_stream(&tobjs, 0, buf_out_sz);
+    if (ietf)
+        stream = new_stream(&tobjs, 0, buf_out_sz);
+    else
+        stream = new_stream(&tobjs, 5, buf_out_sz);
 
     if (http)
     {
@@ -1097,8 +1104,8 @@ test_pwritev (enum lsquic_version version, int http, int sched_immed,
             assert(0 == s);
         }
         else
-            /* Here we fake it in order not to have to set up frame writer. */
-            stream->stream_flags |= STREAM_HEADERS_SENT;
+            /* Model headers already flushed on the gQUIC headers stream. */
+            stream->stream_flags |= STREAM_HEADERS_SENT | STREAM_HDRS_FLUSHED;
     }
 
     if (prologue_sz)
@@ -1130,9 +1137,23 @@ test_pwritev (enum lsquic_version version, int http, int sched_immed,
 
     assert(pwritev_stream_ctx.nw >= 0);
 
+    /* A zero-byte short write can leave an empty STREAM frame.  gQUIC
+     * requires FIN on such a frame.  Exercise the short-write case in
+     * lsquic_packet_out_turn_on_fin() before parsing it.
+     */
+    const int empty_legacy = !ietf && !prologue_sz && !pwritev_stream_ctx.nw
+                            && lsquic_send_ctl_n_scheduled(&tobjs.send_ctl);
+    if (empty_legacy)
+    {
+        assert(stream->tosend_off == 0);
+        assert(0 == lsquic_stream_shutdown(stream, 1));
+    }
+
     /* Verify written data: */
-    nw = read_from_scheduled_packets(&tobjs.send_ctl, 0, buf_out, buf_out_sz,
-                                     0, &fin, 1);
+    nw = read_from_scheduled_packets(&tobjs.send_ctl, stream->id,
+                                            buf_out, buf_out_sz, 0, &fin, 1);
+    if (empty_legacy)
+        assert(nw == 0 && fin);
     assert(nw <= buf_in_sz);
 
     if (ietf && http)
@@ -1200,8 +1221,6 @@ test_pwritev (enum lsquic_version version, int http, int sched_immed,
     deinit_test_objs(&tobjs);
     free(buf_in);
     free(buf_out);
-
-    stream_ctor_flags &= ~ietf_flags;
 }
 
 
@@ -1411,9 +1430,8 @@ test_multiple_header_blocks_need_dynamic_hq_frames (void)
     lsquic_send_ctl_set_max_bpq_count(10);
     g_ctl_settings.tcs_can_send = INT_MAX;
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x1000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&tobjs, 0x1000, 0x1000, 1252, LSQVER_I001, 0);
+    tobjs.ctor_flags |= SCF_HTTP;
 
     stream = new_stream(&tobjs, 0, 0x1000);
 
@@ -1436,7 +1454,6 @@ test_multiple_header_blocks_need_dynamic_hq_frames (void)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -1463,9 +1480,7 @@ test_final_headers_wait_for_encoder (void)
     struct lsquic_http_headers final_headers = { 1, &final, };
 
     init_test_ctl_settings(&g_ctl_settings);
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x1000, 1252);
-    tobjs.lconn.cn_flags |= LSCONN_SERVER;
+    init_test_objs(&tobjs, 0x1000, 0x1000, 1252, LSQVER_I001, 1);
     encoder = new_stream(&tobjs, 3, 0x1000);
     tobjs.ctor_flags |= SCF_HTTP;
     callbacks.on_write = headers_on_write;
@@ -1507,7 +1522,6 @@ test_final_headers_wait_for_encoder (void)
     lsquic_stream_destroy(stream);
     lsquic_stream_destroy(encoder);
     deinit_test_objs(&tobjs);
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -1545,10 +1559,9 @@ test_frame_header_split (unsigned n_packets, unsigned extra_sz,
     init_test_ctl_settings(&g_ctl_settings);
     g_ctl_settings.tcs_schedule_stream_packets_immediately = 1;
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, buf_out_sz, 1252);
+    init_test_objs(&tobjs, 0x1000, buf_out_sz, 1252, LSQVER_I001, 0);
     tobjs.stream_if_ctx = &packet_stream_ctx;
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    tobjs.ctor_flags |= SCF_HTTP;
 
     g_ctl_settings.tcs_can_send = n_packets;
     tobjs.stream_if = &packetization_inside_once_stream_if;
@@ -1627,8 +1640,6 @@ test_frame_header_split (unsigned n_packets, unsigned extra_sz,
     deinit_test_objs(&tobjs);
     free(buf_in);
     free(buf_out);
-
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -1665,10 +1676,9 @@ test_zero_size_frame (void)
     init_test_ctl_settings(&g_ctl_settings);
     g_ctl_settings.tcs_schedule_stream_packets_immediately = 1;
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, buf_out_sz, 1252);
+    init_test_objs(&tobjs, 0x1000, buf_out_sz, 1252, LSQVER_I001, 0);
     tobjs.stream_if_ctx = &packet_stream_ctx;
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    tobjs.ctor_flags |= SCF_HTTP;
 
     g_ctl_settings.tcs_can_send = 1;
     tobjs.stream_if = &packetization_inside_once_stream_if;
@@ -1740,8 +1750,6 @@ test_zero_size_frame (void)
     deinit_test_objs(&tobjs);
     free(buf_in);
     free(buf_out);
-
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -1815,8 +1823,7 @@ init_qpack_test_objs (struct test_objs *tobjs)
     struct lsquic_stream *decoder;
 
     init_test_ctl_settings(&g_ctl_settings);
-    init_test_objs(tobjs, 0x1000, 0x2000, 1252);
-    tobjs->ctor_flags |= SCF_IETF;
+    init_test_objs(tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
     use_test_hset_if_with_qpack(tobjs, 4096, 1);
     decoder = new_stream(tobjs, 2, 0x1000);
     tobjs->qdh.qdh_dec_sm_out = decoder;
@@ -2585,9 +2592,8 @@ test_coalesced_hsets_at_limit (unsigned limit)
 
     init_test_ctl_settings(&g_ctl_settings);
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
+    tobjs.ctor_flags |= SCF_HTTP;
     tobjs.eng_pub.enp_settings.es_max_header_sets = limit;
     use_test_hset_if(&tobjs);
 
@@ -2618,7 +2624,6 @@ test_coalesced_hsets_at_limit (unsigned limit)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -2637,9 +2642,8 @@ test_synchronous_hset_claims_continue (void)
 
     init_test_ctl_settings(&g_ctl_settings);
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
+    tobjs.ctor_flags |= SCF_HTTP;
     tobjs.eng_pub.enp_settings.es_max_header_sets = 1;
     tobjs.stream_if = &synchronous_hset_stream_if;
     use_test_hset_if(&tobjs);
@@ -2658,7 +2662,6 @@ test_synchronous_hset_claims_continue (void)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -2676,9 +2679,8 @@ test_last_frame_hset_is_readable (void)
 
     init_test_ctl_settings(&g_ctl_settings);
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
+    tobjs.ctor_flags |= SCF_HTTP;
     use_test_hset_if(&tobjs);
 
     stream = new_stream(&tobjs, 0, 0x1000);
@@ -2695,7 +2697,6 @@ test_last_frame_hset_is_readable (void)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -2728,9 +2729,8 @@ test_data_waits_for_hset_claim_layout (int split_before_data)
 
     init_test_ctl_settings(&g_ctl_settings);
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
+    tobjs.ctor_flags |= SCF_HTTP;
     tobjs.eng_pub.enp_settings.es_max_header_sets = 1;
     use_test_hset_if(&tobjs);
 
@@ -2783,7 +2783,6 @@ test_data_waits_for_hset_claim_layout (int split_before_data)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -2810,9 +2809,8 @@ test_reading_zero_size_data_frame (void)
 
     init_test_ctl_settings(&g_ctl_settings);
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
+    tobjs.ctor_flags |= SCF_HTTP;
 
     stream = new_stream(&tobjs, 0, 0x1000);
 
@@ -2846,8 +2844,6 @@ test_reading_zero_size_data_frame (void)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -2866,9 +2862,8 @@ test_reading_zero_size_data_frame_scenario2 (void)
 
     init_test_ctl_settings(&g_ctl_settings);
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
+    tobjs.ctor_flags |= SCF_HTTP;
 
     stream = new_stream(&tobjs, 0, 0x1000);
 
@@ -2897,8 +2892,6 @@ test_reading_zero_size_data_frame_scenario2 (void)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -2917,9 +2910,8 @@ test_reading_zero_size_data_frame_scenario3 (void)
 
     init_test_ctl_settings(&g_ctl_settings);
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
+    tobjs.ctor_flags |= SCF_HTTP;
 
     stream = new_stream(&tobjs, 0, 0x1000);
 
@@ -2957,8 +2949,6 @@ test_reading_zero_size_data_frame_scenario3 (void)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -2982,10 +2972,9 @@ expect_header_block_result (struct lsxpack_header *hdrs, unsigned count,
     init_test_ctl_settings(&g_ctl_settings);
     g_ctl_settings.tcs_schedule_stream_packets_immediately = 1;
 
-    stream_ctor_flags |= SCF_IETF;
 
-    init_test_objs(&sender, 0x1000, 0x2000, 1252);
-    sender.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&sender, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
+    sender.ctor_flags |= SCF_HTTP;
     send_stream = new_stream(&sender, 0, 0x1000);
     s = lsquic_stream_send_headers(send_stream, &headers, 0);
     assert(0 == s);
@@ -2995,9 +2984,8 @@ expect_header_block_result (struct lsxpack_header *hdrs, unsigned count,
                                                                     0, &fin, 0);
     assert(nw > 0);
 
-    init_test_objs(&receiver, 0x1000, 0x2000, 1252);
-    receiver.ctor_flags |= SCF_HTTP|SCF_IETF;
-    receiver.lconn.cn_flags |= LSCONN_SERVER;
+    init_test_objs(&receiver, 0x1000, 0x2000, 1252, LSQVER_I001, 1);
+    receiver.ctor_flags |= SCF_HTTP;
     use_test_hset_if(&receiver);
     recv_stream = new_stream(&receiver, 0, 0x1000);
 
@@ -3034,7 +3022,6 @@ expect_header_block_result (struct lsxpack_header *hdrs, unsigned count,
     lsquic_stream_destroy(send_stream);
     deinit_test_objs(&sender);
 
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -3140,10 +3127,8 @@ test_content_length_overrun_blocks_payload_delivery (void)
 
     init_test_ctl_settings(&g_ctl_settings);
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
-    tobjs.lconn.cn_flags |= LSCONN_SERVER;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 1);
+    tobjs.ctor_flags |= SCF_HTTP;
 
     stream = new_stream(&tobjs, 0, 0x1000);
 
@@ -3164,8 +3149,6 @@ test_content_length_overrun_blocks_payload_delivery (void)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -3181,10 +3164,8 @@ test_request_content_length_without_data (void)
 
     init_test_ctl_settings(&g_ctl_settings);
 
-    stream_ctor_flags |= SCF_IETF;
-    init_test_objs(&tobjs, 0x1000, 0x2000, 1252);
-    tobjs.ctor_flags |= SCF_HTTP|SCF_IETF;
-    tobjs.lconn.cn_flags |= LSCONN_SERVER;
+    init_test_objs(&tobjs, 0x1000, 0x2000, 1252, LSQVER_I001, 1);
+    tobjs.ctor_flags |= SCF_HTTP;
 
     stream = new_stream(&tobjs, 0, 0x1000);
 
@@ -3205,8 +3186,6 @@ test_request_content_length_without_data (void)
 
     lsquic_stream_destroy(stream);
     deinit_test_objs(&tobjs);
-
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 
@@ -3264,10 +3243,9 @@ test_header_processing_error_stays_message_error (void)
     init_test_ctl_settings(&g_ctl_settings);
     g_ctl_settings.tcs_schedule_stream_packets_immediately = 1;
 
-    stream_ctor_flags |= SCF_IETF;
 
-    init_test_objs(&sender, 0x1000, 0x2000, 1252);
-    sender.ctor_flags |= SCF_HTTP|SCF_IETF;
+    init_test_objs(&sender, 0x1000, 0x2000, 1252, LSQVER_I001, 0);
+    sender.ctor_flags |= SCF_HTTP;
     send_stream = new_stream(&sender, 0, 0x1000);
     s = lsquic_stream_send_headers(send_stream, &req_hdrs, 0);
     assert(0 == s);
@@ -3277,9 +3255,8 @@ test_header_processing_error_stays_message_error (void)
                                                                     0, &fin, 0);
     assert(nw > 0);
 
-    init_test_objs(&receiver, 0x1000, 0x2000, 1252);
-    receiver.ctor_flags |= SCF_HTTP|SCF_IETF;
-    receiver.lconn.cn_flags |= LSCONN_SERVER;
+    init_test_objs(&receiver, 0x1000, 0x2000, 1252, LSQVER_I001, 1);
+    receiver.ctor_flags |= SCF_HTTP;
     use_test_hset_if(&receiver);
     recv_stream = new_stream(&receiver, 0, 0x1000);
 
@@ -3299,7 +3276,6 @@ test_header_processing_error_stays_message_error (void)
     lsquic_stream_destroy(send_stream);
     deinit_test_objs(&sender);
 
-    stream_ctor_flags &= ~SCF_IETF;
 }
 
 

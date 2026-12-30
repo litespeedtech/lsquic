@@ -10,7 +10,7 @@
 
 #include "lsquic_int_types.h"
 #include "lsquic_packet_common.h"
-#include "lsquic_packet_gquic.h"
+#include "lsquic_packet_in.h"
 #include "lsquic_packet_out.h"
 #include "lsquic_parse.h"
 #include "lsquic_conn_flow.h"
@@ -26,8 +26,8 @@
 #include "lsquic_logger.h"
 
 
-//static const struct parse_funcs *const pf = select_pf_by_ver(LSQVER_043); // will not work on MSVC
-#define pf ((const struct parse_funcs *const)select_pf_by_ver(LSQVER_043))
+enum { PACKET_CAPACITY = 1350 };
+
 
 static struct {
     unsigned char   buf[0x1000];
@@ -97,6 +97,7 @@ lsquic_stream_acked (lsquic_stream_t *stream, enum quic_frame_type frame_type)
 static void
 elide_single_stream_frame (void)
 {
+    const struct parse_funcs *const pf = select_pf_by_ver(LSQVER_I001);
     struct packet_out_frec_iter pofi;
     struct lsquic_engine_public enpub;
     lsquic_stream_t streams[1];
@@ -106,7 +107,8 @@ elide_single_stream_frame (void)
     memset(streams, 0, sizeof(streams));
     memset(&enpub, 0, sizeof(enpub));
     lsquic_mm_init(&enpub.enp_mm);
-    packet_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL, GQUIC_MAX_PAYLOAD_SZ);
+    packet_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL,
+                                                            PACKET_CAPACITY);
 
     setup_stream_contents(123, "Dude, where is my car?");
     len = pf->pf_gen_stream_frame(packet_out->po_data + packet_out->po_data_sz,
@@ -116,6 +118,7 @@ elide_single_stream_frame (void)
             lsquic_stream_tosend_sz(&streams[0]),
             (gsf_read_f) lsquic_stream_tosend_read,
             &streams[0]);
+    assert(len > 0);
     packet_out->po_data_sz += len;
     packet_out->po_frame_types |= (1 << QUIC_FRAME_STREAM);
     lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[0],
@@ -143,19 +146,22 @@ elide_single_stream_frame (void)
 static void
 shrink_packet_post_elision (void)
 {
+    const struct parse_funcs *const pf = select_pf_by_ver(LSQVER_I001);
     struct packet_out_frec_iter pofi;
     struct lsquic_engine_public enpub;
     lsquic_stream_t streams[2];
     lsquic_packet_out_t *packet_out;
     const struct frame_rec *frec;
     int len, off = 0;
+    struct stream_frame frame;
     unsigned char stream2_data[0x1000];
 
     memset(stream2_data, '2', sizeof(stream2_data));
     memset(streams, 0, sizeof(streams));
     memset(&enpub, 0, sizeof(enpub));
     lsquic_mm_init(&enpub.enp_mm);
-    packet_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL, GQUIC_MAX_PAYLOAD_SZ);
+    packet_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL,
+                                                            PACKET_CAPACITY);
 
     setup_stream_contents(123, "Dude, where is my car?");
     len = pf->pf_gen_stream_frame(packet_out->po_data + packet_out->po_data_sz,
@@ -165,10 +171,14 @@ shrink_packet_post_elision (void)
             lsquic_stream_tosend_sz(&streams[0]),
             (gsf_read_f) lsquic_stream_tosend_read,
             &streams[0]);
+    assert(len > 0);
     packet_out->po_data_sz += len;
     packet_out->po_frame_types |= (1 << QUIC_FRAME_STREAM);
     lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[0],
                                                 QUIC_FRAME_STREAM, off, len);
+
+    off = packet_out->po_data_sz;
+    streams[1].id = 4;
 
     /* We want to fill the packet just right so that PO_STREAM_END gets set */
     const int exp = lsquic_packet_out_avail(packet_out);
@@ -180,6 +190,7 @@ shrink_packet_post_elision (void)
             lsquic_stream_tosend_sz(&streams[1]),
             (gsf_read_f) lsquic_stream_tosend_read,
             &streams[1]);
+    assert(len > 0);
     assert(len == exp);
     packet_out->po_data_sz += len;
     packet_out->po_frame_types |= (1 << QUIC_FRAME_STREAM);
@@ -201,6 +212,17 @@ shrink_packet_post_elision (void)
     frec = lsquic_pofi_first(&pofi, packet_out);
     assert(frec->fe_stream == &streams[1]);
     assert(packet_out->po_data_sz == exp);
+    assert(frec->fe_off == 0 && frec->fe_len == exp);
+    assert(packet_out->po_flags & PO_STREAM_END);
+    assert(streams[1].n_unacked == 1);
+    assert(!lsquic_pofi_next(&pofi));
+    assert(pf->pf_parse_stream_frame(packet_out->po_data, exp, &frame) == exp);
+    assert(frame.stream_id == streams[1].id);
+    assert(frame.data_frame.df_offset == 0);
+    assert(frame.data_frame.df_size == exp - 2);
+    assert(!memcmp(frame.data_frame.df_data, stream2_data, exp - 2));
+    lsquic_packet_out_ack_streams(packet_out);
+    assert(streams[1].n_unacked == 0);
 
     lsquic_packet_out_destroy(packet_out, &enpub, NULL);
     lsquic_mm_cleanup(&enpub.enp_mm);
@@ -223,12 +245,14 @@ shrink_packet_post_elision (void)
 static void
 elide_three_stream_frames (int chop_regen)
 {
+    const struct parse_funcs *const pf = select_pf_by_ver(LSQVER_I001);
     struct packet_out_frec_iter pofi;
     struct lsquic_engine_public enpub;
     lsquic_stream_t streams[5];
     lsquic_packet_out_t *packet_out, *ref_out;
     struct frame_rec *frec;
-    unsigned short b_off, d_off;
+    unsigned short b_off, rst_off, d_off, chopped;
+    enum quic_ft_bit expected_types = QUIC_FTBIT_STREAM | QUIC_FTBIT_RST_STREAM;
     int len;
 
     memset(streams, 0, sizeof(streams));
@@ -239,7 +263,8 @@ elide_three_stream_frames (int chop_regen)
      * compare payload and sizes:
      */
     {
-        ref_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL, GQUIC_MAX_PAYLOAD_SZ);
+        ref_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL,
+                                                            PACKET_CAPACITY);
         /* This is fake data for regeneration */
         strcpy((char *) ref_out->po_data, "REGEN");
         lsquic_packet_out_add_frame(ref_out, &enpub.enp_mm, 0,
@@ -255,10 +280,13 @@ elide_three_stream_frames (int chop_regen)
                 lsquic_stream_tosend_sz(&streams[0]),
                 (gsf_read_f) lsquic_stream_tosend_read,
                 &streams[0]);
+        assert(len > 0);
         b_off = ref_out->po_data_sz;
         ref_out->po_data_sz += len;
+        rst_off = ref_out->po_data_sz;
         len = pf->pf_gen_rst_frame(ref_out->po_data + ref_out->po_data_sz,
                 lsquic_packet_out_avail(ref_out), 'A', 133, 0);
+        assert(len > 0);
         ref_out->po_data_sz += len;
         /* STREAM D */
         setup_stream_contents(123, "DDDDDDDDDD");
@@ -270,6 +298,7 @@ elide_three_stream_frames (int chop_regen)
                 lsquic_stream_tosend_sz(&streams[0]),
                 (gsf_read_f) lsquic_stream_tosend_read,
                 &streams[0]);
+        assert(len > 0);
         d_off = ref_out->po_data_sz;
         ref_out->po_data_sz += len;
     }
@@ -278,7 +307,8 @@ elide_three_stream_frames (int chop_regen)
      * stream objects to the packet.
      */
     {
-        packet_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL, GQUIC_MAX_PAYLOAD_SZ);
+        packet_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL,
+                                                            PACKET_CAPACITY);
         /* This is fake data for regeneration */
         strcpy((char *) packet_out->po_data, "REGEN");
         lsquic_packet_out_add_frame(packet_out, &enpub.enp_mm, 0,
@@ -294,6 +324,7 @@ elide_three_stream_frames (int chop_regen)
                 lsquic_stream_tosend_sz(&streams[0]),
                 (gsf_read_f) lsquic_stream_tosend_read,
                 &streams[0]);
+        assert(len > 0);
         lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[0],
                                     QUIC_FRAME_STREAM, packet_out->po_data_sz, len);
         packet_out->po_data_sz += len;
@@ -307,6 +338,7 @@ elide_three_stream_frames (int chop_regen)
                 lsquic_stream_tosend_sz(&streams[1]),
                 (gsf_read_f) lsquic_stream_tosend_read,
                 &streams[1]);
+        assert(len > 0);
         lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[1],
                                     QUIC_FRAME_STREAM, packet_out->po_data_sz, len);
         packet_out->po_data_sz += len;
@@ -320,12 +352,14 @@ elide_three_stream_frames (int chop_regen)
                 lsquic_stream_tosend_sz(&streams[2]),
                 (gsf_read_f) lsquic_stream_tosend_read,
                 &streams[2]);
+        assert(len > 0);
         lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[2],
                                     QUIC_FRAME_STREAM, packet_out->po_data_sz, len);
         packet_out->po_data_sz += len;
         /* Reset A */
         len = pf->pf_gen_rst_frame(packet_out->po_data + packet_out->po_data_sz,
                 lsquic_packet_out_avail(packet_out), 'A', 133, 0);
+        assert(len > 0);
         lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[0],
                                      QUIC_FRAME_RST_STREAM, packet_out->po_data_sz, len);
         packet_out->po_data_sz += len;
@@ -339,6 +373,7 @@ elide_three_stream_frames (int chop_regen)
                 lsquic_stream_tosend_sz(&streams[3]),
                 (gsf_read_f) lsquic_stream_tosend_read,
                 &streams[3]);
+        assert(len > 0);
         lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[3],
                                 QUIC_FRAME_STREAM, packet_out->po_data_sz, len);
         packet_out->po_data_sz += len;
@@ -352,10 +387,11 @@ elide_three_stream_frames (int chop_regen)
                 lsquic_stream_tosend_sz(&streams[4]),
                 (gsf_read_f) lsquic_stream_tosend_read,
                 &streams[4]);
+        assert(len > 0);
         lsquic_packet_out_add_stream(packet_out, &enpub.enp_mm, &streams[4],
                                 QUIC_FRAME_STREAM, packet_out->po_data_sz, len);
         packet_out->po_data_sz += len;
-        packet_out->po_frame_types = (1 << QUIC_FRAME_STREAM) | (1 << QUIC_FRAME_RST_STREAM);
+        packet_out->po_frame_types = expected_types | QUIC_FTBIT_ACK;
     }
 
     /* Reset streams A, C, and E: */
@@ -364,15 +400,21 @@ elide_three_stream_frames (int chop_regen)
     streams[4].stream_flags |= STREAM_RST_SENT;
 
     if (chop_regen)
+    {
+        chopped = ref_out->po_regen_sz;
         lsquic_packet_out_chop_regen(packet_out);
+    }
+    else
+    {
+        chopped = 0;
+        expected_types |= QUIC_FTBIT_ACK;
+    }
     lsquic_packet_out_elide_reset_stream_frames(packet_out, UINT64_MAX);
 
-    assert(ref_out->po_data_sz == packet_out->po_data_sz + (chop_regen ? 5 : 0));
-    assert(ref_out->po_regen_sz == packet_out->po_regen_sz + (chop_regen ? 5 : 0));
-    if (chop_regen)
-        assert(0 == memcmp(ref_out->po_data + 5, packet_out->po_data, packet_out->po_data_sz));
-    else
-        assert(0 == memcmp(ref_out->po_data, packet_out->po_data, packet_out->po_data_sz));
+    assert(ref_out->po_data_sz == packet_out->po_data_sz + chopped);
+    assert(ref_out->po_regen_sz == packet_out->po_regen_sz + chopped);
+    assert(0 == memcmp(ref_out->po_data + chopped, packet_out->po_data,
+                                                    packet_out->po_data_sz));
 
     assert(1 == streams[0].n_unacked);  /* Still has RST outstanding */
     assert(1 == streams[1].n_unacked);
@@ -380,26 +422,34 @@ elide_three_stream_frames (int chop_regen)
     assert(1 == streams[3].n_unacked);
     assert(0 == streams[4].n_unacked);
 
-    assert(packet_out->po_frame_types == ((1 << QUIC_FRAME_STREAM) | (1 << QUIC_FRAME_RST_STREAM)));
+    assert(packet_out->po_frame_types == expected_types);
 
     frec = lsquic_pofi_first(&pofi, packet_out);
     if (!chop_regen)
+    {
+        assert(frec->fe_frame_type == QUIC_FRAME_ACK);
+        assert(frec->fe_off == 0 && frec->fe_len == packet_out->po_regen_sz);
         frec = lsquic_pofi_next(&pofi);
+    }
     assert(frec->fe_stream == &streams[1]);
     assert(frec->fe_frame_type == QUIC_FRAME_STREAM);
-    assert(frec->fe_off == b_off - (chop_regen ? 5 : 0));
+    assert(frec->fe_off == b_off - chopped);
 
     frec = lsquic_pofi_next(&pofi);
     assert(frec->fe_stream == &streams[0]);
     assert(frec->fe_frame_type == QUIC_FRAME_RST_STREAM);
+    assert(frec->fe_off == rst_off - chopped);
 
     frec = lsquic_pofi_next(&pofi);
     assert(frec->fe_stream == &streams[3]);
     assert(frec->fe_frame_type == QUIC_FRAME_STREAM);
-    assert(frec->fe_off == d_off - (chop_regen ? 5 : 0));
+    assert(frec->fe_off == d_off - chopped);
 
     frec = lsquic_pofi_next(&pofi);
     assert(!frec);
+    lsquic_packet_out_ack_streams(packet_out);
+    assert(!streams[0].n_unacked && !streams[1].n_unacked);
+    assert(!streams[3].n_unacked);
 
     lsquic_packet_out_destroy(packet_out, &enpub, NULL);
     lsquic_packet_out_destroy(ref_out, &enpub, NULL);
@@ -410,7 +460,6 @@ elide_three_stream_frames (int chop_regen)
 int
 main (void)
 {
-    /* TODO-ENDIAN: test with every PF */
     elide_single_stream_frame();
     shrink_packet_post_elision();
     elide_three_stream_frames(0);
