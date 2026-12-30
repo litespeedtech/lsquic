@@ -113,35 +113,22 @@ typedef   signed int       S32;
 typedef unsigned long long U64;
 #endif
 
-#if defined(__GNUC__)  && !defined(XXH_USE_UNALIGNED_ACCESS)
-#  define _PACKED __attribute__ ((packed))
-#else
-#  define _PACKED
-#endif
-
-#if !defined(XXH_USE_UNALIGNED_ACCESS) && !defined(__GNUC__)
-#  ifdef __IBMC__
-#    pragma pack(1)
-#  else
-#    pragma pack(push, 1)
-#  endif
-#endif
-
-typedef struct _U32_S
+FORCE_INLINE U32 XXH_read32_unaligned(const void *ptr)
 {
     U32 v;
-} _PACKED U32_S;
-typedef struct _U64_S
+    memcpy(&v, ptr, sizeof(v));
+    return v;
+}
+
+FORCE_INLINE U64 XXH_read64_unaligned(const void *ptr)
 {
     U64 v;
-} _PACKED U64_S;
+    memcpy(&v, ptr, sizeof(v));
+    return v;
+}
 
-#if !defined(XXH_USE_UNALIGNED_ACCESS) && !defined(__GNUC__)
-#  pragma pack(pop)
-#endif
-
-#define A32(x) (((U32_S *)(x))->v)
-#define A64(x) (((U64_S *)(x))->v)
+#define A32(x) XXH_read32_unaligned(x)
+#define A64(x) XXH_read64_unaligned(x)
 
 
 //***************************************
