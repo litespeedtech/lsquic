@@ -11135,7 +11135,7 @@ switch_wt_uni_stream_if (struct ietf_full_conn *conn,
     old_ctx = stream->st_ctx;
     old_onnew_arg = stream->sm_onnew_arg;
     lsquic_stream_set_stream_if(stream, lsquic_wt_uni_stream_if(), conn);
-    if (!stream->st_ctx)
+    if (!lsquic_stream_get_attachment(stream))
     {
         stream->stream_if = old_if;
         stream->st_ctx = old_ctx;

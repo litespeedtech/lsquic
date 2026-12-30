@@ -302,7 +302,6 @@ static void
 test_stream_helpers (void)
 {
     struct lsquic_stream stream;
-    struct lsquic_wt_session *sess;
 
     memset(&stream, 0, sizeof(stream));
 
@@ -322,24 +321,11 @@ test_stream_helpers (void)
     assert(lsquic_wt_stream_dir(&stream) == LSQWT_UNI);
     assert(lsquic_wt_stream_initiator(&stream) == LSQWT_SERVER);
 
-    sess = (struct lsquic_wt_session *) (uintptr_t) 0x1234;
-    stream.sm_attachment = sess;
-    assert(lsquic_wt_session_from_stream(&stream) == sess);
+    assert(lsquic_wt_session_from_stream(&stream) == NULL);
     assert(lsquic_wt_session_from_stream(NULL) == NULL);
 
     assert(lsquic_wt_stream_dir(NULL) == LSQWT_BIDI);
     assert(lsquic_wt_stream_initiator(NULL) == LSQWT_CLIENT);
-}
-
-static void
-test_invalid_public_api (void)
-{
-    struct lsquic_stream stream;
-
-    memset(&stream, 0, sizeof(stream));
-
-    assert(lsquic_wt_stream_get_ctx(NULL) == NULL);
-    assert(lsquic_wt_stream_get_ctx(&stream) == NULL);
 }
 
 
@@ -1074,7 +1060,6 @@ main (void)
     test_error_code_mapping();
     test_peer_query_helpers();
     test_stream_helpers();
-    test_invalid_public_api();
     test_incoming_session_id_validation();
     test_dgq_policies();
     test_close_capsule_and_close_state();

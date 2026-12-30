@@ -1717,6 +1717,21 @@ correspond to requests.  In client mode, a new stream is created by
     If connection is going away, :func:`on_new_stream()` is called with the
     stream parameter set to NULL.
 
+Stream Context
+--------------
+
+.. function:: lsquic_stream_ctx_t *lsquic_stream_get_ctx (const lsquic_stream_t *s)
+
+    Return the current application context for the stream.  On a WebTransport
+    data stream the initial value comes from ``wti_on_uni_stream()`` or
+    ``wti_on_bidi_stream()``.  The application may return ``NULL``.
+
+.. function:: void lsquic_stream_set_ctx (lsquic_stream_t *stream, lsquic_stream_ctx_t *ctx)
+
+    Set the context passed to subsequent stream callbacks.  Pass ``NULL``
+    to clear it.  The application owns the old and new contexts.  Changing
+    the pointer preserves the stream's WebTransport session and state.
+
 Stream Events
 -------------
 

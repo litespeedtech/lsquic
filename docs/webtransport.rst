@@ -308,13 +308,17 @@ Open outgoing WT streams using:
 - ``lsquic_wt_open_uni()``
 - ``lsquic_wt_open_bidi()``
 
-Incoming peer-initiated streams are delivered using:
+For both incoming and outgoing WT data streams, LSQUIC calls one of
+these callbacks when it creates the stream.
 
 - ``wti_on_uni_stream()``
 - ``wti_on_bidi_stream()``
 
-These callbacks should allocate and return the usual ``lsquic_stream_ctx_t``
-for the new WT data stream.
+Return the application's stream context or ``NULL``.  After the callback
+returns, use ``lsquic_stream_get_ctx()`` to retrieve the pointer and
+``lsquic_stream_set_ctx()`` to replace or clear it.  Subsequent stream
+callbacks receive the current value.  The application owns the context
+and is responsible for freeing any memory it allocates.
 
 After that, ordinary stream callbacks apply:
 
@@ -340,7 +344,6 @@ or reset can no longer be changed.
 WT stream metadata helpers are available when the application needs them:
 
 - ``lsquic_wt_session_from_stream()``
-- ``lsquic_wt_stream_get_ctx()``
 - ``lsquic_wt_stream_dir()``
 - ``lsquic_wt_stream_initiator()``
 - ``lsquic_stream_is_webtransport_session()``

@@ -1037,7 +1037,7 @@ open_stream_and_queue (struct devious_baton_session *sess,
     LSQ_INFO("%s opened %s stream %"PRIu64" for baton %u", db_role(sess),
             db_dir(dir), (uint64_t) lsquic_stream_id(stream), baton);
 
-    st = (struct devious_baton_stream *) lsquic_wt_stream_get_ctx(stream);
+    st = (struct devious_baton_stream *) lsquic_stream_get_ctx(stream);
     if (!st)
         return -1;
 

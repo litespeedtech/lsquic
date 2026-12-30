@@ -737,6 +737,24 @@ their own, minimalistic, code to handle streams.
 Data Structures
 ===============
 
+WebTransport stream state
+-------------------------
+
+On WebTransport streams, ``st_ctx`` holds the application pointer.
+WebTransport keeps its private ``wt_stream_ctx`` in ``sm_attachment``.
+The session is available during stream creation.  Data callbacks are
+enabled once the application returns its context, which may be ``NULL``.
+Connection callbacks check the attached session, the data stream
+interface and this readiness flag before dispatching an event.  This keeps
+ordinary HTTP/3 requests and the CONNECT stream out of that path.
+
+The session owns the CONNECT attachment.  An incoming unidirectional
+stream uses its attachment to parse the session ID, then reuses the
+same allocation for data.  If the stream closes before it joins a
+session, the reader frees the attachment.  A bound data stream keeps
+its attachment until destruction so that closing the stream and
+releasing its session reference can happen at different times.
+
 stream_hq_frame
 ---------------
 

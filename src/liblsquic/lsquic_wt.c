@@ -50,17 +50,6 @@ struct wt_onnew_ctx
     int                        is_dynamic;
 };
 
-struct wt_stream_ctx
-{
-    struct lsquic_wt_session  *sess;
-    lsquic_stream_ctx_t       *app_ctx;
-    uint32_t                (*ss_code) (struct lsquic_stream *,
-                                                    lsquic_stream_ctx_t *);
-    unsigned char              prefix[16];
-    size_t                     prefix_len;
-    size_t                     prefix_off;
-};
-
 struct wt_uni_read_ctx
 {
     struct varint_read_state   state;
@@ -68,6 +57,26 @@ struct wt_uni_read_ctx
     int                        done;
     int                        malformed;
 };
+
+/* sm_attachment holds WT state.  The stream context belongs to the app.
+ * A pending uni reader reuses its allocation when it becomes a data stream.
+ * The CONNECT stream's state is embedded in its session.
+ */
+struct wt_stream_ctx
+{
+    struct lsquic_wt_session  *sess;
+    union {
+        const struct lsquic_stream_if *orig_if;
+        struct wt_uni_read_ctx         uni;
+        struct {
+            unsigned char      prefix[16];
+            unsigned char      prefix_len;
+            unsigned char      prefix_off;
+            signed char        ready;
+        }                              data;
+    }                          u;
+};
+
 
 struct wt_dgq_elem
 {
@@ -112,14 +121,6 @@ enum wt_capsule_type
     WT_CAPSULE_CLOSE_SESSION          = 0x2843ULL,
 };
 
-struct lsquic_wt_session;
-
-struct wt_control_ctx
-{
-    const struct lsquic_stream_if    *wtcc_orig_if;
-    lsquic_stream_ctx_t              *wtcc_orig_ctx;
-};
-
 
 struct wt_headers_copy
 {
@@ -146,7 +147,7 @@ struct lsquic_wt_session
     char                              *wts_origin;
     char                              *wts_protocol;
     struct lsquic_stream_if            wts_control_if;
-    struct wt_control_ctx              wts_control_ctx;
+    struct wt_stream_ctx               wts_control_ctx;
     struct lsquic_stream_if            wts_data_if;
     struct wt_onnew_ctx                wts_onnew_ctx;
     struct wt_dgq_head                 wts_dgq;
@@ -726,7 +727,7 @@ wt_dgq_drop_all (struct lsquic_wt_session *sess);
 
 static void
 wt_stream_bind_session (struct lsquic_wt_session *sess,
-                                                struct lsquic_stream *stream);
+                    struct lsquic_stream *stream, struct wt_stream_ctx *wctx);
 
 static void
 wt_stream_unbind_session (struct lsquic_stream *stream);
@@ -862,7 +863,7 @@ lsquic_wt_test_set_fail_stream_ctx_alloc (unsigned count)
 
 
 static struct wt_stream_ctx *
-wt_test_calloc (size_t size)
+wt_stream_ctx_alloc (void)
 {
 #if LSQUIC_TEST
     if (s_wt_test_fail_stream_ctx_alloc > 0)
@@ -871,22 +872,7 @@ wt_test_calloc (size_t size)
         return NULL;
     }
 #endif
-    return calloc(1, size);
-}
-
-
-static struct wt_stream_ctx *
-wt_stream_ctx_alloc (void)
-{
-    return (struct wt_stream_ctx *) wt_test_calloc(sizeof(struct wt_stream_ctx));
-}
-
-
-static struct wt_uni_read_ctx *
-wt_uni_read_ctx_alloc (void)
-{
-    return (struct wt_uni_read_ctx *) wt_test_calloc(
-                                        sizeof(struct wt_uni_read_ctx));
+    return calloc(1, sizeof(struct wt_stream_ctx));
 }
 
 
@@ -1414,11 +1400,10 @@ lsquic_wt_test_control_reset_close (unsigned *called, int *is_closing,
     wt_if.wti_on_session_close = wt_test_on_session_close;
     sess.wts_if = &wt_if;
     sess.wts_sess_ctx = (lsquic_wt_session_ctx_t *) &result;
-    sess.wts_n_streams = 1;
     sess.wts_conn = &conn;
     sess.wts_conn_pub = &conn_pub;
     conn_pub.lconn = &conn;
-    stream.sm_attachment = &sess;
+    wt_stream_bind_session(&sess, &stream, &sess.wts_control_ctx);
     stream.conn_pub = &conn_pub;
     stream.id = 0;
 
@@ -1471,7 +1456,7 @@ lsquic_wt_test_http_dg_read (int with_session, int is_control_stream,
 
     if (with_session)
     {
-        stream.sm_attachment = &sess;
+        wt_stream_bind_session(&sess, &stream, &sess.wts_control_ctx);
         sess.wts_control_stream = is_control_stream ? &stream : &control_stream;
     }
 
@@ -1515,7 +1500,7 @@ lsquic_wt_test_http_dg_read_bytes (const unsigned char *buf, size_t len,
 
     if (flags & 1)
     {
-        stream.sm_attachment = &sess;
+        wt_stream_bind_session(&sess, &stream, &sess.wts_control_ctx);
         sess.wts_control_stream = flags & 2 ? &stream : &control_stream;
     }
 
@@ -1554,12 +1539,11 @@ lsquic_wt_test_close_capsule_payload (const unsigned char *payload,
     conn_pub.lconn = &conn;
     stream.id = 0;
     stream.conn_pub = &conn_pub;
-    stream.sm_attachment = &sess;
+    wt_stream_bind_session(&sess, &stream, &sess.wts_control_ctx);
     stream.stream_flags = STREAM_U_READ_DONE | STREAM_U_WRITE_DONE;
     sess.wts_conn = &conn;
     sess.wts_conn_pub = &conn_pub;
     sess.wts_control_stream = &stream;
-    sess.wts_n_streams = 1;
     sess.wts_stream_id = 4;
     if (flags & 1)
         sess.wts_flags |= WTSF_CLOSE_RCVD;
@@ -1753,7 +1737,7 @@ lsquic_wt_test_pending_datagram_replay (unsigned *called_before,
     sess.wts_dgq_max_bytes = LSQUIC_WTAP_MAX_DATAGRAM_QUEUE_BYTES_DEFAULT;
     sess.wts_flags |= WTSF_ACCEPT_PENDING;
     stream.conn_pub = &conn_pub;
-    stream.sm_attachment = &sess;
+    wt_stream_bind_session(&sess, &stream, &sess.wts_control_ctx);
 
     lsquic_wt_on_http_dg_read(&stream, NULL, dg, sizeof(dg));
     if (called_before)
@@ -1812,6 +1796,7 @@ lsquic_wt_test_destroy_while_closing (int is_control_stream, unsigned *called,
                                       int *removed)
 {
     struct lsquic_wt_session *sess;
+    struct wt_stream_ctx *wctx;
     struct wt_test_close_result result;
     struct lsquic_webtransport_if wt_if;
     struct lsquic_conn_public conn_pub;
@@ -1832,13 +1817,24 @@ lsquic_wt_test_destroy_while_closing (int is_control_stream, unsigned *called,
     sess->wts_sess_ctx = (lsquic_wt_session_ctx_t *) &result;
     sess->wts_conn_pub = &conn_pub;
     sess->wts_stream_id = 4;
-    sess->wts_n_streams = 1;
     sess->wts_flags = WTSF_CLOSING | WTSF_OPENED;
     stream.id = is_control_stream ? 4 : 8;
-    stream.sm_attachment = sess;
     stream.conn_pub = &conn_pub;
     if (is_control_stream)
+    {
         sess->wts_control_stream = &stream;
+        wctx = &sess->wts_control_ctx;
+    }
+    else
+    {
+        wctx = wt_stream_ctx_alloc();
+        if (!wctx)
+        {
+            free(sess);
+            return -1;
+        }
+    }
+    wt_stream_bind_session(sess, &stream, wctx);
     TAILQ_INSERT_TAIL(&conn_pub.wt_sessions, sess, wts_next);
 
     wt_on_stream_destroy(&stream);
@@ -2305,7 +2301,7 @@ lsquic_wt_test_http_dg_write_path (unsigned flags, const unsigned char *buf,
     sess.wts_stream_id = 4;
     sess.wts_dgq_max_count = UINT_MAX;
     sess.wts_dgq_max_bytes = SIZE_MAX;
-    wt_stream_bind_session(&sess, &stream);
+    wt_stream_bind_session(&sess, &stream, &sess.wts_control_ctx);
 
     mode = (flags & WT_TEST_HTTP_DG_WRITE_DATAGRAM_MODE)
             ? LSQUIC_HTTP_DG_SEND_DATAGRAM
@@ -2423,7 +2419,8 @@ lsquic_wt_test_control_stream_ops_rejected (unsigned *mask)
     memset(&sess, 0, sizeof(sess));
     memset(&stream, 0, sizeof(stream));
     sess.wts_control_stream = &stream;
-    wt_stream_bind_session(&sess, &stream);
+    wt_stream_bind_session(&sess, &stream, &sess.wts_control_ctx);
+    assert(lsquic_wt_session_from_stream(&stream) == &sess);
     bits = 0;
 
     errno = 0;
@@ -2469,15 +2466,25 @@ lsquic_stream_get_webtransport_session_stream_id (
 static struct lsquic_wt_session *
 wt_stream_get_session (const struct lsquic_stream *stream)
 {
-    return lsquic_stream_get_attachment(stream);
+    const struct wt_stream_ctx *wctx = lsquic_stream_get_attachment(stream);
+
+    return wctx ? wctx->sess : NULL;
 }
 
 
-static void
-wt_stream_set_session (struct lsquic_stream *stream,
-                                            struct lsquic_wt_session *session)
+static struct wt_stream_ctx *
+wt_stream_get_data_ctx (const struct lsquic_stream *stream)
 {
-    lsquic_stream_set_attachment(stream, session);
+    struct wt_stream_ctx *wctx;
+
+    /* Connection hooks also run on HTTP/3 requests and CONNECT streams. */
+    wctx = lsquic_stream_get_attachment(stream);
+    if (wctx && wctx->sess
+            && lsquic_stream_get_stream_if(stream) == &wctx->sess->wts_data_if
+            && wctx->u.data.ready)
+        return wctx;
+    else
+        return NULL;
 }
 
 
@@ -2752,16 +2759,11 @@ wt_dgq_send_one (struct lsquic_wt_session *sess, struct lsquic_stream *stream,
 
 static void
 wt_stream_bind_session (struct lsquic_wt_session *sess,
-                                                struct lsquic_stream *stream)
+                    struct lsquic_stream *stream, struct wt_stream_ctx *wctx)
 {
-    if (!stream)
-        return;
-
-    if (wt_stream_get_session(stream) == sess)
-        return;
-
     assert(!wt_stream_get_session(stream));
-    wt_stream_set_session(stream, sess);
+    wctx->sess = sess;
+    lsquic_stream_set_attachment(stream, wctx);
     ++sess->wts_n_streams;
 }
 
@@ -2769,16 +2771,15 @@ wt_stream_bind_session (struct lsquic_wt_session *sess,
 static void
 wt_stream_unbind_session (struct lsquic_stream *stream)
 {
+    struct wt_stream_ctx *wctx;
     struct lsquic_wt_session *sess;
 
-    if (!stream)
-        return;
-
-    sess = wt_stream_get_session(stream);
-    if (!sess)
-        return;
-
-    wt_stream_set_session(stream, NULL);
+    wctx = lsquic_stream_get_attachment(stream);
+    assert(wctx && wctx->sess);
+    sess = wctx->sess;
+    lsquic_stream_set_attachment(stream, NULL);
+    if (wctx != &sess->wts_control_ctx)
+        free(wctx);
     if (sess->wts_n_streams > 0)
         --sess->wts_n_streams;
 
@@ -2804,7 +2805,8 @@ wt_switch_to_data_if (struct lsquic_stream *stream,
     lsquic_stream_set_ctx(stream, NULL);
     lsquic_stream_set_stream_if(stream, &sess->wts_data_if,
                                 &sess->wts_onnew_ctx);
-    if (lsquic_stream_get_ctx(stream))
+    /* A NULL application context is valid. */
+    if (wt_stream_get_session(stream) == sess)
         return 0;
 
     stream->stream_if = orig_if;
@@ -2841,9 +2843,16 @@ wt_on_new_stream (void *ctx, struct lsquic_stream *stream)
     struct wt_stream_ctx *wctx;
     lsquic_stream_ctx_t *app_ctx;
 
-    sess = onnew ? onnew->sess : NULL;
+    sess = onnew->sess;
 
-    wctx = wt_stream_ctx_alloc();
+    wctx = lsquic_stream_get_attachment(stream);
+    if (wctx)
+    {
+        assert(!wctx->sess);
+        memset(&wctx->u, 0, sizeof(wctx->u));
+    }
+    else
+        wctx = wt_stream_ctx_alloc();
     if (!wctx)
     {
         wt_free_onnew_ctx(onnew);
@@ -2852,18 +2861,17 @@ wt_on_new_stream (void *ctx, struct lsquic_stream *stream)
         return NULL;
     }
 
-    wctx->sess = sess;
     if (onnew->prefix_len)
     {
-        memcpy(wctx->prefix, onnew->prefix, onnew->prefix_len);
-        wctx->prefix_len = onnew->prefix_len;
-        lsquic_stream_set_reset_stream_at_size(stream, (uint8_t) onnew->prefix_len);
+        memcpy(wctx->u.data.prefix, onnew->prefix, onnew->prefix_len);
+        wctx->u.data.prefix_len = (unsigned char) onnew->prefix_len;
+        lsquic_stream_set_reset_stream_at_size(stream, wctx->u.data.prefix_len);
     }
 
     /* Mark stream as belonging to the session before calling app hooks:
      * app on_new may enable reads and trigger nested readability checks.
      */
-    wt_stream_bind_session(sess, stream);
+    wt_stream_bind_session(sess, stream, wctx);
 
     app_ctx = NULL;
     if (sess->wts_if)
@@ -2879,29 +2887,30 @@ wt_on_new_stream (void *ctx, struct lsquic_stream *stream)
                                     (lsquic_wt_session_t *) sess, stream);
     }
 
-    wctx->app_ctx = app_ctx;
-    if (sess->wts_if)
-        wctx->ss_code = sess->wts_if->wti_on_stream_ss_code;
+    /* A read shutdown inside the creation callback can request a
+     * STOP_SENDING code before the application has returned its context.
+     */
+    wctx->u.data.ready = 1;
     LSQ_DEBUG("initialized WT stream %"PRIu64" in session %"PRIu64
-            " (dir=%s, initiator=%s, prefix_len=%zu)",
+            " (dir=%s, initiator=%s, prefix_len=%u)",
             lsquic_stream_id(stream), sess->wts_stream_id,
             lsquic_wt_stream_dir(stream) == LSQWT_UNI ? "uni" : "bidi",
             lsquic_wt_stream_initiator(stream) == LSQWT_SERVER
                                                     ? "server" : "client",
-            wctx->prefix_len);
+            wctx->u.data.prefix_len);
 
     wt_free_onnew_ctx(onnew);
 
-    return (lsquic_stream_ctx_t *) wctx;
+    return app_ctx;
 }
 
 static void
 wt_on_read (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
 {
     WT_SET_CONN_FROM_STREAM(stream);
-    struct wt_stream_ctx *wctx = (struct wt_stream_ctx *) sctx;
+    struct wt_stream_ctx *wctx = wt_stream_get_data_ctx(stream);
 
-    if (!wctx || !wctx->sess || !wctx->sess->wts_if
+    if (!wctx || !wctx->sess->wts_if
         || !wctx->sess->wts_if->wti_on_stream_read)
     {
         LSQ_DEBUG("skip WT on_read for stream %"PRIu64": no callback",
@@ -2911,27 +2920,28 @@ wt_on_read (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
 
     LSQ_DEBUG("dispatch WT on_read for stream %"PRIu64" session %"PRIu64,
                         lsquic_stream_id(stream), wctx->sess->wts_stream_id);
-    wctx->sess->wts_if->wti_on_stream_read(stream, wctx->app_ctx);
+    wctx->sess->wts_if->wti_on_stream_read(stream, sctx);
 }
 
 static void
 wt_on_write (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
 {
     WT_SET_CONN_FROM_STREAM(stream);
-    struct wt_stream_ctx *wctx = (struct wt_stream_ctx *) sctx;
+    struct wt_stream_ctx *wctx = wt_stream_get_data_ctx(stream);
     ssize_t nw;
 
-    if (!wctx || !wctx->sess || !wctx->sess->wts_if)
+    if (!wctx || !wctx->sess->wts_if)
     {
         LSQ_DEBUG("skip WT on_write for stream %"PRIu64": no stream ctx",
                                                 lsquic_stream_id(stream));
         return;
     }
 
-    while (wctx->prefix_off < wctx->prefix_len)
+    while (wctx->u.data.prefix_off < wctx->u.data.prefix_len)
     {
-        nw = lsquic_stream_write(stream, wctx->prefix + wctx->prefix_off,
-                                    wctx->prefix_len - wctx->prefix_off);
+        nw = lsquic_stream_write(stream,
+                            wctx->u.data.prefix + wctx->u.data.prefix_off,
+                            wctx->u.data.prefix_len - wctx->u.data.prefix_off);
         if (nw < 0)
         {
             wt_close_stream_after_write_error(stream, "data");
@@ -2939,18 +2949,19 @@ wt_on_write (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
         }
         if (nw == 0)
         {
-            LSQ_DEBUG("WT stream %"PRIu64" prefix write blocked/off=%zu/%zu",
-                lsquic_stream_id(stream), wctx->prefix_off, wctx->prefix_len);
+            LSQ_DEBUG("WT stream %"PRIu64" prefix write blocked/off=%u/%u",
+                lsquic_stream_id(stream), wctx->u.data.prefix_off,
+                wctx->u.data.prefix_len);
             return;
         }
-        wctx->prefix_off += (size_t) nw;
+        wctx->u.data.prefix_off += (unsigned char) nw;
     }
 
     if (wctx->sess->wts_if->wti_on_stream_write)
     {
         LSQ_DEBUG("dispatch WT on_write for stream %"PRIu64" session %"PRIu64,
                         lsquic_stream_id(stream), wctx->sess->wts_stream_id);
-        wctx->sess->wts_if->wti_on_stream_write(stream, wctx->app_ctx);
+        wctx->sess->wts_if->wti_on_stream_write(stream, sctx);
     }
 }
 
@@ -2958,24 +2969,25 @@ static void
 wt_on_close (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
 {
     WT_SET_CONN_FROM_STREAM(stream);
-    struct wt_stream_ctx *wctx = (struct wt_stream_ctx *) sctx;
+    struct wt_stream_ctx *wctx = wt_stream_get_data_ctx(stream);
 
     LSQ_DEBUG("WT stream %"PRIu64" closed", lsquic_stream_id(stream));
-    if (wctx && wctx->sess && wctx->sess->wts_if
+    if (wctx && wctx->sess->wts_if
         && wctx->sess->wts_if->wti_on_stream_close)
-        wctx->sess->wts_if->wti_on_stream_close(stream, wctx->app_ctx);
+        wctx->sess->wts_if->wti_on_stream_close(stream, sctx);
 
+    /* Keep the session binding until wt_on_stream_destroy(). */
     lsquic_stream_set_ctx(stream, NULL);
-    free(wctx);
 }
 
 static void
-wt_on_reset (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx, int how)
+wt_on_reset (struct lsquic_stream *stream, lsquic_stream_ctx_t *UNUSED_sctx,
+                                                                    int how)
 {
     WT_SET_CONN_FROM_STREAM(stream);
     struct wt_stream_ctx *wctx;
 
-    wctx = (struct wt_stream_ctx *) sctx;
+    wctx = wt_stream_get_data_ctx(stream);
     wt_on_reset_core(stream, wctx, how, conn);
 }
 
@@ -3035,8 +3047,8 @@ wt_on_reset_core (struct lsquic_stream *stream, struct wt_stream_ctx *wctx,
             error.kind = LSQWT_STREAM_ERROR_SESSION_TERMINATED;
         else
             error.kind = LSQWT_STREAM_ERROR_PROTOCOL;
-        wctx->sess->wts_if->wti_on_stream_reset(stream, wctx->app_ctx,
-                                                            &error);
+        wctx->sess->wts_if->wti_on_stream_reset(stream,
+                                        lsquic_stream_get_ctx(stream), &error);
     }
 
     if ((evmask & WT_REM_STOP_SENDING)
@@ -3054,8 +3066,8 @@ wt_on_reset_core (struct lsquic_stream *stream, struct wt_stream_ctx *wctx,
             error.kind = LSQWT_STREAM_ERROR_SESSION_TERMINATED;
         else
             error.kind = LSQWT_STREAM_ERROR_PROTOCOL;
-        wctx->sess->wts_if->wti_on_stop_sending(stream, wctx->app_ctx,
-                                                            &error);
+        wctx->sess->wts_if->wti_on_stop_sending(stream,
+                                        lsquic_stream_get_ctx(stream), &error);
     }
 }
 
@@ -3115,14 +3127,14 @@ static void
 wt_control_on_write (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
 {
     struct lsquic_wt_session *sess;
-    const struct wt_control_ctx *control_ctx;
+    const struct lsquic_stream_if *orig_if;
     ssize_t nw;
 
     sess = wt_stream_get_session(stream);
     if (!sess)
         return;
 
-    control_ctx = &sess->wts_control_ctx;
+    orig_if = sess->wts_control_ctx.u.orig_if;
     if (sess->wts_flags & (WTSF_CLOSE_CAPSULE_PENDING | WTSF_DRAIN_PENDING))
     {
         while (sess->wts_close_buf_off < sess->wts_close_buf_len)
@@ -3172,23 +3184,19 @@ wt_control_on_write (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
     }
 
     if (!(sess->wts_flags & WTSF_CLOSING)
-        && control_ctx->wtcc_orig_if && control_ctx->wtcc_orig_if->on_write)
-        control_ctx->wtcc_orig_if->on_write(stream, sctx);
+        && orig_if && orig_if->on_write)
+        orig_if->on_write(stream, sctx);
 }
 
 
 static lsquic_stream_ctx_t *
-wt_control_on_new (void *ctx, struct lsquic_stream *stream)
+wt_control_on_new (void *UNUSED_ctx, struct lsquic_stream *stream)
 {
     WT_SET_CONN_FROM_STREAM(stream);
-    const struct wt_control_ctx *const control_ctx = ctx;
-
-    if (!control_ctx)
-        return NULL;
 
     LSQ_DEBUG("WT control stream %"PRIu64" switched to wrapper stream_if",
                                                     lsquic_stream_id(stream));
-    return control_ctx->wtcc_orig_ctx;
+    return lsquic_stream_get_ctx(stream);
 }
 
 
@@ -3197,15 +3205,15 @@ wt_control_on_close (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
 {
     WT_SET_CONN_FROM_STREAM(stream);
     struct lsquic_wt_session *sess;
-    const struct wt_control_ctx *control_ctx;
+    const struct lsquic_stream_if *orig_if;
 
     sess = wt_stream_get_session(stream);
     if (!sess)
         return;
 
-    control_ctx = &sess->wts_control_ctx;
-    if (control_ctx->wtcc_orig_if && control_ctx->wtcc_orig_if->on_close)
-        control_ctx->wtcc_orig_if->on_close(stream, sctx);
+    orig_if = sess->wts_control_ctx.u.orig_if;
+    if (orig_if && orig_if->on_close)
+        orig_if->on_close(stream, sctx);
 
     LSQ_INFO("WT control stream %"PRIu64" closed; close session %"PRIu64,
             lsquic_stream_id(stream), sess->wts_stream_id);
@@ -3222,15 +3230,15 @@ wt_control_on_reset (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx,
 {
     WT_SET_CONN_FROM_STREAM(stream);
     struct lsquic_wt_session *sess;
-    const struct wt_control_ctx *control_ctx;
+    const struct lsquic_stream_if *orig_if;
 
     sess = wt_stream_get_session(stream);
     if (!sess)
         return;
 
-    control_ctx = &sess->wts_control_ctx;
-    if (control_ctx->wtcc_orig_if && control_ctx->wtcc_orig_if->on_reset)
-        control_ctx->wtcc_orig_if->on_reset(stream, sctx, how);
+    orig_if = sess->wts_control_ctx.u.orig_if;
+    if (orig_if && orig_if->on_reset)
+        orig_if->on_reset(stream, sctx, how);
 
     LSQ_INFO("WT control stream %"PRIu64" reset (how=%d); close session "
              "%"PRIu64, lsquic_stream_id(stream), how, sess->wts_stream_id);
@@ -3257,8 +3265,7 @@ wt_wrap_control_stream (struct lsquic_wt_session *sess,
         return -1;
     }
 
-    sess->wts_control_ctx.wtcc_orig_if = orig_if;
-    sess->wts_control_ctx.wtcc_orig_ctx = lsquic_stream_get_ctx(stream);
+    sess->wts_control_ctx.u.orig_if = orig_if;
     sess->wts_control_if = *orig_if;
     sess->wts_control_if.on_new_stream = wt_control_on_new;
     sess->wts_control_if.on_read = wt_control_on_read;
@@ -3266,8 +3273,7 @@ wt_wrap_control_stream (struct lsquic_wt_session *sess,
     sess->wts_control_if.on_close = wt_control_on_close;
     sess->wts_control_if.on_reset = wt_control_on_reset;
 
-    lsquic_stream_set_stream_if(stream, &sess->wts_control_if,
-                                                &sess->wts_control_ctx);
+    lsquic_stream_set_stream_if(stream, &sess->wts_control_if, NULL);
     lsquic_stream_wantread(stream, 1);
     return 0;
 }
@@ -3351,7 +3357,7 @@ lsquic_wt_test_dispatch_reset (int how, int ss_received, int with_ctx,
     if (ss_received)
         lsquic_stream_mark_rejected(&stream);
     wctx.sess = &sess;
-    wctx.app_ctx = (lsquic_stream_ctx_t *) &result;
+    stream.st_ctx = (lsquic_stream_ctx_t *) &result;
 
     if (with_ctx)
         wt_on_reset_core(&stream, &wctx, how, NULL);
@@ -3373,10 +3379,10 @@ static lsquic_stream_ctx_t *
 wt_uni_on_new (void *UNUSED_ctx, struct lsquic_stream *stream)
 {
     WT_SET_CONN_FROM_STREAM(stream);
-    struct wt_uni_read_ctx *uctx;
+    struct wt_stream_ctx *wctx;
 
-    uctx = wt_uni_read_ctx_alloc();
-    if (!uctx)
+    wctx = wt_stream_ctx_alloc();
+    if (!wctx)
     {
         errno = ENOMEM;
         LSQ_WARN("cannot allocate WT uni read ctx for stream %"PRIu64,
@@ -3384,10 +3390,11 @@ wt_uni_on_new (void *UNUSED_ctx, struct lsquic_stream *stream)
         return NULL;
     }
 
+    lsquic_stream_set_attachment(stream, wctx);
     lsquic_stream_wantread(stream, 1);
     LSQ_DEBUG("initialized WT uni reader on stream %"PRIu64,
                                                 lsquic_stream_id(stream));
-    return (lsquic_stream_ctx_t *) uctx;
+    return NULL;
 }
 
 static size_t
@@ -3419,15 +3426,17 @@ wt_uni_readf (void *ctx, const unsigned char *buf, size_t sz, int fin)
 }
 
 static void
-wt_uni_on_read (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
+wt_uni_on_read (struct lsquic_stream *stream, lsquic_stream_ctx_t *UNUSED_sctx)
 {
     WT_SET_CONN_FROM_STREAM(stream);
-    struct wt_uni_read_ctx *uctx = (struct wt_uni_read_ctx *) sctx;
+    struct wt_stream_ctx *wctx = lsquic_stream_get_attachment(stream);
+    struct wt_uni_read_ctx *uctx;
     struct lsquic_wt_session *sess;
     ssize_t nread;
 
-    if (!uctx || uctx->done)
+    if (!wctx || wctx->u.uni.done)
         return;
+    uctx = &wctx->u.uni;
 
     nread = lsquic_stream_readf(stream, wt_uni_readf, uctx);
     if (nread < 0)
@@ -3476,18 +3485,18 @@ wt_uni_on_read (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
         return;
     }
 
-    free(uctx);
     LSQ_DEBUG("mapped WT uni stream %"PRIu64" to session %"PRIu64,
                         lsquic_stream_id(stream), sess->wts_stream_id);
 }
 
 static void
-wt_uni_on_close (struct lsquic_stream *UNUSED_stream,
-                                        lsquic_stream_ctx_t *sctx)
+wt_uni_on_close (struct lsquic_stream *stream,
+                                        lsquic_stream_ctx_t *UNUSED_sctx)
 {
-    WT_SET_CONN_FROM_STREAM(UNUSED_stream);
+    WT_SET_CONN_FROM_STREAM(stream);
     LSQ_DEBUG("WT uni stream reader closed");
-    free(sctx);
+    free(lsquic_stream_get_attachment(stream));
+    lsquic_stream_set_attachment(stream, NULL);
 }
 
 static const struct lsquic_stream_if wt_uni_stream_if =
@@ -3508,20 +3517,17 @@ static int
 wt_is_pending_uni_stream (const struct lsquic_stream *stream,
                                                 lsquic_stream_id_t *session_id)
 {
-    const struct wt_uni_read_ctx *uctx;
+    const struct wt_stream_ctx *wctx;
 
     if (lsquic_stream_get_stream_if(stream) != &wt_uni_stream_if)
         return 0;
 
-    if (wt_stream_get_session(stream))
-        return 0;
-
-    uctx = (const struct wt_uni_read_ctx *) lsquic_stream_get_ctx(stream);
-    if (!uctx || !uctx->done)
+    wctx = lsquic_stream_get_attachment(stream);
+    if (!wctx || wctx->sess || !wctx->u.uni.done)
         return 0;
 
     if (session_id)
-        *session_id = uctx->sess_id;
+        *session_id = wctx->u.uni.sess_id;
 
     return 1;
 }
@@ -3742,7 +3748,6 @@ wt_replay_pending_streams (struct lsquic_wt_session *sess)
     WT_SET_CONN_FROM_SESSION(sess);
     struct lsquic_hash_elem *el;
     struct lsquic_stream *stream;
-    struct wt_uni_read_ctx *uctx;
     lsquic_stream_id_t session_id;
     unsigned n_replayed;
 
@@ -3757,7 +3762,6 @@ wt_replay_pending_streams (struct lsquic_wt_session *sess)
         if (wt_is_pending_uni_stream(stream, &session_id)
                                             && session_id == sess->wts_stream_id)
         {
-            uctx = (struct wt_uni_read_ctx *) lsquic_stream_get_ctx(stream);
             if (0 != wt_switch_to_data_if(stream, sess))
             {
                 lsquic_stream_set_ss_code(stream, HEC_INTERNAL_ERROR);
@@ -3765,7 +3769,6 @@ wt_replay_pending_streams (struct lsquic_wt_session *sess)
                 continue;
             }
 
-            free(uctx);
             LSQ_INFO("replay buffered WT uni stream %"PRIu64" for session %"PRIu64,
                         lsquic_stream_id(stream), sess->wts_stream_id);
             ++n_replayed;
@@ -4676,28 +4679,6 @@ wt_on_conn_stream_credit (struct lsquic_conn_public *conn_pub, int direction,
 }
 
 
-static struct wt_stream_ctx *
-wt_stream_get_data_ctx (const struct lsquic_stream *stream)
-{
-    struct lsquic_wt_session *sess;
-    struct wt_stream_ctx *wctx;
-
-    if (!stream)
-        return NULL;
-
-    /* Connection hooks also run on HTTP/3 requests and CONNECT streams. */
-    sess = wt_stream_get_session(stream);
-    if (!sess || lsquic_stream_get_stream_if(stream) != &sess->wts_data_if)
-        return NULL;
-
-    wctx = (struct wt_stream_ctx *) lsquic_stream_get_ctx(stream);
-    if (wctx && wctx->sess == sess)
-        return wctx;
-    else
-        return NULL;
-}
-
-
 static void
 wt_on_stream_committed (struct lsquic_stream *stream)
 {
@@ -4708,7 +4689,8 @@ wt_on_stream_committed (struct lsquic_stream *stream)
     wctx = wt_stream_get_data_ctx(stream);
     if (wctx && wctx->sess->wts_if
                   && wctx->sess->wts_if->wti_on_stream_committed)
-        wctx->sess->wts_if->wti_on_stream_committed(stream, wctx->app_ctx);
+        wctx->sess->wts_if->wti_on_stream_committed(stream,
+                                                lsquic_stream_get_ctx(stream));
 }
 
 
@@ -4882,7 +4864,7 @@ lsquic_wt_accept (struct lsquic_stream *connect_stream,
     }
 
     wt_install_conn_hooks(conn_pub);
-    wt_stream_bind_session(sess, connect_stream);
+    wt_stream_bind_session(sess, connect_stream, &sess->wts_control_ctx);
     lsquic_stream_mark_session_stream(connect_stream);
     TAILQ_INSERT_TAIL(&sess->wts_conn_pub->wt_sessions, sess, wts_next);
 
@@ -5320,18 +5302,6 @@ lsquic_wt_session_from_stream (struct lsquic_stream *stream)
     return wt_stream_get_session(stream);
 }
 
-lsquic_stream_ctx_t *
-lsquic_wt_stream_get_ctx (struct lsquic_stream *stream)
-{
-    struct wt_stream_ctx *wctx;
-
-    wctx = wt_stream_get_data_ctx(stream);
-    if (wctx)
-        return wctx->app_ctx;
-    else
-        return NULL;
-}
-
 
 static int
 wt_stream_ss_code (const struct lsquic_stream *stream,
@@ -5344,11 +5314,12 @@ wt_stream_ss_code (const struct lsquic_stream *stream,
         return -1;
 
     wctx = wt_stream_get_data_ctx(stream);
-    if (!wctx || !wctx->ss_code)
+    if (!wctx || !wctx->sess->wts_if
+                        || !wctx->sess->wts_if->wti_on_stream_ss_code)
         return -1;
 
-    wt_error_code = wctx->ss_code((struct lsquic_stream *) stream,
-                                                            wctx->app_ctx);
+    wt_error_code = wctx->sess->wts_if->wti_on_stream_ss_code(
+                (struct lsquic_stream *) stream, lsquic_stream_get_ctx(stream));
     return wt_app_error_to_h3_error(wt_error_code, ss_code);
 }
 

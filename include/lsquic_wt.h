@@ -143,11 +143,13 @@ struct lsquic_webtransport_if
     void
     (*wti_on_stream_committed) (lsquic_stream_t *, lsquic_stream_ctx_t *);
 
-    /* New peer-initiated WT unidirectional stream. */
+    /* New local or peer-initiated WT data streams.  Return the application
+     * context or NULL.  Use lsquic_stream_get_ctx() and lsquic_stream_set_ctx()
+     * to access or replace the context after the callback returns.
+     */
     lsquic_stream_ctx_t *
     (*wti_on_uni_stream) (lsquic_wt_session_t *, lsquic_stream_t *);
 
-    /* New peer-initiated WT bidirectional stream. */
     lsquic_stream_ctx_t *
     (*wti_on_bidi_stream) (lsquic_wt_session_t *, lsquic_stream_t *);
 
@@ -289,10 +291,6 @@ int
 lsquic_stream_get_webtransport_session_stream_id (
                                 const lsquic_stream_t *stream,
                                 lsquic_stream_id_t *stream_id);
-
-/** Return WT stream context (set by WT callbacks). */
-lsquic_stream_ctx_t *
-lsquic_wt_stream_get_ctx (lsquic_stream_t *stream);
 
 /** Query WT stream direction. */
 enum lsquic_wt_stream_dir
