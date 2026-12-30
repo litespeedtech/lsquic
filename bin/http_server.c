@@ -2169,15 +2169,18 @@ main (int argc, char **argv)
         exit(EXIT_FAILURE);
     }
 
-    alpn = lsquic_get_h3_alpns(prog.prog_settings.es_versions);
-    while (*alpn)
+    if (prog.prog_engine_flags & LSENG_HTTP)
     {
-        if (0 == add_alpn(*alpn))
-            ++alpn;
-        else
+        alpn = lsquic_get_h3_alpns(prog.prog_settings.es_versions);
+        while (*alpn)
         {
-            LSQ_ERROR("cannot add ALPN %s", *alpn);
-            exit(EXIT_FAILURE);
+            if (0 == add_alpn(*alpn))
+                ++alpn;
+            else
+            {
+                LSQ_ERROR("cannot add ALPN %s", *alpn);
+                exit(EXIT_FAILURE);
+            }
         }
     }
 
