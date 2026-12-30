@@ -29,16 +29,11 @@ QUIC settings are specified by the following members:
     lsquic_engine_settings      QUIC
     member                      parameter
     ----------------------      ---------
-    es_cfcw                     CFCW
-    es_sfcw                     SFCW
-    es_max_streams_in           MIDS
-    es_ua                       UAID
-    es_versions                 VER
-    es_idle_conn_to             ICSL
-    es_silent_close             SCLS
-    es_support_srej             COPT/SREJ
-    es_support_nstp             COPT/NSTP
-    es_support_tcid0            TCID
+    es_init_max_data            initial_max_data
+    es_init_max_streams_bidi    initial_max_streams_bidi
+    es_idle_timeout             max_idle_timeout (setting in seconds)
+    es_versions                 enabled versions
+    es_support_srej             allow server Retry
 
 The following parameters affect run-time behavior:
 
@@ -179,7 +174,7 @@ Several auxiliary functions are available:
 Stream
 ------
 
-LSQUIC stream hides QUIC and HTTP/2 framing complexities from the user.
+A stream hides QUIC and HTTP/3 framing complexities from the user.
 What it presents is a way to send HTTP headers and, optionally, body to
 peer.  On read side, the user gets what looks like HTTP/1.1 stream.
 
@@ -227,5 +222,6 @@ the error.
 Versions
 --------
 
-QUIC version are listed in enum lsquic_version.  To specify a list of
-versions, they are usually placed in a bitmask, e.g. es_versions.
+QUIC versions are listed in enum lsquic_version.  Each enabled version
+sets the corresponding bit of es_versions, starting with draft-29 at bit
+zero.  Rebuild bindings and regenerate stored masks after upgrading.

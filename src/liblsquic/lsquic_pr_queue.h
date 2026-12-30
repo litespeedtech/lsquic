@@ -7,7 +7,7 @@
  *
  *  1. A version negotiation packet needs to be sent when a packet
  *     arrives that specifies QUIC version that we do not support.
- *  2. A public reset packet needs to be sent when we receive a
+ *  2. A stateless reset packet needs to be sent when we receive a
  *     packet that does not belong to a known QUIC connection.
  *
  * The replies cannot be sent immediately.  They share outgoing
@@ -78,7 +78,7 @@ lsquic_prq_have_pending (const struct pr_queue *);
 
 int
 lsquic_prq_new_req_ext (struct pr_queue *prq, enum packet_req_type type,
-    unsigned flags, enum lsquic_version version, unsigned short data_sz,
+    enum lsquic_version version, unsigned short data_sz,
     const lsquic_cid_t *dcid, const lsquic_cid_t *scid, void *peer_ctx,
     const struct sockaddr *local_addr, const struct sockaddr *peer_addr);
 

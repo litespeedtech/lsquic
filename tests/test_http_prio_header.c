@@ -25,6 +25,7 @@
 #include "lsquic_malo.h"
 #include "lsquic_mm.h"
 #include "lsquic_conn_public.h"
+#include "lsquic_int_types.h"
 #include "lsquic_parse.h"
 #include "lsquic_conn.h"
 #include "lsquic_engine_public.h"
@@ -167,7 +168,7 @@ init_test_objs_with_qpack_capacity (struct test_objs *tobjs,
     LSCONN_INITIALIZE(&tobjs->lconn);
     tobjs->lconn.cn_pf = select_pf_by_ver(LSQVER_I001);
     tobjs->lconn.cn_version = LSQVER_I001;
-    tobjs->lconn.cn_flags |= LSCONN_SERVER | LSCONN_IETF;
+    tobjs->lconn.cn_flags |= LSCONN_SERVER;
     tobjs->lconn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
     tobjs->lconn.cn_if = &conn_if;
     network_path.np_pack_size = IQUIC_MAX_IPv4_PACKET_SZ;
@@ -188,7 +189,7 @@ init_test_objs_with_qpack_capacity (struct test_objs *tobjs,
                         lsquic_malo_create(sizeof(struct lsquic_packet_out));
     tobjs->conn_pub.path = &network_path;
     lsquic_send_ctl_init(&tobjs->send_ctl, &tobjs->alset, &tobjs->eng_pub,
-                                &tobjs->ver_neg, &tobjs->conn_pub, SC_IETF);
+                                &tobjs->ver_neg, &tobjs->conn_pub, 0);
 
     tobjs->conn_pub.enpub->enp_hsi_if = lsquic_http1x_if;
     tobjs->conn_pub.enpub->enp_hsi_ctx = &hsi_ctx;
@@ -197,7 +198,7 @@ init_test_objs_with_qpack_capacity (struct test_objs *tobjs,
     assert(0 == s);
     lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, 1, tobjs->conn_pub.enpub,
                                                         qpack_capacity, 0);
-    tobjs->conn_pub.u.ietf.qdh = &tobjs->qdh;
+    tobjs->conn_pub.qdh = &tobjs->qdh;
 }
 
 
@@ -284,7 +285,7 @@ new_http_prio_stream (struct test_objs *tobjs)
     struct lsquic_stream *stream;
 
     stream = lsquic_stream_new(0, &tobjs->conn_pub, &stream_if, NULL,
-                0x1000, 0x1000, SCF_CALL_ON_NEW|SCF_DI_AUTOSWITCH|SCF_IETF
+                0x1000, 0x1000, SCF_CALL_ON_NEW|SCF_DI_AUTOSWITCH
                                     |SCF_HTTP|SCF_HTTP_PRIO);
     assert(stream);
     return stream;

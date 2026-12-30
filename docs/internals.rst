@@ -82,20 +82,14 @@ typedefed. On the other hand, some integral types are typedefed.
 List of Common Terms
 ********************
 
--  **gQUIC** Google QUIC. The original lsquic supported only Google
-   QUIC. gQUIC is going to become obsolete. (Hopefully soon).
-
 -  **HQ** This stands for "HTTP-over-QUIC", the original name of HTTP/3.
    The code predates the official renaming to HTTP/3 and thus there
    are many types and names with some variation of ``HQ`` in them.
 
--  **iQUIC** This stands for IETF QUIC. To differentiate between gQUIC
-   and IETF QUIC, we use ``iquic`` in some names and types.
+-  **iQUIC** An abbreviation for IETF QUIC in internal names.
 
--  **Public Reset** In the IETF QUIC parlance, this is called the *stateless*
-   reset.  Because gQUIC was first to be implemented, this name is still
-   used in the code, even when the IETF QUIC stateless reset is meant.
-   You will see names that contain strings like "prst" and "pubres".
+-  **Stateless reset** Some internal names still use the abbreviations
+   ``prst`` and ``pubres`` for stateless resets.
 
 High-Level Structure
 ********************
@@ -242,15 +236,9 @@ The connection constructors are all different function calls:
 
 -  lsquic_ietf_full_conn_client_new
 
--  lsquic_gquic_full_conn_client_new
-
 -  lsquic_ietf_full_conn_server_new
 
--  lsquic_gquic_full_conn_server_new
-
 -  lsquic_mini_conn_ietf_new
-
--  lsquic_mini_conn_new
 
 -  lsquic_prq_new_req
 
@@ -333,9 +321,10 @@ Handling incoming packets
 -------------------------
 
 Incoming UDP datagrams are handed off to the lsquic library using the
-function ``lsquic_engine_packet_in``. Depending on the engine mode --
-client or server -- the appropriate `packet
-parsing <#parsing-packets>`__ function is selected.
+function ``lsquic_engine_packet_in``.  Both clients and servers start
+with the same `packet parser <#parsing-packets>`__.
+A client using zero-length source CIDs looks up the connection by
+local port before parsing the datagram.
 
 Because a UDP datagram can contain more than one QUIC packet, the
 parsing is done in a loop. If the first part of packet parsing is
@@ -356,10 +345,11 @@ following steps are performed:
 -  Check that the packet can be used to create a mini conn: it contains
    version information and the version is supported
 
--  Depending on QUIC version, perform token verification, if necessary
+-  Verify the address validation token when required
 
-Only then does the mini connection constructor is called and the
-connection is inserted into appropriate structures.
+The engine creates a mini connection for an accepted Initial.  It can
+also queue a stateless reply, such as a Version Negotiation packet for
+an unsupported version, without allocating a connection.
 
 Processing connections
 ----------------------
@@ -458,8 +448,7 @@ slot's iov.
 
 ::
 
-    if ((conn->cn_flags & LSCONN_IETF)
-        && ((1 << packet_out->po_header_type)
+    if (((1 << packet_out->po_header_type)
           & ((1 << HETY_INITIAL)|(1 << HETY_HANDSHAKE)|(1 << HETY_0RTT)))
         && (engine->flags & ENG_COALESCE)
         && iov < batch->iov + sizeof(batch->iov) / sizeof(batch->iov[0]))
@@ -478,8 +467,8 @@ slot's iov.
 
 Also see the description of the batch in `out_batch`_.
 
-Note that packet coalescing is only done during the handshake of an IETF
-QUIC connection. Non-handshake and gQUIC packets cannot be coalesced.
+A short header carries no payload length.  A packet with a short header
+can therefore only appear last in a coalesced datagram.
 
 Sending and Refilling the Batch
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -563,27 +552,17 @@ manages `streams <#stream>`__.
 Connection Types
 ================
 
-lsquic supports two different QUIC protocols: Google QUIC and IETF QUIC.
-Each of these has a separate implementation, which includes connection
-logic, parsing/generating mechanism, and encryption.
-
-Each of the QUIC connection types on the server begin their life as a
-``mini`` connection. This connection type is used while handshake is
-proceeding. Once the handshake has completed, the mini connection is
-``promoted`` to a ``full`` connection. (See `Mini vs Full
-Connection <#mini-vs-full-connections>`__ for more.)
+Draft-29, v1 and v2 share the same connection implementations.  Clients
+start with a full connection.  A server starts with a mini connection
+during the handshake and promotes it to a full connection on success.
+See `Mini vs Full Connections <#mini-vs-full-connections>`__ for details.
 
 In addition to the above, an "evanescent" connection type is used to
 manage replies to incoming packets that do not result in connection
 creation. These include version negotiation, stateless retry, and
 stateless reset packets.
 
-Each of the five connection types above are covered in their own
-dedicated chapters elsewhere in this document:
-
--  `Mini gQUIC Connection <#mini-gquic-connection>`__
-
--  `Full gQUIC Connection <#full-gquic-connection>`__
+The three connection types are described below.
 
 -  `Mini IETF QUIC Connection <#mini-ietf-connection>`__
 
@@ -604,14 +583,10 @@ This structure contains the following elements:
 Pointers to Crypto Implementation
 ---------------------------------
 
-The crypto session pointer, ``cn_enc_session``, points to a type-specific
-(gQUIC or iQUIC) instance of the encryption session. This session
-survives `connection promotion <#connection-promotion>`__.
-
-The two types of crypto session have a set of common functionality; it
-is pointed to by ``cn_esf_c`` (where ``c`` stands for ``common``). Each of
-them also has its own, type-specific functionality, which is pointed to
-by ``cn_esf.g`` and ``cn_esf.i``
+The TLS session in ``cn_enc_session`` survives
+`connection promotion <#connection-promotion>`__.  The connection keeps
+the common encryption operations in ``cn_esf_c`` and the QUIC TLS
+operations in ``cn_esf``.
 
 Pointer to Common Connection Interface
 --------------------------------------
@@ -662,10 +637,6 @@ in the packets it sends. Each of the SCIDs is used to hash the
 connection so it can be found. ``cn_cces`` points to an array of size
 ``cn_n_cces`` which is allocated internally inside each connection type.
 
-Google QUIC connections use only one CID (same for source and
-destination). In order not to modify old code, the macro ``cn_cid`` is
-used.
-
 Common Connection Interface
 ===========================
 
@@ -713,22 +684,19 @@ the client reads from the stream.
 Besides streams exposed to the application, connections use streams
 internally:
 
--  gQUIC has the HANDSHAKE and HEADERS streams
-
--  IETF QUIC has up to four HANDSHAKE streams
+-  QUIC uses internal streams for CRYPTO data at each encryption level.
 
 -  HTTP/3 has at least three unidirectional streams:
 
-   -  Settings stream
+   -  Control stream
 
    -  QPACK encoder stream
 
    -  QPACK decoder stream
 
-All of the use cases above are handled by the single module,
-lsquic_stream. The differences in behavior -- gQUIC vs IETF QUIC, HTTP
-vs non-HTTP -- are handled either by explicit conditionals or via
-function pointers.
+The ``lsquic_stream`` module handles these streams as well as application
+streams.  Only HTTP request and response streams use its HTTP/3 message
+framing logic.
 
 The streams hang off full connections via stream ID-to-stream hashes and
 in various queues. This is similar to the way the connections hang off
@@ -815,7 +783,7 @@ with
 
 -  Calling various user callbacks
 
--  Interacting with HEADERS streams
+-  Managing HTTP/3 framing and QPACK dependencies
 
 The stream has an ID (``id``). It is used to hash the stream.
 
@@ -996,13 +964,9 @@ Write a single STREAM frame
 We will examine ``stream_write_to_packet_std`` as it is the most
 complicated of these three functions.
 
-First, we flush the headers stream if necessary -- this is because we
-want the HTTP (gQUIC or HTTP/3) headers to be sent before the payload.
-
-Then, the number of bytes needed to generate a STREAM frame is
-calculated. This value depends on the QUIC version, whether we need to
-generate HTTP/3 framing, and whether the data to write exists (or we
-just need to write an empty STREAM frame with the FIN bit set).
+The stream calculates the space needed for the STREAM frame, including
+any HTTP/3 framing.  Closing the write side may require an empty STREAM
+frame carrying the FIN bit.
 
 (Note that the framing check is made to overshoot the estimate for
 simplicity. For one, we might not need 3 bytes for the DATA frame, but
@@ -1031,19 +995,16 @@ have not advanced this offset.
 ``PO_STREAM_END`` is set if the STREAM frame extends to the end of the
 packet. This is done to prevent this packet from being used again to
 append frames to it (after, for example, some preceding frames are
-elided from it). This is because both in gQUIC and IETF QUIC the STREAM
-frame header is likely to omit the ``length`` field and instead use the
-"extends to the end of the packet" field. If frames are shifted, the
-packet cannot be appended to because it will lead to data loss and
-corruption.
+elided from it).  A STREAM frame without an explicit length extends to
+the end of the packet.  Appending another frame would make its contents
+part of the stream data.
 
 Writing HTTP/3 Streams
 ======================
 
 HTTP/3 streams use framing. In most cases, a single HEADERS frame is
-followed by zero or more DATA frames. The user code does not know this:
-both gQUIC and IETF QUIC streams appear to behave in exactly the same
-manner. This makes lsquic simple to use.
+followed by zero or more DATA frames.  Applications write the body
+directly to the stream and lsquic supplies the DATA frame headers.
 
 The drawback is internal complexity. To make the code both easy to use
 and performant, HTTP/3 framing is generated on-the-fly, as data is being
@@ -1163,38 +1124,33 @@ size will be written by a different function.
 Parsing
 *******
 
-*Files: lsquic_parse.h, lsquic_parse_ietf_v1.c, lsquic_parse_Q050.c, lsquic_parse_Q046.c,
-lsquic_parse_gquic_be.c, lsquic_parse_common.c, and others*
+*Files: lsquic_parse.h, lsquic_parse_ietf_v1.c, lsquic_parse_common.c*
 
 Overview
 ========
 
-The two types of QUIC -- gQUIC and IETF QUIC -- have different packet and
-frame formats.  In addition, different gQUIC version are different among
-themselves.  Functions to parse and generate packets and frames of each
-type are abstracted out behind the rather large ``struct parse_funcs``.
-When a connection is created, its ``cn_pf`` member is set to point to
-the correct set of function pointers via the ``select_pf_by_ver()`` macro.
+The connection's ``cn_pf`` points to a shared ``struct parse_funcs``
+table.  The long-header parser and generator use the version to select
+the packet type encoding, which differs between v1 and v2.
 
 Parsing Packets
 ===============
 
-Before settling on a particular set of parsing function for a connection,
-the server needs to determine the connection's version.  It does so using
-the function ``lsquic_parse_packet_in_server_begin()``.
+The engine calls ``lsquic_parse_packet_in_begin()`` to identify the
+header form and extract the destination CID.  A long header carries the
+version and CID lengths.  For a short header the engine supplies the
+configured source CID length, which can be zero.
 
-This function figures out whether the packet has a long or a short header,
-and which QUIC version it is.  Because the server deals with fewer packet
-types than the client (no version negotiation or stateless retry packets),
-it can determine the necessary parsing function from the first byte of the
-incoming packet.
+The first step saves parsing state in ``struct packin_parse_state``.
+After looking up the connection, the engine calls
+``pf_parse_packet_in_finish()``.  Header protection is removed during
+decryption, when the packet number can be recovered.
 
-The "begin" in the name of the function refers to the fact that packet
-parsing is a two-step process [3]_.  In the first step, the packet version,
-CID, and some other parameters are parsed out; in the second step,
-version-specific ``pf_parse_packet_in_finish()`` is called to parse out
-the packet number.  Between the two calls, the state is saved in
-``struct packin_parse_state``.
+When the client accepts a Version Negotiation packet, the full connection
+discards packets in the Initial packet number space and recreates the TLS
+session and Initial CRYPTO stream.  The new ClientHello must carry the
+negotiated version in its transport parameters and use the corresponding
+ALPN.  Retransmitting the old CRYPTO data would preserve the first offer.
 
 Generating Packets
 ==================
@@ -1266,22 +1222,13 @@ the on-the-wire frame type is translated to the enum value; when frames are
 generated, the enum is converted to the on-the-wire format.  This indirection
 is convenient, as it limits the range of possible QUIC frame values, making
 it possible to store a list of frame types as a bitmask.  Examples include
-``po_frame_types`` and ``sc_retx_frames``.
-
-Some frame types, such as ACK and STREAM, are common to both Google and IETF
-QUIC.  Others, such as STOP_WAITING and RETIRE_CONNECTION_ID, are only used
-in one of the protocols.  The third type is frames that are used by IETF
-QUIC extensions, such as TIMESTAMP and ACK_FREQUENCY.
+``po_frame_types`` and ``pi_frame_types``.
 
 Parsing IETF QUIC Frame Types
 -----------------------------
 
-Most IETF frame types are encoded as a single by on the wire (and all Google
-QUIC frames are).  Some of them are encoded using multiple bytes.  This is
-because, like the vast majority of all integral values in IETF QUIC, the frame
-type is encoded as a varint.  Unlike the other integral values, however, the
-frame type has the unique property is that it must be encoded using the
-*minimal representation*: that is, the encoding must use the minimum number
+Most frame types fit in one byte.  A frame type is a variable-length
+integer and must use the *minimal representation*, i.e. the minimum number
 of bytes possible.  For example, encoding the value 200 must use the two-byte
 varint, not four- or eight-byte version.  This makes it possible to parse
 frame types once without having to reparse the frame type again in individual
@@ -1348,12 +1295,6 @@ server from a potential DoS attack. The mini connection's job is to get
 the handshake to succeed, after which the connection is
 `promoted <#connection-promotion>`__.
 
-In gQUIC, a stateless reject (``SREJ``) lets the server discard the first
-client hello.  The reply carries a fresh connection ID in the ``RCID`` tag.
-The LSQUIC client generates its own fresh ID when it restarts the handshake
-and resets the handshake stream offsets.  The next client hello therefore
-starts at offset zero and can be processed by a new mini connection.
-
 Mini/Full Differences
 =====================
 
@@ -1390,55 +1331,6 @@ not receive any more incoming packets.
 
 Also see `Connection Processing <#processing-connections>`__.
 
-Mini gQUIC Connection
-*********************
-
-*Files: lsquic_mini_conn.h, lsquic_mini_conn.c*
-
-.. _overview-1:
-
-Overview
-========
-
-The original version of ``struct mini_conn`` fit into paltry 128 bytes.
-The desire to fit into 128 bytes [2]_ led to, for example,
-``mc_largest_recv`` -- in effect, a 3-byte integer! Since that time,
-the mini conn has grown to over 512 bytes.
-
-Looking at the struct, we can see that a lot of other data structures
-are squeezed into small fields:
-
-Received and sent packet history is each packed into a 64-bit integer,
-``mc_received_packnos`` and ``mc_sent_packnos``, respectively. The HEADERS
-stream offsets are handled by the two two-byte integers ``mc_read_off``
-and ``mc_write_off``.
-
-.. _notable-code-2:
-
-Notable Code
-============
-
-continue_handshake
-------------------
-
-This function constructs a contiguous buffer with all the HANDSHAKE
-stream chunks in order and passes it to ``esf_handle_chlo()``. This is
-done because the gQUIC crypto module does not buffer anything: it's all
-or nothing.
-
-The code has been written in a generic way, so that even
-many small packets can be reconstructed into a CHLO. The lsquic client
-can be made to split the CHLO by setting the max packet size
-sufficiently low.
-
-sent/unsent packets
--------------------
-
-To conserve space, only a single outgoing packet header exists in the
-mini connection struct, ``mc_packets_out``. To differentiate between
-packets that are to be sent and those that have already been sent, the
-``PO_SENT`` flag is used.
-
 Mini IETF Connection
 ********************
 
@@ -1449,10 +1341,8 @@ Mini IETF Connection
 Overview
 ========
 
-The IETF QUIC mini connection has the same idea as the gQUIC mini
-connection: use as little memory as possible. This is more difficult to
-do with the IETF QUIC, however, as there are more moving parts in this
-version of the protocol.
+The mini connection keeps only the state needed to process the TLS
+handshake, acknowledge packets, and hand off to the full connection.
 
 .. _data-structures-2:
 
@@ -1463,7 +1353,7 @@ mini_crypto_stream
 ------------------
 
 This structure is a minimal representation of a stream. The IETF QUIC
-protocol uses up to four HANDSHAKE streams (one for each encryption
+protocol uses up to four CRYPTO streams (one for each encryption
 level) during the handshake and we need to keep track of them. Even a
 basic event dispatch mechanism is supported.
 
@@ -1490,9 +1380,8 @@ used.
 ietf_mini_conn
 --------------
 
-This structure is similar to the gQUIC mini conn. It is larger, though,
-as it needs to keep track of several instances of things based on
-encryption level or packet number space.
+The mini connection tracks CRYPTO data by encryption level and
+maintains separate receive histories by packet number space.
 
 ``imc_cces`` can hold up to three SCIDs: one for the original DCID from
 the client, one for SCID generated by the server, and one for when
@@ -1537,16 +1426,9 @@ imico_read_chlo_size
 --------------------
 
 This function reads the first few bytes of the first CRYPTO frame on the
-first HANDSHAKE stream to figure out the size of ClientHello. The
+first CRYPTO stream to figure out the size of ClientHello. The
 transport parameters will not be read until the full ClientHello is
 available.
-
-
-Duplicated Code
----------------
-
-Some code has been copied from gQUIC mini connection. This was done on
-purpose, with the expectation that gQUIC is going away.
 
 ECN Blackhole Detection
 -----------------------
@@ -1561,433 +1443,16 @@ Connection Public Interface
 
 *Files: lsquic_conn_public.h*
 
-TODO
-
-Full gQUIC Connection
-*********************
-
-*Files: lsquic_full_conn.h, lsquic_full_conn.c*
-
-.. _overview-3:
-
-Overview
-========
-
-The full gQUIC connection implements the Google QUIC protocol, both
-server and client side. This is where a large part of the gQUIC protocol
-logic is contained and where everything -- engine, streams, sending,
-event dispatch -- is tied together.
-
-Components
-==========
-
-In this section, each member of the ``full_conn`` structure is documented.
-
-fc_conn
--------
-
-The first member of the struct is the common connection object,
-`lsquic_conn`_.
-
-It must be first in the struct because the two pointer are cast to each
-other, depending on circumstances.
-
-fc_cces
--------
-
-This array holds two connection CID elements.
-
-The reason for having two elements in this array instead of one (even
-though gQUIC only uses one CID) is for the benefit of the client: In
-some circumstances, the client connections are hashed by the port
-number, in which case the second element is used to hash the port value.
-The relevant code is in lsquic_engine.c
-
-fc_rechist
-----------
-
-This member holds the `packet receive history <#receive-history>`__. It
-is used to generate ACK frames.
-
-fc_stream_ifs
--------------
-
-This three-element array holds pointers to stream callbacks and the
-stream callback contexts.
-
-From the perspective of lsquic, Google QUIC has three stream types:
-
-1. HANDSHAKE stream;
-
-2. HEADERS stream; and
-
-3. Regular (message, or request/response) streams.
-
-The user provides stream callbacks and the context for the regular
-streams (3) in ``ea_stream_if`` and ``ea_stream_if_ctx``.
-
-The other two stream types are internal. The full connection specifies
-internal callbacks for those streams. One set handles the handshake and
-the other handles reading and writing of HTTP/2 frames: SETTINGS,
-HEADERS, and so on.
-
-fc_send_ctl
------------
-
-This is the `Send Controller <#send-controller>`__. It is used to
-allocate outgoing packets, control sending rate, and process
-acknowledgements.
-
-fc_pub
-------
-
-This member holds the `Connection Public
-Interface <#connection-public-interface>`__.
-
-fc_alset
---------
-
-This is the `Alarm Set <#alarm-set>`__. It is used to set various timers
-in the connection and the send controller.
-
-fc_closed_stream_ids
---------------------
-
-The two sets in this array hold the IDs of closed streams.
-
-There are two of them because of the uneven distribution of stream IDs.
-It is more efficient to hold even and odd stream IDs in separate
-structures.
-
-fc_settings
------------
-
-Pointer to the engine settings.
-
-This member is superfluous -- the settings can be fetched from
-``fc_enpub->enp_settings``.
-
-fc_enpub
---------
-
-This points to the `engine's public interface <#lsquic-engine-public>`__.
-
-fc_max_ack_packno
------------------
-
-Recording the maximum packet number that contained an ACK allows us to
-ignore old ACKs.
-
-fc_max_swf_packno
------------------
-
-This is the maximum packet number that contained a STOP_WAITING frame.
-It is used to ignore old STOP_WAITING frames.
-
-fc_mem_logged_last
-------------------
-
-This timestamp is used to limit logging the amount of memory used to
-most once per second.
-
-fc_cfg
-------
-
-This structure holds a few important configuration parameters. (Looks
-like ``max_conn_send`` is no longer used…)
-
-fc_flags
---------
-
-The flags hold various boolean indicators associated with the full
-connections. Some of them, such as ``FC_SERVER``, never change, while
-others change all the time.
-
-fc_n_slack_akbl
----------------
-
-This is the number of ackable (or, in the new parlance, *ack-eliciting*)
-packets received since the last ACK was sent.
-
-This counter is used to decide whether an ACK should be sent (or, more
-precisely, queued to be sent) immediately or whether to wait.
-
-The gQUIC receiver uses ``GQUIC_FRAME_ACKABLE_MASK`` to decide which packets
-increment this counter.  The sender uses ``GQUIC_FRAME_RETRANSMITTABLE_MASK``
-for loss recovery.  For example, PING appears in both masks, while
-CONNECTION_CLOSE appears only in the retransmission mask.
-
-fc_n_delayed_streams
---------------------
-
-Count how many streams have been delayed.
-
-When ``lsquic_conn_make_stream()`` is called, a stream may not be created
-immediately. It is delayed if creating a stream would go over the
-maximum number of stream allowed by peer.
-
-fc_n_cons_unretx
-----------------
-
-Counts how many consecutive unretransmittable packets have been sent.
-
-
-fc_last_stream_id
------------------
-
-ID of the last created stream.
-
-Used to assign ID to streams created by this side of the connection.
-Clients create odd-numbered streams.  The server-created, even-numbered
-stream path was used by the now-removed push-promise support.
-
-fc_max_peer_stream_id
----------------------
-
-Maximum value of stream ID created by peer.
-
-fc_goaway_stream_id
--------------------
-
-Stream ID received in the GOAWAY frame.
-
-This ID is used to reset locally-initiated streams with ID larger than
-this.
-
-fc_ver_neg
-----------
-
-This structure holds the version negotiation state.
-
-This is used by the client to negotiate with the server.
-
-
-With gQUIC going away, it is probably not very important anymore.
-
-fc_hsk_ctx
-----------
-
-Handshake context for the HANDSHAKE stream.
-
-Client and server have different HANDSHAKE stream handlers -- and
-therefore different contexts.
-
-fc_stats
---------
-
-Connection stats
-
-fc_last_stats
--------------
-
-Snapshot of connection stats
-
-This is used to log the changes in counters between calls to
-``ci_log_stats()``. The calculation is straightforward in
-``lsquic_conn_stats_diff()``.
-
-fc_stream_histories and fc_stream_hist_idx
-------------------------------------------
-
-Rolling log of histories of closed streams
-
-
-fc_errmsg
----------
-
-Error message associated with connection termination
-
-This is set when the connection is aborted for some reason. This error
-message is only set once. It is used only to set the error message in
-the call to ``ci_status()``
-
-fc_recent_packets
------------------
-
-Dual ring-buffer log of packet history
-
-The first element is for incoming packets, the second is for outgoing
-packets. Each entry holds received or sent time and frame information.
-
-This can be used for debugging. It is only compiled into debug builds.
-
-fc_stream_ids_to_reset
-----------------------
-
-List of stream ID to send STREAM_RESET for
-
-These STREAM_RESET frames are associated with streams that are not
-allowed to be created because we sent a GOAWAY frame. (There is a period
-when GOAWAY is in transit, but the peer keeps on creating streams). To
-queue the reset frames for such a stream, an element is added to this
-list.
-
-fc_saved_ack_received
----------------------
-
-Timestamp of the last received ACK.
-
-This is used for `ACK merging <#ack-merging>`__.
-
-fc_path
--------
-
-The network path -- Google QUIC only has one network path.
-
-fc_orig_versions
-----------------
-
-List (as bitmask) of original versions supplied to the client
-constructor.
-
-Used for version negotiation. See `fc_ver_neg`_ for more
-coverage of this topic.
-
-fc_crypto_enc_level
--------------------
-
-Latest crypto level
-
-This is for Q050 only, which does away with the HANDSHAKE stream and
-uses CRYPTO frames instead. (This was part of Google's plan to move
-Google QUIC protocol closer to IETF QUIC.)
-
-fc_ack
-------
-
-Saved ACK -- latest or merged
-
-This ACK structure is used in `ACK merging <#ack-merging>`__.
-
-Instantiation
-=============
-
-The largest difference between the server and client mode of the full
-connection is in the way it is created. The client creates a brand-new
-connection, performs version negotiation, and runs the handshake before
-dispatching user events. The server connection, on the other hand, gets
-created from a mini connection during `connection
-promotion <#connection-promotion>`__. By that time, both version
-negotiation and handshake have already completed.
-
-Common Initialization
----------------------
-
-The ``new_conn_common()`` function contains initialization common to both
-server and client. Most full connection's internal data structures are
-initialized or allocated here, among them `Send
-Controller <#send-controller>`__, `Receive
-History <#receive-history>`__, and `Alarm Set <#alarm-set>`__.
-
-The HEADERS stream is created here, if necessary. (Throughout the code,
-you can see checks whether the connection is in HTTP mode or not. Even
-though gQUIC means that HTTP is used, our library supports a non-HTTP
-mode, in which there is no HEADERS stream. This was done for testing
-purposes and made possible the echo and md5 client and server programs.)
-
-Server
-------
-
-After initializing the common structures in ``new_conn_common()``,
-server-specific initialization continues in
-``lsquic_gquic_full_conn_server_new()``.
-
-The HANDSHAKE stream is created. The handler (see
-``lsquic_server_hsk_stream_if``) simply throws out data that it reads from
-the client.
-
-Outgoing packets are inherited -- they will be sent during the next tick
--- and deferred incoming packets are processed.
-
-Client
-------
-
-The client's initialization takes place in
-``lsquic_gquic_full_conn_client_new()``. Crypto session is created and the
-HANDSHAKE stream is initialized. The handlers in
-``lsquic_client_hsk_stream_if`` drive the handshake process.
-
-Incoming Packets
-================
-
-The entry point for incoming packets is ``ci_packet_in()``, which is
-implemented by ``full_conn_ci_packet_in``. Receiving a packet restarts the
-idle timer.
-
-The function ``process_incoming_packet`` contains some client-only logic
-for processing version negotiation and stateless retry packets. In the
-normal case, ``process_regular_packet()`` is called. This is where the
-incoming packet is decrypted, the `Receive
-History <#receive-history>`__ is updated, ``parse_regular_packet()`` is
-called, and some post-processing takes place (most importantly,
-scheduling an ACK to be sent).
-
-The function ``parse_regular_packet`` is simple: It iterates over the
-whole decrypted payload of the incoming packet and parses out frames one
-by one. An error aborts the connection.
-
-ACK Merging
-===========
-
-Processing ACKs is `expensive <#handling-acks>`__. When sending data, a
-batch of incoming packets is likely to contain an ACK frame each. The
-ACK frame handler, ``process_ack_frame()``, merges consecutive ACK frames
-and stores the result in `fc_ack`_. The ACK is processed
-during the `next tick <#ticking>`__. If the two ACK cannot be merged
-(which is unlikely), the cached ACK is processed immediately and the new
-ACK is cached.
-
-Caching an ACK has a non-trivial memory cost: the 4KB-plus data
-structure ``ack_info`` accounts for more than half of the size of the
-``full_conn`` struct. Nevertheless, the tradeoff is well worth it. ACK
-merging reduces the number of calls to ``lsquic_send_ctl_got_ack()`` by a
-factor of 10 or 20 in some high-throughput scenarios.
-
-Ticking
-=======
-
-When a `connection is processed by the
-engine <#processing-connections>`__, the engine calls the connection's
-``ci_tick()`` method. This is where most of the connection logic is
-exercised. In the full gQUIC connection, this method is implemented by
-``full_conn_ci_tick()``.
-
-The following steps are performed:
-
--  A cached ACK, if it exists, is processed
-
--  Expired alarms are rung
-
--  Stream read events are dispatched
-
--  An ACK frame is generated if necessary
-
--  Other control frames are generated if necessary
-
--  Lost packets are rescheduled
-
--  More control frames and stream resets are generated if necessary
-
--  HEADERS stream is flushed
-
--  Outgoing packets that carry stream data are scheduled in four steps:
-
-   a. High-priority `buffered packets <#buffered-queue>`__ are scheduled
-
-   b. Write events are dispatched for high-priority streams
-
-   c. Non-high-priority buffered packets are scheduled
-
-   d. Write events are dispatched for non-high-priority streams
-
--  Connection close or PING frames are generated if necessary
-
--  Streams are serviced (closed, freed, created)
+The full connection embeds ``struct lsquic_conn_public``.  Streams
+and the send controller use it to share connection state, including
+flow control, RTT estimates and the current network path.  HTTP/3
+streams access the QPACK encoder and decoder through ``qeh`` and
+``qdh`` directly.
 
 Full IETF Connection
 ********************
 
-*Files: lsquic_full_conn_ietf.h, lsquic_full_conn_ietf.c*
+*Files: lsquic_full_conn.h, lsquic_full_conn_ietf.c*
 
 Overview
 ========
@@ -2015,10 +1480,6 @@ specification, e.g.
 
 (A search for "[draft-ietf" will reveal over one hundred places in the
 code thus commented.)
-
-The Full IETF Connection module is similar in structure to the `Full gQUIC
-Connection`_ module, from which it originated.  Some code is quite similar
-as well, including logic for `ACK Merging`_ and `Ticking`_.
 
 Components
 ==========
@@ -2165,9 +1626,8 @@ ifc_pii
 
 Points to the selected priority iterator.
 
-The IETF Full Connection supports two priority mechanisms: the original
-Google QUIC priority mechanism and the `HTTP/3 Extensible Priorities
-<https://tools.ietf.org/html/draft-ietf-httpbis-priority-03>`__.
+The connection selects either the original stream priority iterator
+or the HTTP/3 extensible priority iterator.
 
 ifc_errmsg
 ----------
@@ -2749,6 +2209,16 @@ Stream Priority Iterators
 Creating Streams on the Server
 ==============================
 
+ACK Merging
+===========
+
+Processing ACKs can dominate the cost of handling a batch of packets.
+For the application packet number space, ``process_ack_frame()`` caches
+the first ACK in ``ifc_ack`` and merges subsequent ACKs into it before
+the next tick.  If the ranges or ECN counts cannot be merged, the
+connection processes the cached ACK immediately and saves the new one.
+Initial and Handshake ACKs are processed immediately.
+
 Calculating Packet Tolerance
 ============================
 
@@ -2950,9 +2420,6 @@ version negotiation packet (for example) will be sent.
         lsquic_cid_t                pr_scid;
         lsquic_cid_t                pr_dcid;
         enum packet_req_type        pr_type;
-        enum pr_flags {
-            PR_GQUIC    = 1 << 0,
-        }                           pr_flags;
         enum lsquic_version         pr_version;
         unsigned                    pr_rst_sz;
         struct network_path         pr_path;
@@ -3002,9 +2469,8 @@ outgoing packets. It owns these packets.
 
 The send controller services two modules:
 
--  Full connection. gQUIC and IETF full connections use the send
-   controller to allocate packets and delegate packet-sending
-   decisions to it.
+-  Full connections use the send controller to allocate packets and
+   delegate packet scheduling decisions to it.
 
 -  Stream. The stream uses the stream controller as the source of
    outgoing packets to write STREAM frames to.
@@ -3076,11 +2542,9 @@ destroyed.
 The loss detection code runs on this queue when ACKs are received or
 when the retransmission timer expires.
 
-This queue is actually three queues: one for each of the IETF QUIC's
-Packet Number Spaces, or PNSs. The PNS_APP queue is what is used by
-gQUIC and IETF QUIC server code. PNS_INIT and PNS_HSK are only used by
-the IETF QUIC client. (IETF QUIC server handles those packet number
-spaces in its mini conn module.)
+The send controller keeps a separate unacked queue for each packet
+number space.  Packets in different spaces can have the same number,
+including zero.
 
 In addition to regular packets, the Unacked Queue holds `loss
 records <#loss-records>`__ and `poisoned packets <#poisoned-packets>`__.
@@ -3701,7 +3165,7 @@ different parts of the library:
 
 -   Frame records
 
--   Mini connections, both Google and IETF QUIC
+-   Mini connections
 
 -   DCID elements
 
@@ -4025,7 +3489,7 @@ the number of ranges.  At the limit, insertions can still extend or
 merge existing ranges and fill gaps in the bitmap.
 
 The IETF `DCID set <#ifc-dcids>`__ uses ``lsquic_set32`` with a limit
-of 32 ranges.  Both gQUIC and IETF QUIC full connections use
+of 32 ranges.  Full connections use
 ``lsquic_set64`` with the default limit of ``INT_MAX`` for closed
 stream IDs.  Each stream type has its own set so that the type bits
 do not introduce gaps.
@@ -4087,19 +3551,6 @@ QLOG
    read input one byte at a time, but the encoder cannot write output
    one byte at a time. It could be made to do that, but the effort is
    not worth it.
-
-.. [2]
-   Mini conn structs are allocated out of the `Malo
-   Allocator <#malo-allocator>`__, which used to be limited to objects
-   whose size is a power of two, so it was either fitting it into 128
-   bytes or effectively doubling the mini conn size.
-
-.. [3]
-   This two-step packet parsing mechanism is left over from the
-   little-endian to big-endian switch in gQUIC several years ago:
-   Before parsing out the packet number, it was necessary to know
-   whether it is little- or big-endian.  It should be possible to
-   do away with this, especially once gQUIC is gone.
 
 .. [4]
    This term was picked consciously: alarms *ring*, while timers do

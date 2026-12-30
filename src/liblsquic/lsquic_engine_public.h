@@ -19,7 +19,6 @@ struct lsquic_stream_if;
 struct ssl_ctx_st;
 struct crand;
 struct evp_aead_ctx_st;
-struct lsquic_server_config;
 struct sockaddr;
 
 enum warning_type
@@ -66,19 +65,12 @@ struct lsquic_engine_public {
         ENPUB_CAN_SEND = (1 << 1),
         ENPUB_HTTP  = (1 << 2), /* Engine in HTTP mode */
     }                               enp_flags;
-    unsigned char                   enp_ver_tags_buf[ sizeof(lsquic_ver_tag_t) * N_LSQVER ];
-    unsigned                        enp_ver_tags_len;
     struct crand                   *enp_crand;
     struct evp_aead_ctx_st         *enp_retry_aead_ctx;
     unsigned char                  *enp_alpn;   /* May be set if not HTTP */
     /* es_noprogress_timeout converted to microseconds for speed */
     lsquic_time_t                   enp_noprog_timeout;
     lsquic_time_t                   enp_mtu_probe_timer;
-    /* Certs used by gQUIC server: */
-    struct lsquic_hash             *enp_compressed_server_certs;
-    struct lsquic_hash             *enp_server_certs;
-    /* gQUIC server configuration: */
-    struct lsquic_server_config    *enp_server_config;
     /* Serialized subset of server engine transport parameters that is used
      * as SSL QUIC context.
      */

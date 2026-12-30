@@ -11,9 +11,7 @@
 #include "lsquic_hash.h"
 #include "lsquic_conn.h"
 #include "lsquic_packet_common.h"
-#include "lsquic_packet_gquic.h"
 #include "lsquic_packet_in.h"
-#include "lsquic_str.h"
 #include "lsquic_enc_sess.h"
 #include "lsquic_mm.h"
 #include "lsquic_engine_public.h"
@@ -92,9 +90,9 @@ lsquic_conn_quic_version (const lsquic_conn_t *lconn)
 
 
 enum lsquic_crypto_ver
-lsquic_conn_crypto_ver (const lsquic_conn_t *lconn)
+lsquic_conn_crypto_ver (const lsquic_conn_t *UNUSED_lconn)
 {
-    return LSQ_CRY_QUIC;
+    return LSQ_CRY_TLSv13;
 }
 
 
@@ -254,14 +252,6 @@ lsquic_generate_scid (void *ctx, struct lsquic_conn *lconn, uint8_t *cid,
 {
     if (len)
         RAND_bytes(cid, len);
-}
-
-
-void
-lsquic_generate_cid_gquic (lsquic_cid_t *cid)
-{
-    RAND_bytes(cid->idbuf, GQUIC_CID_LEN);
-    cid->len = GQUIC_CID_LEN;
 }
 
 

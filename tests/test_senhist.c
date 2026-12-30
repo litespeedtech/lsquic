@@ -23,11 +23,11 @@ main (void)
     };
     lsquic_packno_t packno;
 
-    lsquic_senhist_init(&hist, 0);
+    lsquic_senhist_init(&hist);
 
-    assert(0 == lsquic_senhist_largest(&hist));
+    assert(UINT64_MAX == lsquic_senhist_largest(&hist));
 
-    for (packno = 1; packno < 100; ++packno)
+    for (packno = 0; packno < 100; ++packno)
         lsquic_senhist_add(&hist, packno);
 
     assert(99 == lsquic_senhist_largest(&hist));

@@ -11,7 +11,7 @@
 #include <sys/types.h>
 
 #define MAX_CID_LEN 20
-#define GQUIC_CID_LEN 8
+#define GQUIC_CID_LEN 8  /* Retained for source compatibility. */
 
 #if defined(_MSC_VER)
 #define ALIGNED_(x) __declspec(align(x))

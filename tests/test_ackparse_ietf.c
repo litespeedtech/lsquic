@@ -11,6 +11,7 @@
 #endif
 
 #include "lsquic_types.h"
+#include "lsquic_int_types.h"
 #include "lsquic_parse.h"
 #include "lsquic_rechist.h"
 #include "lsquic_util.h"
@@ -35,7 +36,7 @@ test_max_ack (void)
     unsigned char buf[1500];
     struct ack_info acki;
 
-    lsquic_rechist_init(&rechist, 0, 0);
+    lsquic_rechist_init(&rechist, 0);
     now = lsquic_time_now();
 
     for (i = 1; i <= 300; ++i)
@@ -89,7 +90,7 @@ test_exact_max_ack (void)
     struct ack_info acki;
     lsquic_packno_t largest;
 
-    lsquic_rechist_init(&rechist, 0, 0);
+    lsquic_rechist_init(&rechist, 0);
     now = lsquic_time_now();
 
     for (i = 1; i <= 256; ++i)
@@ -135,7 +136,7 @@ test_ack_truncation (void)
     struct ack_info acki;
     size_t bufsz;
 
-    lsquic_rechist_init(&rechist, 0, 0);
+    lsquic_rechist_init(&rechist, 0);
     now = lsquic_time_now();
 
     for (i = 1; i <= 300; ++i)

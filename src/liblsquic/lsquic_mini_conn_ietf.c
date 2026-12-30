@@ -114,7 +114,7 @@ imico_get_packet_out (struct ietf_mini_conn *conn,
     }
 
     packet_out = lsquic_packet_out_new(&conn->imc_enpub->enp_mm, NULL, 1,
-            &conn->imc_conn, IQUIC_PACKNO_LEN_1, NULL, NULL, &conn->imc_path,
+            &conn->imc_conn, IQUIC_PACKNO_LEN_1, NULL, &conn->imc_path,
             header_type, 0);
     if (!packet_out)
     {
@@ -235,7 +235,7 @@ imico_maybe_process_params (struct ietf_mini_conn *conn)
         && (conn->imc_flags & (IMC_ENC_SESS_INITED|IMC_HAVE_TP))
                                                     == IMC_ENC_SESS_INITED)
     {
-        params = conn->imc_conn.cn_esf.i->esfi_get_peer_transport_params(
+        params = conn->imc_conn.cn_esf->esfi_get_peer_transport_params(
                                                 conn->imc_conn.cn_enc_session);
         if (params)
         {
@@ -631,7 +631,7 @@ lsquic_mini_conn_ietf_new (struct lsquic_engine_public *enpub,
     conn->imc_conn.cn_cces_mask |= 1u << 1;
     conn->imc_conn.cn_cur_cce_idx = 1;
 
-    conn->imc_conn.cn_flags = LSCONN_MINI|LSCONN_IETF|LSCONN_SERVER;
+    conn->imc_conn.cn_flags = LSCONN_MINI|LSCONN_SERVER;
     conn->imc_conn.cn_version = version;
 
     for (i = 0; i < N_ENC_LEVS; ++i)
@@ -680,7 +680,7 @@ lsquic_mini_conn_ietf_new (struct lsquic_engine_public *enpub,
     else
         conn->imc_path.np_pack_size = IQUIC_MAX_IPv6_PACKET_SZ;
     conn->imc_conn.cn_pf = select_pf_by_ver(version);
-    conn->imc_conn.cn_esf.i = esfi;
+    conn->imc_conn.cn_esf = esfi;
     conn->imc_conn.cn_enc_session = enc_sess;
     conn->imc_conn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
     TAILQ_INIT(&conn->imc_packets_out);
@@ -747,7 +747,7 @@ ietf_mini_conn_ci_destroy (struct lsquic_conn *lconn)
     while ((frame = TAILQ_FIRST(&conn->imc_crypto_frames)))
         imico_drop_stashed_frame(conn, frame);
     if (lconn->cn_enc_session)
-        lconn->cn_esf.i->esfi_destroy(lconn->cn_enc_session);
+        lconn->cn_esf->esfi_destroy(lconn->cn_enc_session);
     LSQ_DEBUG("ietf_mini_conn_ci_destroyed");
     if (conn->imc_flags & IMC_TRECHIST)
         free(conn->imc_recvd_packnos.trechist.hist_elems);
@@ -1170,7 +1170,7 @@ imico_process_crypto_frame (IMICO_PROC_FRAME_ARGS)
 
     if (!(conn->imc_flags & IMC_ENC_SESS_INITED))
     {
-        if (0 != conn->imc_conn.cn_esf.i->esfi_init_server(
+        if (0 != conn->imc_conn.cn_esf->esfi_init_server(
                                             conn->imc_conn.cn_enc_session))
             return 0;
         conn->imc_flags |= IMC_ENC_SESS_INITED;
@@ -1839,7 +1839,7 @@ ietf_mini_conn_ci_packet_in (struct lsquic_conn *lconn,
     }
     if (conn->imc_flags & IMC_HSK_OK)
     {
-        if (lconn->cn_esf.i->esfi_in_init(lconn->cn_enc_session))
+        if (lconn->cn_esf->esfi_in_init(lconn->cn_enc_session))
             LSQ_DEBUG("still in init, defer HANDSHAKE_DONE");
         else if (0 != imico_generate_handshake_done(conn))
             conn->imc_flags |= IMC_ERROR;
@@ -2392,7 +2392,7 @@ ietf_mini_conn_ci_tick (struct lsquic_conn *lconn, lsquic_time_t now)
     }
     else if (conn->imc_flags & IMC_HSK_OK)
     {
-        if (lconn->cn_esf.i->esfi_in_init(lconn->cn_enc_session))
+        if (lconn->cn_esf->esfi_in_init(lconn->cn_enc_session))
             LSQ_DEBUG("still in init, defer HANDSHAKE_DONE");
         else if (0 != imico_generate_handshake_done(conn))
             goto close_on_error;

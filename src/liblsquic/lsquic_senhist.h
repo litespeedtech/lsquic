@@ -28,12 +28,9 @@ typedef struct lsquic_senhist {
 } lsquic_senhist_t;
 
 static inline void
-lsquic_senhist_init (lsquic_senhist_t *hist, unsigned is_ietf)
+lsquic_senhist_init (lsquic_senhist_t *hist)
 {
-    if (is_ietf)
-        (hist)->sh_last_sent = ~0ull;
-    else
-        (hist)->sh_last_sent = 0;
+    hist->sh_last_sent = UINT64_MAX;
 }
 
 #define lsquic_senhist_cleanup(hist)
@@ -63,7 +60,7 @@ lsquic_senhist_init (lsquic_senhist_t *hist, unsigned is_ietf)
 } while (0)
 #endif
 
-/* Returns 0 if no packets have been sent yet */
+/* Returns UINT64_MAX if no packets have been sent yet */
 #define lsquic_senhist_largest(hist) (+(hist)->sh_last_sent)
 
 void

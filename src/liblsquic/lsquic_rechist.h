@@ -44,7 +44,7 @@ struct lsquic_rechist {
 typedef struct lsquic_rechist lsquic_rechist_t;
 
 void
-lsquic_rechist_init (struct lsquic_rechist *, int is_ietf, unsigned max_ranges);
+lsquic_rechist_init (struct lsquic_rechist *, unsigned max_ranges);
 
 void
 lsquic_rechist_cleanup (struct lsquic_rechist *);

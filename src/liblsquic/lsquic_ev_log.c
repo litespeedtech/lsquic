@@ -16,14 +16,10 @@
 #include "lsquic_types.h"
 #include "lsquic_int_types.h"
 #include "lsquic_packet_common.h"
-#include "lsquic_packet_gquic.h"
 #include "lsquic_packet_in.h"
 #include "lsquic_packet_out.h"
 #include "lsquic_parse.h"
-#include "lsquic_frame_common.h"
 #include "lsquic_headers.h"
-#include "lsquic_str.h"
-#include "lsquic_frame_reader.h"
 #include "lsquic_enc_sess.h"
 #include "lsquic_ev_log.h"
 #include "lsquic_sizes.h"
@@ -54,22 +50,12 @@ lsquic_ev_log_packet_in (const lsquic_cid_t *cid,
 {
     unsigned packet_sz;
 
-    switch (packet_in->pi_flags & (PI_FROM_MINI|PI_GQUIC))
-    {
-    case PI_FROM_MINI|PI_GQUIC:
-        LCID("RX packet #%"PRIu64" (mini)", packet_in->pi_packno);
-        break;
-    case PI_FROM_MINI:
+    if (packet_in->pi_flags & PI_FROM_MINI)
         LCID("RX packet #%"PRIu64" %s (mini), ecn: %u",
             packet_in->pi_packno, lsquic_hety2str[packet_in->pi_header_type],
             lsquic_packet_in_ecn(packet_in));
-        break;
-    case PI_GQUIC:
-        packet_sz = packet_in->pi_data_sz
-            + (packet_in->pi_flags & PI_DECRYPTED ? GQUIC_PACKET_HASH_SZ : 0);
-        LCID("RX packet #%"PRIu64", size: %u", packet_in->pi_packno, packet_sz);
-        break;
-    default:
+    else
+    {
         packet_sz = packet_in->pi_data_sz
             + (packet_in->pi_flags & PI_DECRYPTED ? IQUIC_TAG_LEN : 0);
         if (packet_in->pi_flags & PI_LOG_QL_BITS)
@@ -90,7 +76,6 @@ lsquic_ev_log_packet_in (const lsquic_cid_t *cid,
                 lsquic_packet_in_ecn(packet_in),
                 /* spin bit value is only valid for short packet headers */
                 lsquic_packet_in_spin_bit(packet_in), packet_in->pi_path_id);
-        break;
     }
 }
 
@@ -126,45 +111,11 @@ lsquic_ev_log_crypto_frame_in (const lsquic_cid_t *cid,
 
 
 void
-lsquic_ev_log_stop_waiting_frame_in (const lsquic_cid_t *cid,
-                                                        lsquic_packno_t least)
-{
-    LCID("RX STOP_WAITING frame: least unacked packno %"PRIu64, least);
-}
-
-
-void
-lsquic_ev_log_window_update_frame_in (const lsquic_cid_t *cid,
-                                lsquic_stream_id_t stream_id, uint64_t offset)
-{
-    LCID("RX WINDOW_UPDATE frame: stream %"PRIu64"; offset %"PRIu64,
-        stream_id, offset);
-}
-
-
-void
-lsquic_ev_log_blocked_frame_in (const lsquic_cid_t *cid,
-                                            lsquic_stream_id_t stream_id)
-{
-    LCID("RX BLOCKED frame: stream %"PRIu64, stream_id);
-}
-
-
-void
 lsquic_ev_log_connection_close_frame_in (const lsquic_cid_t *cid,
                     uint64_t error_code, int reason_len, const char *reason)
 {
     LCID("RX CONNECTION_CLOSE frame: error code %"PRIu64", reason: %.*s",
         error_code, reason_len, reason);
-}
-
-
-void
-lsquic_ev_log_goaway_frame_in (const lsquic_cid_t *cid, uint32_t error_code,
-            lsquic_stream_id_t stream_id, int reason_len, const char *reason)
-{
-    LCID("RX GOAWAY frame: error code %"PRIu32", stream %"PRIu64
-        ", reason: %.*s", error_code, stream_id, reason_len, reason);
 }
 
 
@@ -204,11 +155,10 @@ void
 lsquic_ev_log_packet_created (const lsquic_cid_t *cid,
                                 const struct lsquic_packet_out *packet_out)
 {
-    LCID("created packet #%"PRIu64" %s; flags: version=%d, nonce=%d, conn_id=%d",
+    LCID("created packet #%"PRIu64" %s; flags: version=%d, conn_id=%d",
         packet_out->po_packno,
         lsquic_hety2str[packet_out->po_header_type],
         !!(packet_out->po_flags & PO_VERSION),
-        !!(packet_out->po_flags & PO_NONCE),
         !!(packet_out->po_flags & PO_CONN_ID));
 }
 
@@ -224,17 +174,7 @@ lsquic_ev_log_packet_sent (const lsquic_cid_t *cid,
     else if (lsquic_packet_out_retry(packet_out))
         LCID("TX stateless retry packet, size %hu", packet_out->po_data_sz);
     else if (lsquic_packet_out_pubres(packet_out))
-        LCID("TX public reset packet, size %hu", packet_out->po_data_sz);
-    else if (packet_out->po_lflags & POL_GQUIC)
-        LCID("TX packet #%"PRIu64" (%s), size %hu",
-            packet_out->po_packno,
-                /* Frame types is a list of different frames types contained
-                 * in the packet, no more.  Count and order of frames is not
-                 * printed.
-                 */
-                lsquic_frame_types_to_str(frames, sizeof(frames),
-                                          packet_out->po_frame_types),
-             packet_out->po_enc_data_sz);
+        LCID("TX stateless reset packet, size %hu", packet_out->po_data_sz);
     else if (packet_out->po_lflags & POL_LOG_QL_BITS)
         LCID("TX packet #%"PRIu64" %s (%s), size %hu, "
             "ecn: %u, spin: %d; kp: %u, path: %hhu, flags: %u; "
@@ -288,38 +228,6 @@ lsquic_ev_log_packet_not_sent (const lsquic_cid_t *cid,
             lsquic_frame_types_to_str(frames, sizeof(frames),
                                       packet_out->po_frame_types),
             packet_out->po_enc_data_sz);
-}
-
-
-void
-lsquic_ev_log_http_headers_in (const lsquic_cid_t *cid, int is_server,
-                                        const struct uncompressed_headers *uh)
-{
-    const struct http1x_headers *h1h;
-    const char *cr, *p;
-
-    if (uh->uh_flags & UH_PP)
-        LCID("read push promise; stream %"PRIu64", promised stream %"PRIu64,
-            uh->uh_stream_id, uh->uh_oth_stream_id);
-    else
-        LCID("read %s headers; stream: %"PRIu64", depends on stream: %"PRIu64
-            ", weight: %hu, exclusive: %d, fin: %d",
-            is_server ? "request" : "response",
-            uh->uh_stream_id, uh->uh_oth_stream_id, uh->uh_weight,
-            (int) uh->uh_exclusive, !!(uh->uh_flags & UH_FIN));
-
-    if (uh->uh_flags & UH_H1H)
-    {
-        h1h = uh->uh_hset;
-        for (p = h1h->h1h_buf; p < h1h->h1h_buf + h1h->h1h_size; p = cr + 2)
-        {
-            cr = strchr(p, '\r');
-            if (cr && cr > p)
-                LCID("  %.*s", (int) (cr - p), p);
-            else
-                break;
-        }
-    }
 }
 
 
@@ -472,53 +380,11 @@ lsquic_ev_log_generated_new_connection_id_frame (const lsquic_cid_t *cid,
 
 
 void
-lsquic_ev_log_generated_stop_waiting_frame (const lsquic_cid_t *cid,
-                                            lsquic_packno_t lunack)
-{
-    LCID("generated STOP_WAITING frame; least unacked: %"PRIu64, lunack);
-}
-
-
-void
 lsquic_ev_log_generated_stop_sending_frame (const lsquic_cid_t *cid,
                             lsquic_stream_id_t stream_id, uint16_t error_code)
 {
     LCID("generated STOP_SENDING frame; stream ID: %"PRIu64"; error code: "
                                             "%"PRIu16, stream_id, error_code);
-}
-
-
-void
-lsquic_ev_log_generated_http_headers (const lsquic_cid_t *cid,
-                    lsquic_stream_id_t stream_id,
-                    int is_server, const struct http_prio_frame *prio_frame,
-                    const struct lsquic_http_headers *headers)
-{
-    lsquic_stream_id_t dep_stream_id;
-    int exclusive, i;
-    unsigned short weight;
-
-    if (is_server)
-        LCID("generated HTTP response HEADERS for stream %"PRIu64, stream_id);
-    else
-    {
-        memcpy(&dep_stream_id, prio_frame->hpf_stream_id, 4);
-        dep_stream_id = htonl(dep_stream_id);
-        exclusive = dep_stream_id >> 31;
-        dep_stream_id &= ~(1 << 31);
-        weight = prio_frame->hpf_weight + 1;
-        LCID("generated HTTP request HEADERS for stream %"PRIu64
-            ", dep stream: %"PRIu64", weight: %hu, exclusive: %d", stream_id,
-            dep_stream_id, weight, exclusive);
-    }
-
-    for (i = 0; i < headers->count; ++i)
-        if (headers->headers[i].buf)
-            LCID("  %.*s: %.*s",
-                (int)    headers->headers[i].name_len,
-                lsxpack_header_get_name(&headers->headers[i]),
-                (int)    headers->headers[i].val_len,
-                lsxpack_header_get_value(&headers->headers[i]));
 }
 
 
@@ -542,14 +408,6 @@ void
 lsquic_ev_log_sess_resume (const lsquic_cid_t *cid)
 {
     LCID("sess_resume successful");
-}
-
-
-void
-lsquic_ev_log_check_certs (const lsquic_cid_t *cid, const lsquic_str_t **certs,
-                                                                size_t count)
-{
-    LCID("check certs");
 }
 
 

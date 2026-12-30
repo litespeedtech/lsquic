@@ -21,7 +21,7 @@ test4 (void)
     const struct lsquic_packno_range *range;
     lsquic_packno_t packno;
 
-    lsquic_rechist_init(&rechist, 0, 0);
+    lsquic_rechist_init(&rechist, 0);
 
     for (packno = 11917; packno <= 11941; ++packno)
         lsquic_rechist_received(&rechist, packno, 0);
@@ -117,7 +117,7 @@ rechist2str (lsquic_rechist_t *rechist, char *buf, size_t bufsz)
 
 
 static void
-test_range_copy (struct lsquic_rechist *orig, int ietf)
+test_range_copy (struct lsquic_rechist *orig)
 {
     char orig_str[0x1000], new_str[0x1000];
     struct lsquic_rechist new;
@@ -125,7 +125,7 @@ test_range_copy (struct lsquic_rechist *orig, int ietf)
 
     rechist2str(orig, orig_str, sizeof(orig_str));
 
-    lsquic_rechist_init(&new, ietf, 0);
+    lsquic_rechist_init(&new, 0);
     lsquic_rechist_copy_ranges(&new, orig,
         (const struct lsquic_packno_range * (*) (void *)) lsquic_rechist_first,
         (const struct lsquic_packno_range * (*) (void *)) lsquic_rechist_next);
@@ -136,7 +136,7 @@ test_range_copy (struct lsquic_rechist *orig, int ietf)
     /* This tests that lower-numbered ranges do not overwrite higher-numbered
      * ranges.
      */
-    lsquic_rechist_init(&new, ietf, 10);
+    lsquic_rechist_init(&new, 10);
     lsquic_rechist_copy_ranges(&new, orig,
         (const struct lsquic_packno_range * (*) (void *)) lsquic_rechist_first,
         (const struct lsquic_packno_range * (*) (void *)) lsquic_rechist_next);
@@ -153,7 +153,7 @@ test5 (void)
     lsquic_rechist_t rechist;
     char buf[100];
 
-    lsquic_rechist_init(&rechist, 0, 0);
+    lsquic_rechist_init(&rechist, 0);
 
     lsquic_rechist_received(&rechist, 1, 0);
     /* Packet 2 omitted because it could not be decrypted */
@@ -181,7 +181,7 @@ test5 (void)
     assert(0 == strcmp(buf, "[12-12][10-10][8-6][4-3][1-1]"));
 
     lsquic_rechist_received(&rechist, 9, 0);
-    test_range_copy(&rechist, 0);
+    test_range_copy(&rechist);
 
     rechist2str(&rechist, buf, sizeof(buf));
     assert(0 == strcmp(buf, "[12-12][10-6][4-3][1-1]"));
@@ -208,7 +208,7 @@ test6 (void)
     lsquic_time_t time = 12087061905875ULL;
     unsigned i;
 
-    lsquic_rechist_init(&rechist, 0, 0);
+    lsquic_rechist_init(&rechist, 0);
 
     for (i = 0; i <= 3; i++)
         lsquic_rechist_received(&rechist, i, (time += (i * 10)));
@@ -245,7 +245,7 @@ test_rand_sequence (unsigned seed, unsigned max)
     enum received_st st;
     unsigned i, count;
 
-    lsquic_rechist_init(&rechist, 1, max);
+    lsquic_rechist_init(&rechist, max);
     srand(seed);
 
     for (i = 0; i < 10000; ++i)
@@ -254,7 +254,7 @@ test_rand_sequence (unsigned seed, unsigned max)
         assert(st == REC_ST_OK || st == REC_ST_DUP);
     }
 
-    test_range_copy(&rechist, 1);
+    test_range_copy(&rechist);
 
     range = lsquic_rechist_first(&rechist);
     assert(range);
@@ -304,7 +304,7 @@ test_shuffle_1000 (unsigned seed)
     struct shuffle_elem *els;
 
     els = malloc(sizeof(els[0]) * 10000);
-    lsquic_rechist_init(&rechist, 1, 0);
+    lsquic_rechist_init(&rechist, 0);
     srand(seed);
 
     for (i = 0; i < 10000; ++i)
@@ -320,7 +320,7 @@ test_shuffle_1000 (unsigned seed)
         st = lsquic_rechist_received(&rechist, els[i].packno, 0);
         assert(st == REC_ST_OK || st == REC_ST_DUP);
     }
-    test_range_copy(&rechist, 1);
+    test_range_copy(&rechist);
 
     range = lsquic_rechist_first(&rechist);
     assert(range);
@@ -342,11 +342,11 @@ main (void)
     unsigned i;
     const struct lsquic_packno_range *range;
 
-    lsquic_rechist_init(&rechist, 0, 0);
+    lsquic_rechist_init(&rechist, 0);
 
     lsquic_time_t now = 1234;
     st = lsquic_rechist_received(&rechist, 0, now);
-    assert(("inserting packet number zero results in error", st == REC_ST_ERR));
+    assert(("inserting packet number zero is successful", st == REC_ST_OK));
 
     st = lsquic_rechist_received(&rechist, 1, now);
     assert(("inserting packet number one is successful", st == REC_ST_OK));
@@ -357,7 +357,7 @@ main (void)
 
     range = lsquic_rechist_first(&rechist);
     assert(("first range returned correctly", range));
-    assert(("first range low value checks out", range->low == 1));
+    assert(("first range low value checks out", range->low == 0));
     assert(("first range high value checks out", range->high == 1));
     range = lsquic_rechist_next(&rechist);
     assert(("second range does not exist", !range));
@@ -374,7 +374,7 @@ main (void)
     assert(("first range high value checks out", range->high == 5));
     range = lsquic_rechist_next(&rechist);
     assert(("second range returned correctly", range));
-    assert(("second range low value checks out", range->low == 1));
+    assert(("second range low value checks out", range->low == 0));
     assert(("second range high value checks out", range->high == 1));
     range = lsquic_rechist_next(&rechist);
     assert(("third range does not exist", !range));

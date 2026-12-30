@@ -27,7 +27,6 @@
 #define TRUNC_SZ 40
 #define FORMAT_PROBLEM(lb, len, max) ((lb < 0) || (lb + len >= max))
 
-/* TODO: display GQUIC CIDs in Chrome-compatible format */
 
 static enum lsquic_logger_timestamp_style g_llts = LLTS_NONE;
 
@@ -66,15 +65,10 @@ enum lsq_log_level lsq_log_levels[N_LSQUIC_LOGGER_MODULES] = {
     [LSQLM_SFCW]        = LSQ_LOG_WARN,
     [LSQLM_SENDCTL]     = LSQ_LOG_WARN,
     [LSQLM_ALARMSET]    = LSQ_LOG_WARN,
-    [LSQLM_CRYPTO]      = LSQ_LOG_WARN,
     [LSQLM_HANDSHAKE]   = LSQ_LOG_WARN,
-    [LSQLM_HSK_ADAPTER] = LSQ_LOG_WARN,
     [LSQLM_BBR]         = LSQ_LOG_WARN,
     [LSQLM_BBR3]        = LSQ_LOG_WARN,
     [LSQLM_CUBIC]       = LSQ_LOG_WARN,
-    [LSQLM_HEADERS]     = LSQ_LOG_WARN,
-    [LSQLM_FRAME_READER]= LSQ_LOG_WARN,
-    [LSQLM_FRAME_WRITER]= LSQ_LOG_WARN,
     [LSQLM_MINI_CONN]   = LSQ_LOG_WARN,
     [LSQLM_TOKGEN]      = LSQ_LOG_WARN,
     [LSQLM_ENG_HIST]    = LSQ_LOG_WARN,
@@ -112,15 +106,10 @@ const char *const lsqlm_to_str[N_LSQUIC_LOGGER_MODULES] = {
     [LSQLM_SFCW]        = "sfcw",
     [LSQLM_SENDCTL]     = "sendctl",
     [LSQLM_ALARMSET]    = "alarmset",
-    [LSQLM_CRYPTO]      = "crypto",
     [LSQLM_HANDSHAKE]   = "handshake",
-    [LSQLM_HSK_ADAPTER] = "hsk-adapter",
     [LSQLM_BBR]         = "bbr",
     [LSQLM_BBR3]        = "bbr3",
     [LSQLM_CUBIC]       = "cubic",
-    [LSQLM_HEADERS]     = "headers",
-    [LSQLM_FRAME_READER]= "frame-reader",
-    [LSQLM_FRAME_WRITER]= "frame-writer",
     [LSQLM_MINI_CONN]   = "mini-conn",
     [LSQLM_TOKGEN]      = "tokgen",
     [LSQLM_ENG_HIST]    = "eng-hist",

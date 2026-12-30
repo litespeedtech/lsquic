@@ -37,6 +37,7 @@
 #include "lsquic_mm.h"
 #include "lsquic_conn_public.h"
 #include "lsquic_logger.h"
+#include "lsquic_int_types.h"
 #include "lsquic_parse.h"
 #include "lsquic_conn.h"
 #include "lsquic_engine_public.h"
@@ -210,20 +211,12 @@ static struct conn_stats s_conn_stats;
 
 static void
 init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
-        unsigned initial_stream_window, enum stream_ctor_flags addl_ctor_flags)
+                                                unsigned initial_stream_window)
 {
-    unsigned flags = 0;
     int s;
     memset(tobjs, 0, sizeof(*tobjs));
     LSCONN_INITIALIZE(&tobjs->lconn);
-    if (addl_ctor_flags & SCF_IETF)
-    {
-        tobjs->lconn.cn_version = LSQVER_I001;
-        tobjs->lconn.cn_flags |= LSCONN_IETF;
-        flags = SC_IETF;
-    }
-    else
-        tobjs->lconn.cn_version = LSQVER_043;
+    tobjs->lconn.cn_version = LSQVER_I001;
     tobjs->lconn.cn_pf = select_pf_by_ver(tobjs->lconn.cn_version);
     tobjs->lconn.cn_esf_c = select_esf_common_by_ver(tobjs->lconn.cn_version);
     network_path.np_pack_size = IQUIC_MAX_IPv4_PACKET_SZ;
@@ -251,23 +244,19 @@ init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
     tobjs->eng_pub.enp_settings.es_max_header_sets =
                                          LSQUIC_DF_MAX_HEADER_SETS_CLIENT;
     lsquic_send_ctl_init(&tobjs->send_ctl, &tobjs->alset, &tobjs->eng_pub,
-                                    &tobjs->ver_neg, &tobjs->conn_pub, flags);
+                                    &tobjs->ver_neg, &tobjs->conn_pub, 0);
     tobjs->stream_if = &stream_if;
     tobjs->stream_if_ctx = NULL;
-    tobjs->ctor_flags = SCF_CALL_ON_NEW|SCF_DI_AUTOSWITCH|SCF_HTTP
-                      |addl_ctor_flags;
-    if ((1 << tobjs->lconn.cn_version) & LSQUIC_IETF_VERSIONS)
-    {
-        lsquic_qeh_init(&tobjs->qeh, &tobjs->lconn);
-        s = lsquic_qeh_settings(&tobjs->qeh, 0, 0, 0, 0);
-        assert(0 == s);
-        tobjs->conn_pub.u.ietf.qeh = &tobjs->qeh;
-        tobjs->conn_pub.enpub->enp_hsi_if  = lsquic_http1x_if;
-        tobjs->conn_pub.enpub->enp_hsi_ctx = &ctor_ctx;
-        lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, 0,
-                                    tobjs->conn_pub.enpub, 0, 0);
-        tobjs->conn_pub.u.ietf.qdh = &tobjs->qdh;
-    }
+    tobjs->ctor_flags = SCF_CALL_ON_NEW|SCF_DI_AUTOSWITCH|SCF_HTTP;
+    lsquic_qeh_init(&tobjs->qeh, &tobjs->lconn);
+    s = lsquic_qeh_settings(&tobjs->qeh, 0, 0, 0, 0);
+    assert(0 == s);
+    tobjs->conn_pub.qeh = &tobjs->qeh;
+    tobjs->conn_pub.enpub->enp_hsi_if  = lsquic_http1x_if;
+    tobjs->conn_pub.enpub->enp_hsi_ctx = &ctor_ctx;
+    lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, 0,
+                                tobjs->conn_pub.enpub, 0, 0);
+    tobjs->conn_pub.qdh = &tobjs->qdh;
 }
 
 
@@ -278,11 +267,8 @@ deinit_test_objs (struct test_objs *tobjs)
     lsquic_send_ctl_cleanup(&tobjs->send_ctl);
     lsquic_malo_destroy(tobjs->conn_pub.packet_out_malo);
     lsquic_mm_cleanup(&tobjs->eng_pub.enp_mm);
-    if ((1 << tobjs->lconn.cn_version) & LSQUIC_IETF_VERSIONS)
-    {
-        lsquic_qeh_cleanup(&tobjs->qeh);
-        lsquic_qdh_cleanup(&tobjs->qdh);
-    }
+    lsquic_qeh_cleanup(&tobjs->qeh);
+    lsquic_qdh_cleanup(&tobjs->qdh);
 }
 
 
@@ -344,7 +330,7 @@ test_flushes_and_closes (void)
     /* For our tests purposes, we treat headers as an opaque object */
     struct lsquic_http_headers *headers = (void *) 1;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     stream = new_stream(&tobjs, 0, 0x1000);
     test_vals.status = QWH_FULL;
@@ -438,7 +424,7 @@ test_rejects_pending_header_overwrite (void)
     /* For our tests purposes, we treat headers as an opaque object */
     struct lsquic_http_headers *headers = (void *) 1;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     stream = new_stream(&tobjs, 4 * __LINE__, 0x1000);
     test_vals.status = QWH_PARTIAL;
@@ -480,7 +466,7 @@ test_partially_flushed_header_is_not_writeable (void)
     /* For our tests purposes, we treat headers as an opaque object */
     struct lsquic_http_headers *headers = (void *) 1;
 
-    init_test_objs(&tobjs, 0x1000, stream_window, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, stream_window);
 
     stream = new_stream(&tobjs, 4 * __LINE__, stream_window);
     test_vals.status = QWH_FULL;
@@ -519,7 +505,7 @@ test_failed_header_stash_rolls_back_state (void)
     /* For our tests purposes, we treat headers as an opaque object */
     struct lsquic_http_headers *headers = (void *) 1;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     stream = new_stream(&tobjs, 0, 0x1000);
     test_vals.status = QWH_PARTIAL;
@@ -559,7 +545,7 @@ test_failed_partial_header_stash_resets_stream (void)
     /* For our tests purposes, we treat headers as an opaque object */
     struct lsquic_http_headers *headers = (void *) 1;
 
-    init_test_objs(&tobjs, 0x1000, stream_window, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, stream_window);
 
     stream = new_stream(&tobjs, 0, stream_window);
     test_vals.status = QWH_FULL;
@@ -598,7 +584,7 @@ test_headers_wantwrite_restoration (const int want_write)
     /* For our tests purposes, we treat headers as an opaque object */
     struct lsquic_http_headers *headers = (void *) 1;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     /* Mock server side stream cycle */
 
@@ -696,7 +682,7 @@ test_later_headers_wait_for_encoder (const int want_write)
     /* For our tests purposes, we treat headers as an opaque object */
     struct lsquic_http_headers *headers = (void *) 1;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     stream = new_stream(&tobjs, 4 * __LINE__, 0x1000);
 
@@ -780,7 +766,7 @@ test_stop_sending_while_later_headers_pending (void)
     /* For our tests purposes, we treat headers as an opaque object */
     struct lsquic_http_headers *headers = (void *) 1;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     stream = new_stream(&tobjs, 4 * __LINE__, 0x1000);
 
@@ -869,7 +855,7 @@ new_frame_in (struct test_objs *tobjs, size_t off, size_t sz, int fin)
  * available.
  */
 static void
-test_read_headers (int ietf, int use_hset)
+test_read_headers (int use_hset)
 {
     struct test_objs tobjs;
     struct lsquic_stream *stream;
@@ -879,7 +865,7 @@ test_read_headers (int ietf, int use_hset)
     void *hset;
     unsigned char buf[1];
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, ietf ? SCF_IETF : 0);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     stream = new_stream(&tobjs, 0, 0x1000);
     frame = new_frame_in(&tobjs, 0, 35, 1);
@@ -895,12 +881,6 @@ test_read_headers (int ietf, int use_hset)
     {
         nr = lsquic_stream_read(stream, buf, sizeof(buf));
         assert(-1 == nr);
-        /* In GQUIC mode, the error is that the headers are no available yet.
-         * In IETF mode, the error is that we hit EOF unexpectedly -- as headers
-         * are sent on the same stream in HEADERS frame.
-         */
-        if (!ietf)
-            assert(EWOULDBLOCK == errno);
     }
 
     lsquic_stream_destroy(stream);
@@ -910,7 +890,7 @@ test_read_headers (int ietf, int use_hset)
 
 
 static void
-test_multiple_hsets_fifo (int ietf)
+test_multiple_hsets_fifo (void)
 {
     struct test_objs tobjs;
     struct lsquic_stream *stream;
@@ -920,7 +900,7 @@ test_multiple_hsets_fifo (int ietf)
     unsigned i;
     int s;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, ietf ? SCF_IETF : 0);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
     tobjs.stream_if = &stream_if_on_hset;
     tobjs.eng_pub.enp_settings.es_max_header_sets = sizeof(hsets);
 
@@ -960,64 +940,6 @@ test_multiple_hsets_fifo (int ietf)
 
 
 static void
-test_gquic_hset_limit_at (unsigned limit)
-{
-    struct test_objs tobjs;
-    struct lsquic_stream *stream;
-    struct uncompressed_headers *uh;
-    char hsets[4];
-    void *hset;
-    unsigned i;
-    int s;
-
-    assert(limit < sizeof(hsets));
-    init_test_objs(&tobjs, 0x1000, 0x1000, 0);
-    tobjs.stream_if = &stream_if_on_hset;
-    tobjs.eng_pub.enp_settings.es_max_header_sets = limit;
-
-    s_on_hset_in_count = 0;
-    stream = new_stream(&tobjs, 4 * __LINE__, 0x1000);
-
-    for (i = 0; i <= limit; ++i)
-    {
-        uh = calloc(1, sizeof(*uh));
-        *uh = (struct uncompressed_headers) {
-            .uh_stream_id   = stream->id,
-            .uh_hset        = &hsets[i],
-        };
-        s = lsquic_stream_uh_in(stream, uh);
-        if (i < limit)
-            assert(s == 0);
-        else
-        {
-            assert(s == -1);
-            free(uh);
-        }
-        assert(s_on_hset_in_count == i + (i < limit));
-    }
-
-    for (i = 0; i < limit; ++i)
-    {
-        hset = lsquic_stream_get_hset(stream);
-        assert(hset == &hsets[i]);
-    }
-    assert(lsquic_stream_get_hset(stream) == NULL);
-
-    lsquic_stream_destroy(stream);
-    deinit_test_objs(&tobjs);
-}
-
-
-static void
-test_gquic_hset_limit (void)
-{
-    test_gquic_hset_limit_at(1);
-    test_gquic_hset_limit_at(2);
-    test_gquic_hset_limit_at(3);
-}
-
-
-static void
 test_read_headers_http1x_case (const unsigned char *field_line,
                                     size_t field_line_sz, const char *expected)
 {
@@ -1038,7 +960,7 @@ test_read_headers_http1x_case (const unsigned char *field_line,
     headers_frame[3] = 0x00;
     memcpy(headers_frame + 4, field_line, field_line_sz);
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     stream = new_stream(&tobjs, 0, 0x1000);
     frame = new_frame_in(&tobjs, 0, 4 + field_line_sz, 1);
@@ -1097,7 +1019,7 @@ test_hq_filter_error_is_readable (void)
     ssize_t nr;
     int s;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     stream = new_stream(&tobjs, 0, 0x1000);
     frame = new_frame_in(&tobjs, 0, sizeof(empty_headers_frame), 0);
@@ -1135,7 +1057,7 @@ test_hq_filter_error_with_gap (void)
     ssize_t nr;
     int s;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
 
     stream = new_stream(&tobjs, 0, 0x1000);
     stream->data_in->di_if->di_destroy(stream->data_in);
@@ -1186,7 +1108,7 @@ test_hq_filter_truncated_data_frame (int truncated)
     size_t total;
     int s;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
     s_n_aborts = 0;
     s_abort_code = 0;
 
@@ -1248,7 +1170,7 @@ test_hq_filter_consecutive_truncated_data_frame (unsigned missing)
     size_t total;
     int s;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
     s_n_aborts = 0;
     s_abort_code = 0;
 
@@ -1335,7 +1257,7 @@ test_hq_filter_truncated_data_frame_split (void)
     };
     int s;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
     truncated_stream_if.on_read = on_truncated_read;
     tobjs.stream_if = &truncated_stream_if;
     tobjs.eng_pub.enp_settings.es_progress_check = LSQUIC_DF_PROGRESS_CHECK;
@@ -1382,7 +1304,7 @@ test_hq_filter_truncated_data_frame_late_fin (void)
     };
     ssize_t nr;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
     s_n_aborts = 0;
     s_abort_code = 0;
     s_truncated_fin_calls = 0;
@@ -1438,7 +1360,7 @@ test_other_stream_filter (void)
     unsigned char buf[8];
     ssize_t nr;
 
-    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    init_test_objs(&tobjs, 0x1000, 0x1000);
     tobjs.ctor_flags &= ~SCF_HTTP;
     stream = new_stream(&tobjs, 0, 0x1000);
     stream->sm_sfi = &other_filter;
@@ -1490,13 +1412,9 @@ main (int argc, char **argv)
     test_later_headers_wait_for_encoder(0);
     test_later_headers_wait_for_encoder(1);
     test_stop_sending_while_later_headers_pending();
-    test_read_headers(0, 0);
-    test_read_headers(0, 1);
-    test_read_headers(1, 0);
-    test_read_headers(1, 1);
-    test_multiple_hsets_fifo(0);
-    test_multiple_hsets_fifo(1);
-    test_gquic_hset_limit();
+    test_read_headers(0);
+    test_read_headers(1);
+    test_multiple_hsets_fifo();
     test_read_headers_http1x();
     test_hq_filter_error_is_readable();
     test_hq_filter_error_with_gap();

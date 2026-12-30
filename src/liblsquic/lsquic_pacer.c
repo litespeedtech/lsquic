@@ -11,7 +11,6 @@
 #include "lsquic_int_types.h"
 #include "lsquic_pacer.h"
 #include "lsquic_packet_common.h"
-#include "lsquic_packet_gquic.h"
 #include "lsquic_packet_out.h"
 #include "lsquic_util.h"
 

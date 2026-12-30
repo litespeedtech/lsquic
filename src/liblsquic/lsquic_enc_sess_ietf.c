@@ -454,6 +454,16 @@ decode_packno (lsquic_packno_t max_packno, lsquic_packno_t packno,
 }
 
 
+#ifndef NDEBUG
+lsquic_packno_t
+lsquic_test_decode_packno (lsquic_packno_t truncated, unsigned len,
+                                                    lsquic_packno_t largest)
+{
+    return decode_packno(largest, truncated, len * 8);
+}
+#endif
+
+
 static lsquic_packno_t
 strip_hp (struct enc_sess_iquic *enc_sess,
         struct header_prot *hp,
@@ -1125,9 +1135,6 @@ log_crypto_pair (const struct enc_sess_iquic *enc_sess,
 
 
 static const unsigned char *const lsquic_ver2salt[N_LSQVER] = {
-    [LSQVER_043] = HSK_SALT_PRE29,
-    [LSQVER_046] = HSK_SALT_PRE29,
-    [LSQVER_050] = HSK_SALT_PRE29,
     [LSQVER_ID29] = HSK_SALT_PRE33,
     [LSQVER_I001] = HSK_SALT,
     [LSQVER_I002] = HSK_SALT_V2,

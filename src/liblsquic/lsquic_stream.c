@@ -34,7 +34,6 @@
 #include "lsquic_conn_public.h"
 #include "lsquic_util.h"
 #include "lsquic_mm.h"
-#include "lsquic_headers_stream.h"
 #include "lsquic_conn.h"
 #include "lsquic_data_in_if.h"
 #include "lsquic_parse.h"
@@ -108,9 +107,6 @@ static enum swtp_status
 stream_write_to_packet_std (struct frame_gen_ctx *fg_ctx, const size_t size);
 
 static enum swtp_status
-stream_write_to_packet_hsk (struct frame_gen_ctx *fg_ctx, const size_t size);
-
-static enum swtp_status
 stream_write_to_packet_crypto (struct frame_gen_ctx *fg_ctx, const size_t size);
 
 static size_t
@@ -133,9 +129,6 @@ hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame);
 
 static int
 stream_readable_non_http (struct lsquic_stream *stream);
-
-static int
-stream_readable_http_gquic (struct lsquic_stream *stream);
 
 static int
 stream_readable_http_ietf (struct lsquic_stream *stream);
@@ -349,17 +342,6 @@ stream_crypto_frame_header_sz (const struct lsquic_stream *stream,
 }
 
 
-/* GQUIC-only function */
-static int
-stream_is_hsk (const struct lsquic_stream *stream)
-{
-    if (stream->sm_bflags & SMBF_IETF)
-        return 0;
-    else
-        return lsquic_stream_is_crypto(stream);
-}
-
-
 /* This function's only job is to change the allocated packet's header
  * type to HETY_0RTT when stream frames are written before handshake
  * is complete.
@@ -462,58 +444,26 @@ lsquic_stream_new (lsquic_stream_id_t id,
     if (!initial_window)
         initial_window = 16 * 1024;
 
-    if (ctor_flags & SCF_IETF)
+    cfcw = &conn_pub->cfcw;
+    stream->sm_bflags |= SMBF_CONN_LIMITED;
+    if (ctor_flags & SCF_HTTP)
     {
-        cfcw = &conn_pub->cfcw;
-        stream->sm_bflags |= SMBF_CONN_LIMITED;
-        if (ctor_flags & SCF_HTTP)
-        {
-            stream->sm_write_avail = stream_write_avail_with_headers;
-            stream->sm_readable = stream_readable_http_ietf;
-            stream->sm_sfi = &hq_stream_filter_if;
-        }
-        else
-            stream->sm_readable = stream_readable_non_http;
-        if ((ctor_flags & (SCF_HTTP|SCF_HTTP_PRIO))
-                                                == (SCF_HTTP|SCF_HTTP_PRIO))
-            lsquic_stream_set_priority_internal(stream, LSQUIC_DEF_HTTP_URGENCY);
-        else
-            lsquic_stream_set_priority_internal(stream,
-                                            LSQUIC_STREAM_DEFAULT_PRIO);
-        stream->sm_write_to_packet = stream_write_to_packet_std;
-        stream->sm_frame_header_sz = stream_stream_frame_header_sz;
+        stream->sm_write_avail = stream_write_avail_with_headers;
+        stream->sm_readable = stream_readable_http_ietf;
+        stream->sm_sfi = &hq_stream_filter_if;
     }
     else
-    {
-        if (ctor_flags & SCF_CRITICAL)
-            cfcw = NULL;
-        else
-        {
-            cfcw = &conn_pub->cfcw;
-            stream->sm_bflags |= SMBF_CONN_LIMITED;
-            lsquic_stream_set_priority_internal(stream,
-                                                LSQUIC_STREAM_DEFAULT_PRIO);
-        }
-        if (stream->sm_bflags & SMBF_USE_HEADERS)
-            stream->sm_readable = stream_readable_http_gquic;
-        else
-            stream->sm_readable = stream_readable_non_http;
-        if (ctor_flags & SCF_CRYPTO_FRAMES)
-        {
-            stream->sm_frame_header_sz = stream_crypto_frame_header_sz;
-            stream->sm_write_to_packet = stream_write_to_packet_crypto;
-        }
-        else
-        {
-            if (stream_is_hsk(stream))
-                stream->sm_write_to_packet = stream_write_to_packet_hsk;
-            else
-                stream->sm_write_to_packet = stream_write_to_packet_std;
-            stream->sm_frame_header_sz = stream_stream_frame_header_sz;
-        }
-    }
+        stream->sm_readable = stream_readable_non_http;
+    if ((ctor_flags & (SCF_HTTP|SCF_HTTP_PRIO))
+                                            == (SCF_HTTP|SCF_HTTP_PRIO))
+        lsquic_stream_set_priority_internal(stream, LSQUIC_DEF_HTTP_URGENCY);
+    else
+        lsquic_stream_set_priority_internal(stream,
+                                        LSQUIC_STREAM_DEFAULT_PRIO);
+    stream->sm_write_to_packet = stream_write_to_packet_std;
+    stream->sm_frame_header_sz = stream_stream_frame_header_sz;
 
-    if ((stream->sm_bflags & (SMBF_SERVER|SMBF_IETF)) == SMBF_IETF
+    if (!(stream->sm_bflags & SMBF_SERVER)
                     && !(conn_pub->lconn->cn_flags & LSCONN_HANDSHAKE_DONE))
     {
         LSQ_DEBUG("use wrapper \"get packet for stream\" function");
@@ -549,7 +499,7 @@ lsquic_stream_new_crypto (enum enc_level enc_level,
     if (!stream)
         return NULL;
 
-    stream->sm_bflags |= SMBF_CRYPTO|SMBF_IETF;
+    stream->sm_bflags |= SMBF_CRYPTO;
     stream->sm_enc_level = enc_level;
     /* We allow buffering of up to 16 KB of CRYPTO data (I guess we could
      * make this configurable?).  The window is opened (without sending
@@ -671,11 +621,10 @@ lsquic_stream_destroy (lsquic_stream_t *stream)
     if (stream->sm_qflags & SMQF_SERVICE_FLAGS)
         TAILQ_REMOVE(&stream->conn_pub->service_streams, stream, next_service_stream);
     if (stream->sm_qflags & SMQF_QPACK_DEC)
-        lsquic_qdh_cancel_stream(stream->conn_pub->u.ietf.qdh, stream);
-    else if ((stream->sm_bflags & (SMBF_IETF|SMBF_USE_HEADERS))
-                                            == (SMBF_IETF|SMBF_USE_HEADERS)
+        lsquic_qdh_cancel_stream(stream->conn_pub->qdh, stream);
+    else if ((stream->sm_bflags & SMBF_USE_HEADERS)
             && !(stream->stream_flags & STREAM_FIN_REACHED))
-        lsquic_qdh_cancel_stream_id(stream->conn_pub->u.ietf.qdh, stream->id);
+        lsquic_qdh_cancel_stream_id(stream->conn_pub->qdh, stream->id);
     drop_buffered_data(stream);
     lsquic_sfcw_consume_rem(&stream->fc);
     drop_frames_in(stream);
@@ -805,15 +754,6 @@ stream_readable_non_http (struct lsquic_stream *stream)
 
 
 static int
-stream_readable_http_gquic (struct lsquic_stream *stream)
-{
-    return (stream->stream_flags & STREAM_HAVE_UH)
-        && (!STAILQ_EMPTY(&stream->uh)
-            || stream_has_frame_at_read_offset(stream));
-}
-
-
-static int
 stream_readable_http_ietf (struct lsquic_stream *stream)
 {
     return
@@ -899,11 +839,7 @@ lsquic_stream_drain_read (struct lsquic_stream *stream)
 static int
 stream_is_read_reset (const struct lsquic_stream *stream)
 {
-    if (stream->sm_bflags & SMBF_IETF)
-        return stream->stream_flags & STREAM_RST_RECVD;
-    else
-        return (stream->stream_flags & (STREAM_RST_RECVD|STREAM_RST_SENT))
-            || (stream->sm_qflags & SMQF_SEND_RST);
+    return stream->stream_flags & STREAM_RST_RECVD;
 }
 
 
@@ -916,7 +852,7 @@ lsquic_stream_readable (struct lsquic_stream *stream)
          *   return 0.
          */
             (stream->stream_flags & STREAM_FIN_REACHED)
-        /* - The stream is reset, by either side.  In this case,
+        /* - The peer reset the stream.  In this case,
          *   lsquic_stream_read() will return -1 (we want the user to be
          *   able to collect the error).
          */
@@ -927,16 +863,10 @@ lsquic_stream_readable (struct lsquic_stream *stream)
 }
 
 
-/* Return true if write end of the stream has been reset.
- * Note that the logic for gQUIC is the same for write and read resets.
- */
 int
 lsquic_stream_is_write_reset (const struct lsquic_stream *stream)
 {
-    /* The two protocols use different frames to effect write reset: */
-    const enum stream_flags cause_flag = stream->sm_bflags & SMBF_IETF
-        ? STREAM_SS_RECVD : STREAM_RST_RECVD;
-    return (stream->stream_flags & (cause_flag|STREAM_RST_SENT))
+    return (stream->stream_flags & (STREAM_SS_RECVD|STREAM_RST_SENT))
         || (stream->sm_qflags & SMQF_SEND_RST);
 }
 
@@ -946,7 +876,7 @@ stream_writeable (struct lsquic_stream *stream)
 {
     /* A stream is writeable if one of the following is true: */
     return
-        /* - The stream is reset, by either side.  In this case,
+        /* - The peer reset the stream.  In this case,
          *   lsquic_stream_write() will return -1 (we want the user to be
          *   able to collect the error).
          */
@@ -1035,10 +965,10 @@ stream_write_avail_with_headers (struct lsquic_stream *stream)
     switch (stream->sm_send_headers_state)
     {
     case SSHS_BEGIN:
-        return lsquic_qeh_write_avail(stream->conn_pub->u.ietf.qeh);
+        return lsquic_qeh_write_avail(stream->conn_pub->qeh);
     case SSHS_ENC_SENDING:
         if (stream->sm_hb_compl >
-                            lsquic_qeh_enc_off(stream->conn_pub->u.ietf.qeh))
+                            lsquic_qeh_enc_off(stream->conn_pub->qeh))
             return 0;
         LSQ_DEBUG("encoder stream bytes have all been sent");
         stream->sm_send_headers_state = SSHS_HBLOCK_SENDING;
@@ -1065,18 +995,15 @@ lsquic_stream_update_sfcw (lsquic_stream_t *stream, uint64_t max_off)
     if (max_off > lsquic_sfcw_get_max_recv_off(&stream->fc) &&
                     !lsquic_sfcw_set_max_recv_off(&stream->fc, max_off))
     {
-        if (stream->sm_bflags & SMBF_IETF)
-        {
-            lconn = stream->conn_pub->lconn;
-            if (lsquic_stream_is_crypto(stream))
-                lconn->cn_if->ci_abort_error(lconn, 0,
-                    TEC_CRYPTO_BUFFER_EXCEEDED,
-                    "crypto buffer exceeded on in crypto level %"PRIu64,
-                    crypto_level(stream));
-            else
-                lconn->cn_if->ci_abort_error(lconn, 0, TEC_FLOW_CONTROL_ERROR,
-                    "flow control violation on stream %"PRIu64, stream->id);
-        }
+        lconn = stream->conn_pub->lconn;
+        if (lsquic_stream_is_crypto(stream))
+            lconn->cn_if->ci_abort_error(lconn, 0,
+                TEC_CRYPTO_BUFFER_EXCEEDED,
+                "crypto buffer exceeded on in crypto level %"PRIu64,
+                crypto_level(stream));
+        else
+            lconn->cn_if->ci_abort_error(lconn, 0, TEC_FLOW_CONTROL_ERROR,
+                "flow control violation on stream %"PRIu64, stream->id);
         return -1;
     }
     if (lsquic_sfcw_fc_offsets_changed(&stream->fc))
@@ -1084,7 +1011,7 @@ lsquic_stream_update_sfcw (lsquic_stream_t *stream, uint64_t max_off)
         if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
             TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
                                                     next_send_stream);
-        stream->sm_qflags |= SMQF_SEND_WUF;
+        stream->sm_qflags |= SMQF_SEND_MAX_STREAM_DATA;
     }
     return 0;
 }
@@ -1111,7 +1038,7 @@ lsquic_stream_frame_in (lsquic_stream_t *stream, stream_frame_t *frame)
         goto release_packet_frame;
     }
 
-    if (frame->data_frame.df_fin && (stream->sm_bflags & SMBF_IETF)
+    if (frame->data_frame.df_fin
             && (stream->stream_flags & STREAM_FIN_RECVD)
             && stream->sm_fin_off != DF_END(frame))
     {
@@ -1214,8 +1141,7 @@ lsquic_stream_rst_in (lsquic_stream_t *stream, uint64_t offset,
 {
     struct lsquic_conn *lconn;
 
-    if ((stream->sm_bflags & SMBF_IETF)
-            && (stream->stream_flags & STREAM_FIN_RECVD)
+    if ((stream->stream_flags & STREAM_FIN_RECVD)
             && stream->sm_fin_off != offset)
     {
         lconn = stream->conn_pub->lconn;
@@ -1257,22 +1183,10 @@ lsquic_stream_rst_in (lsquic_stream_t *stream, uint64_t offset,
     if (stream->stream_if->on_reset
                             && !(stream->stream_flags & STREAM_ONCLOSE_DONE))
     {
-        if (stream->sm_bflags & SMBF_IETF)
+        if (!(stream->sm_dflags & SMDF_ONRESET0))
         {
-            if (!(stream->sm_dflags & SMDF_ONRESET0))
-            {
-                stream->stream_if->on_reset(stream, stream->st_ctx, 0);
-                stream->sm_dflags |= SMDF_ONRESET0;
-            }
-        }
-        else
-        {
-            if ((stream->sm_dflags & (SMDF_ONRESET0|SMDF_ONRESET1))
-                                    != (SMDF_ONRESET0|SMDF_ONRESET1))
-            {
-                stream->stream_if->on_reset(stream, stream->st_ctx, 2);
-                stream->sm_dflags |= SMDF_ONRESET0|SMDF_ONRESET1;
-            }
+            stream->stream_if->on_reset(stream, stream->st_ctx, 0);
+            stream->sm_dflags |= SMDF_ONRESET0;
         }
     }
 
@@ -1282,25 +1196,11 @@ lsquic_stream_rst_in (lsquic_stream_t *stream, uint64_t offset,
     lsquic_sfcw_consume_rem(&stream->fc);
     drop_frames_in(stream);
 
-    if (!(stream->sm_bflags & SMBF_IETF))
-    {
-        drop_buffered_data(stream);
-        maybe_elide_stream_frames(stream);
-    }
-
     if (stream->sm_qflags & SMQF_WAIT_FIN_OFF)
     {
         stream->sm_qflags &= ~SMQF_WAIT_FIN_OFF;
         LSQ_DEBUG("final offset is now known: %"PRIu64, offset);
     }
-
-    if (!(stream->stream_flags &
-                        (STREAM_RST_SENT|STREAM_SS_SENT|STREAM_FIN_SENT))
-                            && !(stream->sm_bflags & SMBF_IETF)
-                                    && !(stream->sm_qflags & SMQF_SEND_RST))
-        stream_reset(stream, 7 /* QUIC_RST_ACKNOWLEDGEMENT */, 0);
-
-    stream->stream_flags |= STREAM_RST_RECVD;
 
     maybe_finish_stream(stream);
     maybe_schedule_call_on_close(stream);
@@ -1390,8 +1290,8 @@ lsquic_stream_max_stream_data_sent (struct lsquic_stream *stream)
 uint64_t
 lsquic_stream_fc_recv_off (lsquic_stream_t *stream)
 {
-    assert(stream->sm_qflags & SMQF_SEND_WUF);
-    stream->sm_qflags &= ~SMQF_SEND_WUF;
+    assert(stream->sm_qflags & SMQF_SEND_MAX_STREAM_DATA);
+    stream->sm_qflags &= ~SMQF_SEND_MAX_STREAM_DATA;
     if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
         TAILQ_REMOVE(&stream->conn_pub->sending_streams, stream, next_send_stream);
     return stream->sm_last_recv_off = lsquic_sfcw_get_fc_recv_off(&stream->fc);
@@ -1412,15 +1312,15 @@ lsquic_stream_peer_blocked (struct lsquic_stream *stream, uint64_t peer_off)
     LSQ_DEBUG("Peer blocked at %"PRIu64", while the last MAX_STREAM_DATA "
         "frame we sent advertized the limit of %"PRIu64, peer_off, last_off);
 
-    if (peer_off > last_off && !(stream->sm_qflags & SMQF_SEND_WUF))
+    if (peer_off > last_off && !(stream->sm_qflags & SMQF_SEND_MAX_STREAM_DATA))
     {
         if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
             TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
                                                     next_send_stream);
-        stream->sm_qflags |= SMQF_SEND_WUF;
+        stream->sm_qflags |= SMQF_SEND_MAX_STREAM_DATA;
         LSQ_DEBUG("marked to send MAX_STREAM_DATA frame");
     }
-    else if (stream->sm_qflags & SMQF_SEND_WUF)
+    else if (stream->sm_qflags & SMQF_SEND_MAX_STREAM_DATA)
         LSQ_DEBUG("MAX_STREAM_DATA frame is already scheduled");
     else if (stream->sm_last_recv_off)
         LSQ_DEBUG("MAX_STREAM_DATA(%"PRIu64") has already been either "
@@ -1428,24 +1328,6 @@ lsquic_stream_peer_blocked (struct lsquic_stream *stream, uint64_t peer_off)
     else
         LSQ_INFO("Peer should have receive transport param limit "
             "of %"PRIu64"; odd.", last_off);
-}
-
-
-/* GQUIC's BLOCKED frame does not have an offset */
-void
-lsquic_stream_peer_blocked_gquic (struct lsquic_stream *stream)
-{
-    LSQ_DEBUG("Peer blocked: schedule another WINDOW_UPDATE frame");
-    if (!(stream->sm_qflags & SMQF_SEND_WUF))
-    {
-        if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
-            TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
-                                                    next_send_stream);
-        stream->sm_qflags |= SMQF_SEND_WUF;
-        LSQ_DEBUG("marked to send MAX_STREAM_DATA frame");
-    }
-    else
-        LSQ_DEBUG("WINDOW_UPDATE frame is already scheduled");
 }
 
 
@@ -1537,13 +1419,12 @@ stream_consumed_bytes (struct lsquic_stream *stream)
             /* We advance crypto streams' offsets (to control amount of
              * buffering we allow), but do not send MAX_STREAM_DATA frames.
              */
-            && !((stream->sm_bflags & (SMBF_IETF|SMBF_CRYPTO))
-                                                == (SMBF_IETF|SMBF_CRYPTO)))
+            && !(stream->sm_bflags & SMBF_CRYPTO))
     {
         if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
             TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
                                                             next_send_stream);
-        stream->sm_qflags |= SMQF_SEND_WUF;
+        stream->sm_qflags |= SMQF_SEND_MAX_STREAM_DATA;
         maybe_conn_to_tickable_if_writeable(stream, 1);
     }
 }
@@ -1656,8 +1537,7 @@ stream_readf (struct lsquic_stream *stream,
 
     total_nread = 0;
 
-    if ((stream->sm_bflags & (SMBF_USE_HEADERS|SMBF_IETF))
-                                            == (SMBF_USE_HEADERS|SMBF_IETF)
+    if ((stream->sm_bflags & SMBF_USE_HEADERS)
             && !(stream->stream_flags & STREAM_HAVE_UH)
             && STAILQ_EMPTY(&stream->uh))
     {
@@ -1867,33 +1747,12 @@ lsquic_stream_ss_frame_sent (struct lsquic_stream *stream)
 
 
 static void
-handle_early_read_shutdown_ietf (struct lsquic_stream *stream)
+handle_early_read_shutdown (struct lsquic_stream *stream)
 {
     if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
         TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
                                                     next_send_stream);
     stream->sm_qflags |= SMQF_SEND_STOP_SENDING|SMQF_WAIT_FIN_OFF;
-}
-
-
-static void
-handle_early_read_shutdown_gquic (struct lsquic_stream *stream)
-{
-    if (!(stream->stream_flags & STREAM_RST_SENT))
-    {
-        stream_reset(stream, 7 /* QUIC_STREAM_CANCELLED */, 0);
-        stream->sm_qflags |= SMQF_WAIT_FIN_OFF;
-    }
-}
-
-
-static void
-handle_early_read_shutdown (struct lsquic_stream *stream)
-{
-    if (stream->sm_bflags & SMBF_IETF)
-        handle_early_read_shutdown_ietf(stream);
-    else
-        handle_early_read_shutdown_gquic(stream);
 }
 
 
@@ -1932,16 +1791,11 @@ stream_is_incoming_unidir (const struct lsquic_stream *stream)
 {
     enum stream_id_type sit;
 
-    if (stream->sm_bflags & SMBF_IETF)
-    {
-        sit = stream->id & SIT_MASK;
-        if (stream->sm_bflags & SMBF_SERVER)
-            return sit == SIT_UNI_CLIENT;
-        else
-            return sit == SIT_UNI_SERVER;
-    }
+    sit = stream->id & SIT_MASK;
+    if (stream->sm_bflags & SMBF_SERVER)
+        return sit == SIT_UNI_CLIENT;
     else
-        return 0;
+        return sit == SIT_UNI_SERVER;
 }
 
 
@@ -1961,10 +1815,7 @@ stream_shutdown_write (lsquic_stream_t *stream)
     if (!(stream->sm_bflags & SMBF_CRYPTO)
             && !((stream->stream_flags & (STREAM_FIN_SENT|STREAM_RST_SENT))
                     || (stream->sm_qflags & SMQF_SEND_RST))
-                && !stream_is_incoming_unidir(stream)
-                        /* In gQUIC, receiving a RESET means "stop sending" */
-                    && !(!(stream->sm_bflags & SMBF_IETF)
-                                && (stream->stream_flags & STREAM_RST_RECVD)))
+                && !stream_is_incoming_unidir(stream))
     {
         if ((stream->sm_bflags & SMBF_USE_HEADERS)
                 && !(stream->stream_flags & STREAM_HEADERS_SENT))
@@ -2541,8 +2392,7 @@ lsquic_stream_dispatch_write_events (lsquic_stream_t *stream)
     else
         stream_dispatch_write_events_loop(stream);
 
-    if ((stream->sm_qflags & SMQF_SEND_BLOCKED) &&
-        (stream->sm_bflags & SMBF_IETF))
+    if (stream->sm_qflags & SMQF_SEND_BLOCKED)
     {
         lsquic_sendctl_gen_stream_blocked_frame(stream->conn_pub->send_ctl, stream);
     }
@@ -2667,11 +2517,7 @@ lsquic_stream_flush_threshold (const struct lsquic_stream *stream,
     size_t threshold;
 
     bits = lsquic_send_ctl_packno_bits(stream->conn_pub->send_ctl, PNS_APP);
-    flags = bits << POBIT_SHIFT;
-    if (!(stream->conn_pub->lconn->cn_flags & LSCONN_TCID0))
-        flags |= PO_CONN_ID;
-    if (stream_is_hsk(stream))
-        flags |= PO_LONGHEAD;
+    flags = (bits << POBIT_SHIFT) | PO_CONN_ID;
 
     packet_header_sz = lsquic_po_header_length(stream->conn_pub->lconn, flags,
                         stream->conn_pub->path->np_dcid.len, HETY_SHORT, 0);
@@ -2773,8 +2619,7 @@ active_hq_frame_sizes (const struct lsquic_stream *stream)
     size_t size;
 
     size = 0;
-    if ((stream->sm_bflags & (SMBF_IETF|SMBF_USE_HEADERS))
-                                        == (SMBF_IETF|SMBF_USE_HEADERS))
+    if (stream->sm_bflags & SMBF_USE_HEADERS)
         STAILQ_FOREACH(shf, &stream->sm_hq_frames, shf_next)
             if (!(shf->shf_flags & SHF_WRITTEN))
                 size += stream_hq_frame_size(shf);
@@ -3281,61 +3126,26 @@ write_stream_frame (struct frame_gen_ctx *fg_ctx, const size_t size,
 
 
 static enum swtp_status
-stream_write_to_packet_hsk (struct frame_gen_ctx *fg_ctx, const size_t size)
-{
-    struct lsquic_stream *const stream = fg_ctx->fgc_stream;
-    struct lsquic_send_ctl *const send_ctl = stream->conn_pub->send_ctl;
-    struct lsquic_packet_out *packet_out;
-    int len;
-
-    packet_out = lsquic_send_ctl_new_packet_out(send_ctl, 0, PNS_APP,
-                                                    stream->conn_pub->path);
-    if (!packet_out)
-        return SWTP_STOP;
-    packet_out->po_header_type = stream->tosend_off == 0
-                                        ? HETY_INITIAL : HETY_HANDSHAKE;
-
-    len = write_stream_frame(fg_ctx, size, packet_out);
-
-    if (len > 0)
-    {
-        packet_out->po_flags |= PO_HELLO;
-        lsquic_packet_out_zero_pad(packet_out);
-        lsquic_send_ctl_scheduled_one(send_ctl, packet_out);
-        return SWTP_OK;
-    }
-    else
-        return SWTP_ERROR;
-}
-
-
-static enum swtp_status
 stream_write_to_packet_std (struct frame_gen_ctx *fg_ctx, const size_t size)
 {
     struct lsquic_stream *const stream = fg_ctx->fgc_stream;
     struct lsquic_send_ctl *const send_ctl = stream->conn_pub->send_ctl;
     unsigned stream_header_sz, need_at_least;
     struct lsquic_packet_out *packet_out;
-    struct lsquic_stream *headers_stream;
+    struct lsquic_stream *encoder_stream;
     int len;
 
     if ((stream->stream_flags & (STREAM_HEADERS_SENT|STREAM_HDRS_FLUSHED))
                                                         == STREAM_HEADERS_SENT)
     {
-        if (stream->sm_bflags & SMBF_IETF)
-        {
-            if (stream->stream_flags & STREAM_ENCODER_DEP)
-                headers_stream = stream->conn_pub->u.ietf.qeh->qeh_enc_sm_out;
-            else
-                headers_stream = NULL;
-        }
+        if (stream->stream_flags & STREAM_ENCODER_DEP)
+            encoder_stream = stream->conn_pub->qeh->qeh_enc_sm_out;
         else
-            headers_stream =
-                lsquic_headers_stream_get_stream(stream->conn_pub->u.gquic.hs);
-        if (headers_stream && lsquic_stream_has_data_to_flush(headers_stream))
+            encoder_stream = NULL;
+        if (encoder_stream && lsquic_stream_has_data_to_flush(encoder_stream))
         {
-            LSQ_DEBUG("flushing headers stream before packetizing stream data");
-            (void) lsquic_stream_flush(headers_stream);
+            LSQ_DEBUG("flush QPACK encoder stream before packetizing data");
+            lsquic_stream_flush(encoder_stream);
         }
         /* If there is nothing to flush, some other stream must have flushed it:
          * this means our headers are flushed.  Either way, only do this once.
@@ -3345,8 +3155,7 @@ stream_write_to_packet_std (struct frame_gen_ctx *fg_ctx, const size_t size)
 
     stream_header_sz = stream->sm_frame_header_sz(stream, size);
     need_at_least = stream_header_sz;
-    if ((stream->sm_bflags & (SMBF_IETF|SMBF_USE_HEADERS))
-                                       == (SMBF_IETF|SMBF_USE_HEADERS))
+    if (stream->sm_bflags & SMBF_USE_HEADERS)
     {
         if (size > 0)
             need_at_least += 3;     /* Enough room for HTTP/3 frame */
@@ -3377,7 +3186,6 @@ stream_write_to_packet_std (struct frame_gen_ctx *fg_ctx, const size_t size)
 }
 
 
-/* Use for IETF crypto streams and gQUIC crypto stream for versions >= Q050. */
 static enum swtp_status
 stream_write_to_packet_crypto (struct frame_gen_ctx *fg_ctx, const size_t size)
 {
@@ -3390,10 +3198,7 @@ stream_write_to_packet_crypto (struct frame_gen_ctx *fg_ctx, const size_t size)
     enum packnum_space pns;
     int len, s;
 
-    if (stream->sm_bflags & SMBF_IETF)
-        pns = lsquic_enclev2pns[ crypto_level(stream) ];
-    else
-        pns = PNS_APP;
+    pns = lsquic_enclev2pns[crypto_level(stream)];
 
     assert(size > 0);
     crypto_header_sz = stream->sm_frame_header_sz(stream, size);
@@ -3423,18 +3228,6 @@ stream_write_to_packet_crypto (struct frame_gen_ctx *fg_ctx, const size_t size)
     }
 
     packet_out->po_flags |= PO_HELLO;
-
-    if (!(stream->sm_bflags & SMBF_IETF))
-    {
-        const unsigned short before = packet_out->po_data_sz;
-        lsquic_packet_out_zero_pad(packet_out);
-        /* XXX: too hacky */
-        if (before < packet_out->po_data_sz)
-        {
-            send_ctl->sc_bytes_scheduled += packet_out->po_data_sz - before;
-            packet_out->po_acct_sz += packet_out->po_data_sz - before;
-        }
-    }
 
     check_flush_threshold(stream);
     return SWTP_OK;
@@ -3525,8 +3318,7 @@ stream_write_to_packets (lsquic_stream_t *stream, struct lsquic_reader *reader,
     if (stream->conn_pub)
         ++stream->conn_pub->wtp_level;
 #endif
-    use_framing = (stream->sm_bflags & (SMBF_IETF|SMBF_USE_HEADERS))
-                                       == (SMBF_IETF|SMBF_USE_HEADERS);
+    use_framing = stream->sm_bflags & SMBF_USE_HEADERS;
     if (use_framing)
     {
         fg_ctx.fgc_size = frame_hq_gen_size;
@@ -3763,8 +3555,7 @@ save_to_buffer (lsquic_stream_t *stream, struct lsquic_reader *reader,
         stream->sm_n_allocated = n_allowed;
     }
 
-    if ((stream->sm_bflags & (SMBF_IETF|SMBF_USE_HEADERS))
-                                            == (SMBF_IETF|SMBF_USE_HEADERS))
+    if (stream->sm_bflags & SMBF_USE_HEADERS)
         len = update_buffered_hq_frames(stream, len, avail);
 
     n_written = reader->lsqr_read(reader->lsqr_ctx,
@@ -3793,8 +3584,7 @@ stream_write (lsquic_stream_t *stream, struct lsquic_reader *reader,
         return 0;
 
     frames = 0;
-    if ((stream->sm_bflags & (SMBF_IETF|SMBF_USE_HEADERS))
-                                        == (SMBF_IETF|SMBF_USE_HEADERS))
+    if (stream->sm_bflags & SMBF_USE_HEADERS)
         STAILQ_FOREACH(shf, &stream->sm_hq_frames, shf_next)
             if (shf->shf_off >= stream->sm_payload)
                 frames += stream_hq_frame_size(shf);
@@ -3821,8 +3611,7 @@ stream_write (lsquic_stream_t *stream, struct lsquic_reader *reader,
     }
     else
         nwritten = stream_write_to_packets(stream, reader, thresh, swo);
-    if ((stream->sm_qflags & SMQF_SEND_BLOCKED) &&
-        (stream->sm_bflags & SMBF_IETF))
+    if (stream->sm_qflags & SMQF_SEND_BLOCKED)
     {
         lsquic_sendctl_gen_stream_blocked_frame(stream->conn_pub->send_ctl, stream);
     }
@@ -4095,8 +3884,7 @@ lsquic_stream_pwritev (struct lsquic_stream *stream,
     /* First, adjust connection cap and stream offsets, and HTTP/3 framing,
      * if necessary.
      */
-    if ((stream->sm_bflags & (SMBF_USE_HEADERS|SMBF_IETF))
-                                            == (SMBF_USE_HEADERS|SMBF_IETF))
+    if (stream->sm_bflags & SMBF_USE_HEADERS)
     {
         size_t shortfall, payload_sz, decr;
         unsigned char *p;
@@ -4188,12 +3976,12 @@ stream_write_buf (struct lsquic_stream *stream, const void *buf, size_t sz)
 
 static int
 send_headers_ietf (struct lsquic_stream *stream,
-                            const struct lsquic_http_headers *headers, int eos)
+                                    const struct lsquic_http_headers *headers)
 {
     struct stream_hq_frame *sfh = NULL;
     enum qwh_status qwh;
     const size_t max_prefix_size =
-                    lsquic_qeh_max_prefix_size(stream->conn_pub->u.ietf.qeh);
+                    lsquic_qeh_max_prefix_size(stream->conn_pub->qeh);
     const size_t max_push_size = 1 /* Stream type */ + 8 /* Push ID */;
     size_t prefix_sz, headers_sz, hblock_sz, push_sz;
     ssize_t nw = 0;
@@ -4223,7 +4011,7 @@ send_headers_ietf (struct lsquic_stream *stream,
      */
     prefix_sz = max_prefix_size;
     headers_sz = buf_sz - max_prefix_size - max_push_size;
-    qwh = lsquic_qeh_write_headers(stream->conn_pub->u.ietf.qeh, stream->id, 0,
+    qwh = lsquic_qeh_write_headers(stream->conn_pub->qeh, stream->id, 0,
                 headers, buf + max_push_size + max_prefix_size, &prefix_sz,
                 &headers_sz, &stream->sm_hb_compl, &hflags);
 
@@ -4332,38 +4120,13 @@ send_headers_ietf (struct lsquic_stream *stream,
 }
 
 
-static int
-send_headers_gquic (struct lsquic_stream *stream,
-                            const struct lsquic_http_headers *headers, int eos)
-{
-    int s = lsquic_headers_stream_send_headers(stream->conn_pub->u.gquic.hs,
-                stream->id, headers, eos, lsquic_stream_priority(stream));
-    if (0 == s)
-    {
-        SM_HISTORY_APPEND(stream, SHE_USER_WRITE_HEADER);
-        stream->stream_flags |= STREAM_HEADERS_SENT;
-        if (eos)
-            stream->stream_flags |= STREAM_FIN_SENT;
-        LSQ_INFO("sent headers");
-    }
-    else
-        LSQ_WARN("could not send headers: %s", strerror(errno));
-    return s;
-}
-
-
 int
 lsquic_stream_send_headers (lsquic_stream_t *stream,
-                            const lsquic_http_headers_t *headers, int eos)
+                        const lsquic_http_headers_t *headers, int UNUSED_eos)
 {
     if ((stream->sm_bflags & SMBF_USE_HEADERS)
             && !(stream->stream_flags & (STREAM_U_WRITE_DONE)))
-    {
-        if (stream->sm_bflags & SMBF_IETF)
-            return send_headers_ietf(stream, headers, eos);
-        else
-            return send_headers_gquic(stream, headers, eos);
-    }
+        return send_headers_ietf(stream, headers);
     else
     {
         LSQ_INFO("cannot send headers in this state");
@@ -4443,11 +4206,11 @@ stream_reset (struct lsquic_stream *stream, uint64_t error_code, int do_close)
     }
 
     schedule_stream_reset(stream, error_code);
-    stream->sm_qflags &= ~(SMQF_SEND_WUF|SMQF_SEND_STOP_SENDING);
+    stream->sm_qflags &= ~(SMQF_SEND_MAX_STREAM_DATA|SMQF_SEND_STOP_SENDING);
 
     if (stream->sm_qflags & SMQF_QPACK_DEC)
     {
-        lsquic_qdh_cancel_stream(stream->conn_pub->u.ietf.qdh, stream);
+        lsquic_qdh_cancel_stream(stream->conn_pub->qdh, stream);
         stream->sm_qflags &= ~SMQF_QPACK_DEC;
     }
 
@@ -4570,44 +4333,6 @@ lsquic_stream_push_info (const lsquic_stream_t *stream,
 
 
 static int
-stream_uh_in_gquic (struct lsquic_stream *stream,
-                                            struct uncompressed_headers *uh)
-{
-    if ((stream->sm_bflags & SMBF_USE_HEADERS))
-    {
-        if (stream->sm_hset_queue_is_full(stream))
-        {
-            LSQ_INFO("refuse header set: maximum of %u already buffered",
-                stream->conn_pub->enpub->enp_settings.es_max_header_sets);
-            return -1;
-        }
-        SM_HISTORY_APPEND(stream, SHE_HEADERS_IN);
-        LSQ_DEBUG("received uncompressed headers");
-        stream->stream_flags |= STREAM_HAVE_UH;
-        if (uh->uh_flags & UH_FIN)
-            stream->stream_flags |= STREAM_FIN_RECVD|STREAM_HEAD_IN_FIN;
-        STAILQ_INSERT_TAIL(&stream->uh, uh, uh_next);
-        if (uh->uh_oth_stream_id == 0)
-        {
-            if (uh->uh_weight)
-                lsquic_stream_set_priority_internal(stream, uh->uh_weight);
-        }
-        else
-            LSQ_NOTICE("don't know how to depend on stream %"PRIu64,
-                                                        uh->uh_oth_stream_id);
-        if (stream->stream_if->on_hset_in)
-            stream->stream_if->on_hset_in(stream, stream->st_ctx);
-        return 0;
-    }
-    else
-    {
-        LSQ_ERROR("received unexpected uncompressed headers");
-        return -1;
-    }
-}
-
-
-static int
 stream_uh_in_ietf (struct lsquic_stream *stream,
                                             struct uncompressed_headers *uh)
 {
@@ -4624,9 +4349,8 @@ stream_uh_in_ietf (struct lsquic_stream *stream,
             /* IETF QUIC only sets UH_FIN for a pushed stream on the server to
              * mark request as done:
              */
-            if (stream->sm_bflags & SMBF_IETF)
-                assert((stream->sm_bflags & SMBF_SERVER)
-                                            && lsquic_stream_is_pushed(stream));
+            assert((stream->sm_bflags & SMBF_SERVER)
+                                        && lsquic_stream_is_pushed(stream));
             stream->stream_flags |= STREAM_FIN_RECVD|STREAM_HEAD_IN_FIN;
         }
         STAILQ_INSERT_TAIL(&stream->uh, uh, uh_next);
@@ -4660,12 +4384,7 @@ int
 lsquic_stream_uh_in (lsquic_stream_t *stream, struct uncompressed_headers *uh)
 {
     if (stream->sm_bflags & SMBF_USE_HEADERS)
-    {
-        if (stream->sm_bflags & SMBF_IETF)
-            return stream_uh_in_ietf(stream, uh);
-        else
-            return stream_uh_in_gquic(stream, uh);
-    }
+        return stream_uh_in_ietf(stream, uh);
     else
         return -1;
 }
@@ -4711,32 +4430,13 @@ lsquic_stream_set_priority_internal (lsquic_stream_t *stream, unsigned priority)
 
 
 static int
-maybe_send_priority_gquic (struct lsquic_stream *stream, unsigned priority)
-{
-    if ((stream->sm_bflags & SMBF_USE_HEADERS)
-                            && (stream->stream_flags & STREAM_HEADERS_SENT))
-    {
-        /* We need to send headers only if we are a) using HEADERS stream
-         * and b) we already sent initial headers.  If initial headers
-         * have not been sent yet, stream priority will be sent in the
-         * HEADERS frame.
-         */
-        return lsquic_headers_stream_send_priority(stream->conn_pub->u.gquic.hs,
-                                                stream->id, 0, 0, priority);
-    }
-    else
-        return 0;
-}
-
-
-static int
 send_priority_ietf (struct lsquic_stream *stream)
 {
     struct lsquic_ext_http_prio ehp;
 
     if (0 == lsquic_stream_get_http_prio(stream, &ehp)
             && 0 == lsquic_hcso_write_priority_update(
-                            stream->conn_pub->u.ietf.hcso,
+                            stream->conn_pub->hcso,
                             HQFT_PRIORITY_UPDATE_STREAM, stream->id, &ehp))
         return 0;
     else
@@ -4749,15 +4449,10 @@ lsquic_stream_set_priority (lsquic_stream_t *stream, unsigned priority)
 {
     if (0 == lsquic_stream_set_priority_internal(stream, priority))
     {
-        if (stream->sm_bflags & SMBF_IETF)
-        {
-            if (stream->sm_bflags & SMBF_HTTP_PRIO)
-                return send_priority_ietf(stream);
-            else
-                return 0;
-        }
+        if (stream->sm_bflags & SMBF_HTTP_PRIO)
+            return send_priority_ietf(stream);
         else
-            return maybe_send_priority_gquic(stream, priority);
+            return 0;
     }
     else
         return -1;
@@ -5136,12 +4831,12 @@ hq_read (void *ctx, const unsigned char *buf, size_t sz, int fin)
                 {
                     filter->hqfi_flags &= ~HQFI_FLAG_BEGIN;
                     rhs = lsquic_qdh_header_in_begin(
-                                stream->conn_pub->u.ietf.qdh,
+                                stream->conn_pub->qdh,
                                 stream, filter->hqfi_left, &p, sz);
                 }
                 else
                     rhs = lsquic_qdh_header_in_continue(
-                                stream->conn_pub->u.ietf.qdh, stream, &p, sz);
+                                stream->conn_pub->qdh, stream, &p, sz);
                 assert(p > prev || LQRHS_ERROR == rhs);
                 filter->hqfi_left -= p - prev;
                 if (filter->hqfi_left == 0)
@@ -5499,8 +5194,7 @@ int
 lsquic_stream_verify_len (struct lsquic_stream *stream,
                                                 unsigned long long cont_len)
 {
-    if ((stream->sm_bflags & (SMBF_IETF|SMBF_USE_HEADERS))
-                                            == (SMBF_IETF|SMBF_USE_HEADERS))
+    if (stream->sm_bflags & SMBF_USE_HEADERS)
     {
         stream->sm_cont_len = cont_len;
         stream->sm_bflags |= SMBF_VERIFY_CL;

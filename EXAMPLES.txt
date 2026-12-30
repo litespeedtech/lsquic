@@ -74,7 +74,7 @@ POST a file to calculate its CRC32 checksum:
     content-type: text/plain
     date: Fri, 09 Jun 2017 08:40:45 GMT
     server: LiteSpeed
-    alt-svc: quic=":443"; v="35,37"
+    alt-svc: h3=":443"
 
     CRC32: 2A0E7DBB
 
@@ -130,7 +130,7 @@ Running Instructions
 
 Example Usage
     ./bin/http_client -p /file-1M -H www.litespeedtech.com -s 192.168.0.85:5443
-        -o version=FF000014
+        -o version=h3
     ./bin/http_server -c www.litespeedtech.com,certschain,privkey
         -s 0.0.0.0:5443 -W -o base_plpmtu=65535
 
@@ -146,7 +146,7 @@ Most of the settings in struct lsquic_engine_settings can be controlled
 via -o flag.  With exception of es_versions, which is a bit mask, other
 es_* options can be mapped to corresponding -o value via s/^es_//:
 
-    es_cfcw             =>  -o cwcf=12345
+    es_init_max_data    =>  -o init_max_data=123456
     es_max_streams_in   =>  -o max_streams_in=123
 
 And so on.
@@ -154,12 +154,11 @@ And so on.
 For example, to test version negotiation:
 
     ./bin/http_server -c www.litespeedtech.com,certschain,privkey \
-        -o version=Q035 -L debug 2>server.out &
+        -o version=h3-v2 -L debug 2>server.out &
     ./bin/http_client -H www.litespeedtech.com -p Makefile -L debug 2>client.out
 
-Above, the client will start with the default, which is the highest supported
-QUIC version, which the server should negotiate down.  You should see it from
-the log files.
+The client starts with v1 by default.  The server supports only v2, so
+look for a Version Negotiation packet and a new v2 Initial in the logs.
 
 The code to set options via -o flag lives in set_engine_option().  It is good
 to update this function at the same time as member fields are added to struct
@@ -217,8 +216,7 @@ LSQUIC_RANDOM_SEND_FAILURE
 
 LSQUIC_LOG_SECRETS
 
-    If set to true value, crypto secrets will be logged.  Applies to
-    IETF QUIC only.
+    If set to a true value, crypto secrets will be logged.
 
 LSQUIC_COALESCE
 

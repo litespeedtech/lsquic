@@ -209,7 +209,7 @@ prog_print_common_options (const struct prog *prog, FILE *out)
             );
         else
             fprintf(out,
-"   -H host     Value of SNI in CHLO.\n"
+"   -H host     Value of SNI in ClientHello.\n"
             );
     }
 

@@ -1919,16 +1919,6 @@ set_engine_option (struct lsquic_engine_settings *settings,
         }
         break;
     case 4:
-        if (0 == strncmp(name, "cfcw", 4))
-        {
-            settings->es_cfcw = atoi(val);
-            return 0;
-        }
-        if (0 == strncmp(name, "sfcw", 4))
-        {
-            settings->es_sfcw = atoi(val);
-            return 0;
-        }
         if (0 == strncmp(name, "spin", 4))
         {
             settings->es_spin = atoi(val);
@@ -2041,11 +2031,6 @@ set_engine_option (struct lsquic_engine_settings *settings,
         }
         break;
     case 12:
-        if (0 == strncmp(name, "idle_conn_to", 12))
-        {
-            settings->es_idle_conn_to = atoi(val);
-            return 0;
-        }
         if (0 == strncmp(name, "idle_timeout", 12))
         {
             settings->es_idle_timeout = atoi(val);
@@ -2059,11 +2044,6 @@ set_engine_option (struct lsquic_engine_settings *settings,
         if (0 == strncmp(name, "support_push", 12))
         {
             settings->es_support_push = atoi(val);
-            return 0;
-        }
-        if (0 == strncmp(name, "support_nstp", 12))
-        {
-            settings->es_support_nstp = atoi(val);
             return 0;
         }
         if (0 == strncmp(name, "pace_packets", 12))
@@ -2102,11 +2082,6 @@ set_engine_option (struct lsquic_engine_settings *settings,
 
         break;
     case 13:
-        if (0 == strncmp(name, "support_tcid0", 13))
-        {
-            settings->es_support_tcid0 = atoi(val);
-            return 0;
-        }
         if (0 == strncmp(name, "init_max_data", 13))
         {
             settings->es_init_max_data = atoi(val);

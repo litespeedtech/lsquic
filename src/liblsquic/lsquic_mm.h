@@ -14,7 +14,6 @@ struct lsquic_packet_in;
 struct lsquic_packet_out;
 struct ack_info;
 struct malo;
-struct mini_conn;
 
 struct pool_stats
 {
@@ -34,7 +33,6 @@ struct lsquic_mm {
     struct {
         struct malo     *stream_frame;  /* For struct stream_frame */
         struct malo     *frame_rec_arr; /* For struct frame_rec_arr */
-        struct malo     *mini_conn;     /* For struct mini_conn */
         struct malo     *mini_conn_ietf;/* For struct ietf_mini_conn */
         struct malo     *packet_in;     /* For struct lsquic_packet_in */
         struct malo     *packet_out;    /* For struct lsquic_packet_out */

@@ -14,7 +14,6 @@ struct lsquic_conn;
 struct lsquic_engine_public;
 struct lsquic_mm;
 struct lsquic_hash;
-struct headers_stream;
 struct lsquic_send_ctl;
 #if LSQUIC_CONN_STATS
 struct conn_stats;
@@ -36,16 +35,9 @@ struct lsquic_conn_public {
     struct malo                    *packet_out_malo;
     struct lsquic_conn             *lconn;
     struct lsquic_mm               *mm;
-    union {
-        struct {
-            struct headers_stream  *hs;
-        }                       gquic;
-        struct {
-            struct qpack_enc_hdl *qeh;
-            struct qpack_dec_hdl *qdh;
-            struct hcso_writer   *hcso;
-        }                       ietf;
-    }                               u;
+    struct qpack_enc_hdl           *qeh;
+    struct qpack_dec_hdl           *qdh;
+    struct hcso_writer             *hcso;
     enum {
         CP_STREAM_UNBLOCKED     = 1 << 0,   /* Set when a stream becomes unblocked */
     }                               cp_flags;

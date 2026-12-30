@@ -37,8 +37,6 @@
 #include "lsquic_conn.h"
 #include "lsquic_enc_sess.h"
 #include "lsquic_trans_params.h"
-#include "lsquic_parse_ietf.h"
-#include "lsquic_qtags.h"
 
 #define LSQUIC_LOGGER_MODULE LSQLM_PARSE
 #include "lsquic_logger.h"
@@ -440,10 +438,11 @@ ietf_v1_gen_stream_frame (unsigned char *buf, size_t buf_len,
 }
 
 
-int
-lsquic_ietf_v1_gen_crypto_frame (unsigned char *buf, unsigned char first_byte,
-            size_t buf_len, lsquic_stream_id_t UNUSED_1, uint64_t offset,
-            int UNUSED_2, size_t size, gsf_read_f gsf_read, void *stream)
+static int
+ietf_v1_gen_crypto_frame (unsigned char *buf, size_t buf_len,
+                    lsquic_stream_id_t UNUSED_stream_id, uint64_t offset,
+                    int UNUSED_fin, size_t size, gsf_read_f gsf_read,
+                    void *stream)
 {
     unsigned char *const end = buf + buf_len;
     unsigned char *p;
@@ -465,7 +464,7 @@ lsquic_ietf_v1_gen_crypto_frame (unsigned char *buf, unsigned char first_byte,
         size = n_avail;
 
     p = buf;
-    *p++ = first_byte;
+    *p++ = 0x06;
 
     vint_write(p, offset, obits, olen);
     p += olen;
@@ -478,16 +477,6 @@ lsquic_ietf_v1_gen_crypto_frame (unsigned char *buf, unsigned char first_byte,
     p += dlen + nr;
 
     return p - buf;
-}
-
-
-static int
-ietf_v1_gen_crypto_frame (unsigned char *buf, size_t buf_len,
-        lsquic_stream_id_t stream_id, uint64_t offset, int fin,
-        size_t size, gsf_read_f gsf_read, void *stream)
-{
-    return lsquic_ietf_v1_gen_crypto_frame(buf, 0x6, buf_len, stream_id,
-                                        offset, fin, size, gsf_read, stream);
 }
 
 
@@ -586,9 +575,9 @@ ietf_v1_parse_stream_frame (const unsigned char *buf, size_t rem_packet_sz,
 }
 
 
-int
-lsquic_ietf_v1_parse_crypto_frame (const unsigned char *buf,
-                    size_t rem_packet_sz, struct stream_frame *stream_frame)
+static int
+ietf_v1_parse_crypto_frame (const unsigned char *buf, size_t rem_packet_sz,
+                                            struct stream_frame *stream_frame)
 {
     const unsigned char *const pend = buf + rem_packet_sz;
     const unsigned char *p = buf;
@@ -596,7 +585,7 @@ lsquic_ietf_v1_parse_crypto_frame (const unsigned char *buf,
     int r;
 
     CHECK_SPACE(1, p, pend);
-
+    assert(0x06 == buf[0]);
     ++p;
 
     r = vint_read(p, pend, &offset);
@@ -625,21 +614,6 @@ lsquic_ietf_v1_parse_crypto_frame (const unsigned char *buf,
     assert(p <= pend);
 
     return p + data_sz - (unsigned char *) buf;
-}
-
-
-static int
-ietf_v1_parse_crypto_frame (const unsigned char *buf, size_t rem_packet_sz,
-                                        struct stream_frame *stream_frame)
-{
-    if (rem_packet_sz > 0)
-    {
-        assert(0x06 == buf[0]);
-        return lsquic_ietf_v1_parse_crypto_frame(buf, rem_packet_sz,
-                                                            stream_frame);
-    }
-    else
-        return -1;
 }
 
 
@@ -1748,8 +1722,7 @@ static const enum header_type bits2ht_v2[4] =
 static int
 enforce_initial_dcil (enum lsquic_version version)
 {
-    return version != (enum lsquic_version) -1
-        && ((1 << version) & LSQUIC_IETF_VERSIONS);
+    return version < N_LSQVER;
 }
 #endif
 
@@ -1771,11 +1744,7 @@ lsquic_ietf_v1_parse_packet_in_long_begin (struct lsquic_packet_in *packet_in,
     if (length < 6)
         return -1;
     first_byte = *p++;
-    if ((packet_in->pi_flags & PI_VER_PARSED) == 0)
-    {
-        packet_in->pi_version = lsquic_tag2ver_fast(p);
-        packet_in->pi_flags |= PI_VER_PARSED;
-    }
+    packet_in->pi_version = lsquic_tag2ver_fast(p);
     p += 4;
     if (packet_in->pi_version != LSQVER_VERNEG)
     {
@@ -1790,7 +1759,7 @@ lsquic_ietf_v1_parse_packet_in_long_begin (struct lsquic_packet_in *packet_in,
     packet_in->pi_header_type = header_type;
 
     dcil = *p++;
-    if (p + dcil >= end || dcil > MAX_CID_LEN)
+    if (dcil > MAX_CID_LEN || dcil >= (size_t) (end - p))
         return -1;
     if (dcil)
     {
@@ -1801,7 +1770,7 @@ lsquic_ietf_v1_parse_packet_in_long_begin (struct lsquic_packet_in *packet_in,
     packet_in->pi_dcid.len = dcil;
 
     scil = *p++;
-    if (p + scil > end || scil > MAX_CID_LEN)
+    if (scil > MAX_CID_LEN || scil > (size_t) (end - p))
         return -1;
     if (scil)
     {
@@ -1905,7 +1874,6 @@ lsquic_ietf_v1_parse_packet_in_long_begin (struct lsquic_packet_in *packet_in,
 
     packet_in->pi_header_sz     = p - packet_in->pi_data;
     packet_in->pi_data_sz       = length;
-    packet_in->pi_nonce         = 0;
     packet_in->pi_refcnt        = 0;
     packet_in->pi_frame_types   = 0;
     memset(&packet_in->pi_next, 0, sizeof(packet_in->pi_next));
@@ -1918,103 +1886,6 @@ lsquic_ietf_v1_parse_packet_in_long_begin (struct lsquic_packet_in *packet_in,
     packet_in->pi_packno        = 1ULL << 62;
 
     return 0;
-}
-
-
-/* Is this a valid Initial packet?  We take the perspective of the server. */
-int
-lsquic_is_valid_ietf_v1_or_Q046plus_hs_packet (const unsigned char *buf,
-                                        size_t length, lsquic_ver_tag_t *tagp)
-{
-    const unsigned char *p = buf;
-    const unsigned char *const end = p + length;
-    lsquic_ver_tag_t tag;
-    enum header_type header_type;
-    unsigned dcil, scil;
-    int r;
-    unsigned char first_byte;
-    uint64_t payload_len, token_len, packet_len;
-    size_t nread;
-
-    if (length < 6)
-        return 0;
-    first_byte = *p++;
-
-    if (*p != 0x6B)
-        header_type = bits2ht[ (first_byte >> 4) & 3 ];
-    else
-        header_type = bits2ht_v2[ (first_byte >> 4) & 3 ];
-    if (header_type != HETY_INITIAL)
-        return 0;
-
-    memcpy(&tag, p, 4);
-    p += 4;
-    switch (tag)
-    {
-    case 0:
-        return 0;       /* Client never sends version negotiation packets */
-    case TAG('Q', '0', '4', '6'):
-        dcil = p[0] >> 4;
-        if (dcil)
-            dcil += 3;
-        scil = p[0] & 0xF;
-        if (scil)
-            scil += 3;
-        ++p;
-
-        if (!(dcil == GQUIC_CID_LEN && scil == 0))
-            return 0;
-
-        packet_len = first_byte & 3;
-
-        if (end - p < (ptrdiff_t) (dcil + scil + packet_len))
-            return 0;
-        break;
-    case TAG('Q', '0', '5', '0'):
-        dcil = *p++;
-        if (dcil != 8)
-            return 0;
-        if (p + dcil + 1 >= end)
-            return 0;
-        p += dcil;
-        scil = *p++;
-        if (scil != 0)
-            return 0;
-        goto read_token;
-    default:
-        dcil = *p++;
-        if (dcil < MIN_INITIAL_DCID_LEN || dcil > MAX_CID_LEN)
-            return 0;
-        if (p + dcil >= end)
-            return 0;
-        p += dcil;
-        scil = *p++;
-        if (p + scil > end || scil > MAX_CID_LEN)
-            return 0;
-        p += scil;
-  read_token:
-        r = vint_read(p, end, &token_len);
-        if (r < 0)
-            return 0;
-        p += r;
-        if (token_len > (uint64_t) (end - p))
-            return 0;
-        p += token_len;
-        if (p >= end)
-            return 0;
-        r = vint_read(p, end, &payload_len);
-        if (r < 0)
-            return 0;
-        p += r;
-        nread = p - buf;
-        if (payload_len > (uint64_t) (length - nread))
-            return 0;
-        if (end - p < 4)
-            return 0;
-    }
-
-    *tagp = tag;
-    return 1;
 }
 
 
@@ -2032,13 +1903,13 @@ lsquic_ietf_v1_parse_packet_in_short_begin (struct lsquic_packet_in *packet_in,
     /* [RFC 9000] Section 17.3.1 (1-RTT Packet) */
     /* 01SRRKPP */
 
+    packet_in->pi_dcid.len = cid_len;
     if (cid_len)
     {
         header_sz = 1 + cid_len;
         if (length < header_sz)
             return -1;
         memcpy(packet_in->pi_dcid.idbuf, packet_in->pi_data + 1, cid_len);
-        packet_in->pi_dcid.len = cid_len;
         packet_in->pi_flags |= PI_CONN_ID;
     }
     else
@@ -2050,16 +1921,11 @@ lsquic_ietf_v1_parse_packet_in_short_begin (struct lsquic_packet_in *packet_in,
     packet_in->pi_header_sz     = header_sz;
     packet_in->pi_data_sz       = length;
     packet_in->pi_quic_ver      = 0;
-    packet_in->pi_nonce         = 0;
     packet_in->pi_refcnt        = 0;
     packet_in->pi_frame_types   = 0;
     memset(&packet_in->pi_next, 0, sizeof(packet_in->pi_next));
     packet_in->pi_refcnt        = 0;
     packet_in->pi_received      = 0;
-
-    /* This is so that Q046 works, ID-18 code does not use it */
-    state->pps_p                = packet_in->pi_data + header_sz;
-    state->pps_nbytes           = 1 + (byte & 3);
 
     return 0;
 }

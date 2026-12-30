@@ -15,7 +15,6 @@
 #include "lsquic_mm.h"
 #include "lsquic_engine_public.h"
 #include "lsquic_packet_common.h"
-#include "lsquic_packet_gquic.h"
 #include "lsquic_packet_in.h"
 #include "lsquic_packet_out.h"
 #include "lsquic_parse.h"
@@ -40,8 +39,7 @@ lsquic_packet_out_sent_total_sz (const struct lsquic_conn *lconn,
     size_t size;
 
     size = lsquic_packet_out_total_sz(lconn, packet_out);
-    if ((lconn->cn_flags & LSCONN_IETF)
-        && !(packet_out->po_flags & PO_NOENCRYPT)
+    if (!(packet_out->po_flags & PO_NOENCRYPT)
         && (packet_out->po_header_type != HETY_SHORT
                                 || (packet_out->po_flags & PO_CONN_ID)))
     {
@@ -224,7 +222,7 @@ lsquic_packet_out_add_stream (struct lsquic_packet_out *packet_out,
 lsquic_packet_out_t *
 lsquic_packet_out_new (struct lsquic_mm *mm, struct malo *malo, int use_cid,
                 const struct lsquic_conn *lconn, enum packno_bits bits,
-                const lsquic_ver_tag_t *ver_tag, const unsigned char *nonce,
+                const lsquic_ver_tag_t *ver_tag,
                 const struct network_path *path, enum header_type header_type,
                 size_t token_sz)
 {
@@ -235,8 +233,6 @@ lsquic_packet_out_new (struct lsquic_mm *mm, struct malo *malo, int use_cid,
     flags = bits << POBIT_SHIFT;
     if (ver_tag)
         flags |= PO_VERSION;
-    if (nonce)
-        flags |= PO_NONCE;
     if (use_cid)
         flags |= PO_CONN_ID;
     if ((lconn->cn_flags & (LSCONN_MINI|LSCONN_HANDSHAKE_DONE))
@@ -259,35 +255,10 @@ lsquic_packet_out_new (struct lsquic_mm *mm, struct malo *malo, int use_cid,
         return NULL;
 
     packet_out->po_flags = flags;
-    if ((1 << lconn->cn_version) & LSQUIC_GQUIC_HEADER_VERSIONS)
-        packet_out->po_lflags = POL_GQUIC;
     if (ver_tag)
         packet_out->po_ver_tag = *ver_tag;
-    if (nonce)
-    {
-        /* Nonces are allocated for a very small number of packets.  This
-         * memory is too expensive to carry in every packet.
-         */
-        packet_out->po_nonce = malloc(32);
-        if (!packet_out->po_nonce)
-        {
-            lsquic_mm_put_packet_out(mm, packet_out);
-            return NULL;
-        }
-        memcpy(packet_out->po_nonce, nonce, 32);
-    }
     if (flags & PO_LONGHEAD)
-    {
-        if (lconn->cn_version == LSQVER_050)
-        {
-            if (lconn->cn_flags & (LSCONN_SERVER|LSCONN_HANDSHAKE_DONE))
-                packet_out->po_header_type = HETY_0RTT;
-            else
-                packet_out->po_header_type = HETY_INITIAL;
-        }
-        else
-            packet_out->po_header_type = HETY_HANDSHAKE;
-    }
+        packet_out->po_header_type = HETY_HANDSHAKE;
     packet_out->po_path = path;
 
     return packet_out;
@@ -311,8 +282,8 @@ lsquic_packet_out_destroy (lsquic_packet_out_t *packet_out,
     if (packet_out->po_flags & PO_ENCRYPTED)
         enpub->enp_pmi->pmi_release(enpub->enp_pmi_ctx, peer_ctx,
                 packet_out->po_enc_data, lsquic_packet_out_ipv6(packet_out));
-    if (packet_out->po_nonce)
-        free(packet_out->po_nonce);
+    if (packet_out->po_token)
+        free(packet_out->po_token);
     if (packet_out->po_bwp_state)
         lsquic_malo_put(packet_out->po_bwp_state);
     lsquic_mm_put_packet_out(&enpub->enp_mm, packet_out);
@@ -393,7 +364,7 @@ lsquic_packet_out_chop_regen (lsquic_packet_out_t *packet_out)
                                                 frec = lsquic_pofi_next(&pofi))
     {
         frec->fe_off -= adj;
-        if (BQUIC_FRAME_REGEN_MASK & (1 << frec->fe_frame_type))
+        if (IQUIC_FRAME_REGEN_MASK & (1 << frec->fe_frame_type))
         {
             adj += frec->fe_len;
             memmove(packet_out->po_data + frec->fe_off,
@@ -406,7 +377,7 @@ lsquic_packet_out_chop_regen (lsquic_packet_out_t *packet_out)
 
     //assert(adj);    /* Otherwise why are we called? */
     packet_out->po_regen_sz = 0;
-    packet_out->po_frame_types &= ~BQUIC_FRAME_REGEN_MASK;
+    packet_out->po_frame_types &= ~IQUIC_FRAME_REGEN_MASK;
 }
 
 
@@ -447,8 +418,7 @@ lsquic_packet_out_mem_used (const struct lsquic_packet_out *packet_out)
         size += packet_out->po_enc_data_sz;
     if (packet_out->po_data)
         size += packet_out->po_n_alloc;
-    if (packet_out->po_nonce)
-        size += 32;
+    size += packet_out->po_token_len;
 
     if (packet_out->po_flags & PO_FREC_ARR)
         TAILQ_FOREACH(frec_arr, &packet_out->po_frecs.arr, next_stream_rec_arr)
@@ -507,7 +477,6 @@ offset_to_dcid (const struct lsquic_packet_out *packet_out)
         return 1;
     else
     {
-        assert(!(packet_out->po_lflags & POL_GQUIC));
         return 6;
     }
 }
@@ -564,7 +533,7 @@ lsquic_packet_out_pad_over (struct lsquic_packet_out *packet_out,
     {
         if ((1 << frec->fe_frame_type) & frame_types)
         {
-            if ((1 << frec->fe_frame_type) & BQUIC_FRAME_REGEN_MASK)
+            if ((1 << frec->fe_frame_type) & IQUIC_FRAME_REGEN_MASK)
             {
                 packet_out->po_regen_sz -= frec->fe_len;
             }

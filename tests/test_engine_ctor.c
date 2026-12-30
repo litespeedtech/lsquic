@@ -20,6 +20,15 @@ test_cc_settings (unsigned flags)
     unsigned i;
 
     lsquic_engine_init_settings(&settings, flags);
+    assert(settings.es_versions == LSQUIC_DF_VERSIONS);
+    settings.es_sfcw = 0;
+    settings.es_cfcw = 0;
+    assert(0 == lsquic_engine_check_settings(&settings, flags, NULL, 0));
+    settings.es_versions = 0;
+    assert(0 != lsquic_engine_check_settings(&settings, flags, NULL, 0));
+    settings.es_versions = LSQUIC_DF_VERSIONS | (1 << N_LSQVER);
+    assert(0 != lsquic_engine_check_settings(&settings, flags, NULL, 0));
+    settings.es_versions = LSQUIC_DF_VERSIONS;
     assert(LSQUIC_CC_DEFAULT == 0);
     assert(LSQUIC_CC_CUBIC == 1);
     assert(LSQUIC_CC_BBR == 2);
