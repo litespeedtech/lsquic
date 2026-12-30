@@ -3312,6 +3312,12 @@ ietf_full_conn_ci_going_away (struct lsquic_conn *lconn)
         return;
     }
 
+    if (!(conn->ifc_flags & IFC_HTTP_INITED))
+    {
+        LSQ_DEBUG("going away before HTTP is initialized has no effect");
+        return;
+    }
+
     if (conn->ifc_flags & (IFC_CLOSING|IFC_GOING_AWAY))
     {
         LSQ_DEBUG("Already closing or marked as going away");
