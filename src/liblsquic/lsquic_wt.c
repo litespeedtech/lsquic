@@ -2800,6 +2800,8 @@ wt_switch_to_data_if (struct lsquic_stream *stream,
     orig_ctx = lsquic_stream_get_ctx(stream);
     orig_onnew_arg = stream->sm_onnew_arg;
 
+    /* Nested callbacks during on_new_stream must not see the old context. */
+    lsquic_stream_set_ctx(stream, NULL);
     lsquic_stream_set_stream_if(stream, &sess->wts_data_if,
                                 &sess->wts_onnew_ctx);
     if (lsquic_stream_get_ctx(stream))
@@ -2963,6 +2965,7 @@ wt_on_close (struct lsquic_stream *stream, lsquic_stream_ctx_t *sctx)
         && wctx->sess->wts_if->wti_on_stream_close)
         wctx->sess->wts_if->wti_on_stream_close(stream, wctx->app_ctx);
 
+    lsquic_stream_set_ctx(stream, NULL);
     free(wctx);
 }
 
@@ -4673,18 +4676,41 @@ wt_on_conn_stream_credit (struct lsquic_conn_public *conn_pub, int direction,
 }
 
 
+static struct wt_stream_ctx *
+wt_stream_get_data_ctx (const struct lsquic_stream *stream)
+{
+    struct lsquic_wt_session *sess;
+    struct wt_stream_ctx *wctx;
+
+    if (!stream)
+        return NULL;
+
+    /* Connection hooks also run on HTTP/3 requests and CONNECT streams. */
+    sess = wt_stream_get_session(stream);
+    if (!sess || lsquic_stream_get_stream_if(stream) != &sess->wts_data_if)
+        return NULL;
+
+    wctx = (struct wt_stream_ctx *) lsquic_stream_get_ctx(stream);
+    if (wctx && wctx->sess == sess)
+        return wctx;
+    else
+        return NULL;
+}
+
+
 static void
 wt_on_stream_committed (struct lsquic_stream *stream)
 {
     struct wt_stream_ctx *wctx;
 
-    if (lsquic_stream_is_session_stream(stream))
+    if (lsquic_stream_onclose_done(stream))
         return;
-    wctx = (struct wt_stream_ctx *) lsquic_stream_get_ctx(stream);
-    if (wctx && wctx->sess && wctx->sess->wts_if
+    wctx = wt_stream_get_data_ctx(stream);
+    if (wctx && wctx->sess->wts_if
                   && wctx->sess->wts_if->wti_on_stream_committed)
         wctx->sess->wts_if->wti_on_stream_committed(stream, wctx->app_ctx);
 }
+
 
 int
 lsquic_wt_accept (struct lsquic_stream *connect_stream,
@@ -5298,20 +5324,12 @@ lsquic_stream_ctx_t *
 lsquic_wt_stream_get_ctx (struct lsquic_stream *stream)
 {
     struct wt_stream_ctx *wctx;
-    struct lsquic_wt_session *sess;
 
-    if (!stream || !wt_stream_get_session(stream))
+    wctx = wt_stream_get_data_ctx(stream);
+    if (wctx)
+        return wctx->app_ctx;
+    else
         return NULL;
-
-    sess = wt_stream_get_session(stream);
-    if (lsquic_stream_get_stream_if(stream) != &sess->wts_data_if)
-        return NULL;
-
-    wctx = (struct wt_stream_ctx *) lsquic_stream_get_ctx(stream);
-    if (!wctx)
-        return NULL;
-
-    return wctx->app_ctx;
 }
 
 
@@ -5320,24 +5338,13 @@ wt_stream_ss_code (const struct lsquic_stream *stream,
                                                       uint64_t *ss_code)
 {
     struct wt_stream_ctx *wctx;
-    struct lsquic_wt_session *sess;
     uint64_t wt_error_code;
 
-    if (!stream || !ss_code)
+    if (!stream || !ss_code || lsquic_stream_onclose_done(stream))
         return -1;
 
-    if (lsquic_stream_onclose_done(stream))
-        return -1;
-
-    wctx = (struct wt_stream_ctx *) lsquic_stream_get_ctx(stream);
+    wctx = wt_stream_get_data_ctx(stream);
     if (!wctx || !wctx->ss_code)
-        return -1;
-
-    sess = wctx->sess;
-    if (wt_stream_get_session(stream) != sess)
-        return -1;
-
-    if (lsquic_stream_get_stream_if(stream) != &sess->wts_data_if)
         return -1;
 
     wt_error_code = wctx->ss_code((struct lsquic_stream *) stream,
