@@ -29,7 +29,7 @@ What's in the box
 Building
 --------
 
-To build the library, follow instructions in the README_ file.
+To build the library, see :doc:`build`.
 
 Demo Examples
 -------------
