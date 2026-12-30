@@ -67,6 +67,7 @@ struct test_ctl_settings
     int     tcs_have_delayed_packets;
     int     tcs_can_send;
     int     tcs_write_ack;
+    int     tcs_write_timestamp;
     enum buf_packet_type
             tcs_bp_type;
     enum packno_bits
@@ -93,6 +94,7 @@ init_test_ctl_settings (struct test_ctl_settings *settings)
     settings->tcs_have_delayed_packets = 0;
     settings->tcs_can_send             = 1;
     settings->tcs_write_ack            = 0;
+    settings->tcs_write_timestamp      = 0;
     settings->tcs_bp_type              = BPT_HIGHEST_PRIO;
     settings->tcs_guess_packno_bits    = IQUIC_PACKNO_LEN_2;
     settings->tcs_calc_packno_bits     = IQUIC_PACKNO_LEN_2;
@@ -368,6 +370,17 @@ write_ack (struct lsquic_conn *lconn, struct lsquic_packet_out *packet_out)
     lsquic_send_ctl_incr_pack_sz(&tobjs->send_ctl, packet_out, ack_size,
                                                                 QUIC_FRAME_ACK);
     packet_out->po_regen_sz += ack_size;
+    packet_out->po_ack2ed = 42;
+    if (g_ctl_settings.tcs_write_timestamp)
+    {
+        s = lsquic_packet_out_add_frame(packet_out, &tobjs->eng_pub.enp_mm, 0,
+                            QUIC_FRAME_TIMESTAMP, packet_out->po_data_sz, 3);
+        assert(s == 0);
+        memcpy(packet_out->po_data + packet_out->po_data_sz, "TS1", 3);
+        lsquic_send_ctl_incr_pack_sz(&tobjs->send_ctl, packet_out, 3,
+                                                        QUIC_FRAME_TIMESTAMP);
+        packet_out->po_regen_sz += 3;
+    }
 }
 
 static void
@@ -2975,6 +2988,7 @@ verify_ack (struct lsquic_packet_out *packet_out)
 
     assert(packet_out->po_regen_sz > 0);
     assert(packet_out->po_frame_types & (1 << QUIC_FRAME_ACK));
+    assert(packet_out->po_ack2ed == 42);
 
     regen_sz = 0;
     frame_types = 0;
@@ -2989,9 +3003,18 @@ verify_ack (struct lsquic_packet_out *packet_out)
             assert(regen_sz == frec->fe_off);
             regen_sz += frec->fe_len;
         }
+        else if (frec->fe_frame_type == QUIC_FRAME_TIMESTAMP)
+        {
+            assert(frec->fe_off == 9 && frec->fe_len == 3);
+            assert(0 == memcmp(packet_out->po_data + frec->fe_off, "TS1", 3));
+            regen_sz += frec->fe_len;
+        }
     }
 
     assert(frame_types & (1 << QUIC_FRAME_ACK));
+    assert(!!(frame_types & QUIC_FTBIT_TIMESTAMP)
+                                        == g_ctl_settings.tcs_write_timestamp);
+    assert(frame_types == packet_out->po_frame_types);
     assert(regen_sz == packet_out->po_regen_sz);
 }
 
@@ -3000,7 +3023,7 @@ verify_ack (struct lsquic_packet_out *packet_out)
  * should trigger ACK generation and move.
  */
 static void
-test_stealing_ack (void)
+test_stealing_ack (int with_timestamp)
 {
     ssize_t nw;
     struct test_objs tobjs;
@@ -3012,6 +3035,7 @@ test_stealing_ack (void)
     init_test_ctl_settings(&g_ctl_settings);
     g_ctl_settings.tcs_schedule_stream_packets_immediately = 0;
     g_ctl_settings.tcs_write_ack = 1;
+    g_ctl_settings.tcs_write_timestamp = with_timestamp;
     g_ctl_settings.tcs_bp_type = BPT_OTHER_PRIO;
 
     init_test_objs(&tobjs, 0x4000, 0x4000, LSQVER_I001);
@@ -3040,7 +3064,7 @@ test_stealing_ack (void)
 
     /* ACK is moved (stolen) from low-priority stream to high-priority stream */
     /* Check old packet */
-    assert(!(TAILQ_FIRST(&bpq->bpq_packets)->po_frame_types & (1 << QUIC_FRAME_ACK)));
+    assert(TAILQ_FIRST(&bpq->bpq_packets)->po_frame_types == QUIC_FTBIT_STREAM);
     /* Check new packet */
     bpq = &tobjs.send_ctl.sc_buffered_packets[g_ctl_settings.tcs_bp_type];
     verify_ack(TAILQ_FIRST(&bpq->bpq_packets));
@@ -3048,7 +3072,7 @@ test_stealing_ack (void)
     /* And now chop regen, see if we hit any asserts there */
     lsquic_packet_out_chop_regen(TAILQ_FIRST(&bpq->bpq_packets));
     /* And now verify that ACK is gone */
-    assert(!(TAILQ_FIRST(&bpq->bpq_packets)->po_frame_types & (1 << QUIC_FRAME_ACK)));
+    assert(TAILQ_FIRST(&bpq->bpq_packets)->po_frame_types == QUIC_FTBIT_STREAM);
 
     lsquic_stream_destroy(lo_stream);
     lsquic_stream_destroy(hi_stream);
@@ -3967,7 +3991,8 @@ main (int argc, char **argv)
     test_conn_stats_over_4g();
     test_writing_to_stream_schedule_stream_packets_immediately();
     test_writing_to_stream_outside_callback();
-    test_stealing_ack();
+    test_stealing_ack(0);
+    test_stealing_ack(1);
     test_changing_pack_size();
     test_reducing_pack_size();
     test_window_update1();

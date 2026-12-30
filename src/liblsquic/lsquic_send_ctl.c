@@ -3672,26 +3672,28 @@ send_ctl_move_ack (struct lsquic_send_ctl *ctl, struct lsquic_packet_out *dst,
     const struct frame_rec *frec;
     assert(dst->po_data_sz == 0);
 
-    /* This checks that we only ever expect to move an ACK frame from one
-     * buffered packet to another.  We don't generate any other regen frame
-     * types in buffered packets.
-     */
+    /* A buffered ACK can be followed by a TIMESTAMP frame. */
     assert(!(IQUIC_FRAME_REGEN_MASK & src->po_frame_types
-                                                        & ~QUIC_FTBIT_ACK));
+                                & ~(QUIC_FTBIT_ACK | QUIC_FTBIT_TIMESTAMP)));
 
     if (lsquic_packet_out_avail(dst) >= src->po_regen_sz
                 && (frec = lsquic_pofi_first(&pofi, src), frec != NULL)
                     && frec->fe_frame_type == QUIC_FRAME_ACK)
     {
+        do
+        {
+            if (0 != lsquic_packet_out_add_frame(dst, &ctl->sc_enpub->enp_mm,
+                                        frec->fe_u.data, frec->fe_frame_type,
+                                        frec->fe_off, frec->fe_len))
+                return -1;
+        }
+        while (frec->fe_off + frec->fe_len < src->po_regen_sz
+                                        && (frec = lsquic_pofi_next(&pofi)));
         memcpy(dst->po_data, src->po_data, src->po_regen_sz);
-        if (0 != lsquic_packet_out_add_frame(dst, &ctl->sc_enpub->enp_mm,
-                    frec->fe_frame_type, QUIC_FRAME_ACK, dst->po_data_sz,
-                    src->po_regen_sz))
-            return -1;
+        dst->po_ack2ed = src->po_ack2ed;
         dst->po_data_sz = src->po_regen_sz;
         dst->po_regen_sz = src->po_regen_sz;
         dst->po_frame_types |= (IQUIC_FRAME_REGEN_MASK & src->po_frame_types);
-        src->po_frame_types &= ~IQUIC_FRAME_REGEN_MASK;
         lsquic_packet_out_chop_regen(src);
     }
 

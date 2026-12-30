@@ -1214,19 +1214,20 @@ test_repackno_chops_regen_bytes (void)
     packet_out = lsquic_send_ctl_new_packet_out(&t.send_ctl, 0, PNS_APP,
                                                                     &t.path);
     assert(packet_out);
-    memset(packet_out->po_data, 0, 3);
-    packet_out->po_data[0] = 0x02;
-    packet_out->po_data[1] = 0x02;
-    packet_out->po_data[2] = 0x01;
-    packet_out->po_data_sz = 3;
-    packet_out->po_regen_sz = 2;
-    packet_out->po_frame_types = QUIC_FTBIT_ACK|QUIC_FTBIT_PING;
+    memcpy(packet_out->po_data, "\x02\0\0\0\0" "\x42\xF5\x03" "\x01", 9);
+    packet_out->po_data_sz = 9;
+    packet_out->po_regen_sz = 8;
+    packet_out->po_frame_types = QUIC_FTBIT_ACK | QUIC_FTBIT_TIMESTAMP
+                                                            | QUIC_FTBIT_PING;
     old_packno = packet_out->po_packno;
     s = lsquic_packet_out_add_frame(packet_out, &t.enpub.enp_mm, 0,
-                                    QUIC_FRAME_ACK, 0, 2);
+                                                        QUIC_FRAME_ACK, 0, 5);
     assert(0 == s);
     s = lsquic_packet_out_add_frame(packet_out, &t.enpub.enp_mm, 0,
-                                    QUIC_FRAME_PING, 2, 1);
+                                                    QUIC_FRAME_TIMESTAMP, 5, 3);
+    assert(0 == s);
+    s = lsquic_packet_out_add_frame(packet_out, &t.enpub.enp_mm, 0,
+                                                        QUIC_FRAME_PING, 8, 1);
     assert(0 == s);
     lsquic_send_ctl_scheduled_one(&t.send_ctl, packet_out);
     assert(packet_out == lsquic_send_ctl_next_packet_to_send(&t.send_ctl,
@@ -1243,10 +1244,9 @@ test_repackno_chops_regen_bytes (void)
     assert(!(packet_out->po_flags & (PO_ENCRYPTED|PO_SENT_SZ)));
     assert(!packet_out->po_enc_data);
     assert(packet_out->po_data_sz == 1 && packet_out->po_data[0] == 0x01);
-    assert(packet_out->po_acct_sz == acct_before - 2);
+    assert(packet_out->po_acct_sz == acct_before - 8);
     assert(0 == packet_out->po_regen_sz);
-    assert(0 == (packet_out->po_frame_types & QUIC_FTBIT_ACK));
-    assert(packet_out->po_frame_types & QUIC_FTBIT_PING);
+    assert(packet_out->po_frame_types == QUIC_FTBIT_PING);
     assert(0 == t.send_ctl.sc_bytes_scheduled);
 
     destroy_unscheduled_packet(&t, packet_out);
