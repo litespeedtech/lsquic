@@ -52,6 +52,7 @@ Some open source code required to be installed to build the code include:
         ```
         vcpkg install zlib:x64-windows-static
         vcpkg install libevent:x64-windows-static
+        vcpkg install pcre:x64-windows-static
         vcpkg integrate install
         ```
    - Clone and compile boringssl.  It can be cloned from [here](https://boringssl.googlesource.com/boringssl).
@@ -102,6 +103,23 @@ Run tests (assuming `Debug` build):
    ```
    msbuild RUN_TESTS.vcxproj
    ```
+
+If you need a Windows DLL / shared library build, configure with:
+
+   ```
+   cmake -DCMAKE_GENERATOR_PLATFORM=x64 -DBUILD_SHARED_LIBS=ON ^
+        -DLSQUIC_SHARED_LIB=ON -DVCPKG_TARGET_TRIPLET=x64-windows ^
+        -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=ON ^
+        -DCMAKE_TOOLCHAIN_FILE=c:/tools/vcpkg/scripts/buildsystems/vcpkg.cmake ^
+        -DLIBSSL_DIR=%boringssl% .
+   ```
+
+The CI build in `appveyor-windows.yml` is the authoritative, continuously tested
+Windows setup (including the `getopt` overlay port and exact vcpkg packages).
+If CMake cannot find a dependency's headers or libraries, pass the matching
+`*_INCLUDE_DIR` / `*_LIB` variables (for example `ZLIB_INCLUDE_DIR`,
+`ZLIB_LIB`, `EVENT_INCLUDE_DIR`, `EVENT_LIB`, `PCRE_LIB`, and `PCREPOSIX_LIB`)
+pointing at the vcpkg installed tree.
 
 Have fun,
 
