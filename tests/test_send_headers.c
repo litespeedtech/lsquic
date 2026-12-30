@@ -20,6 +20,7 @@
 #endif
 
 #include "lsquic.h"
+#include "lsxpack_header.h"
 
 #include "lsquic_packet_common.h"
 #include "lsquic_packet_ietf.h"
@@ -1452,6 +1453,67 @@ test_other_stream_filter (void)
 }
 
 
+/* [RFC 9114], Section 4.2.2: do not send a field section that is larger
+ * than the peer's SETTINGS_MAX_FIELD_SECTION_SIZE.
+ */
+static void
+test_peer_max_field_section_size (void)
+{
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+    int s;
+    /* Size is (7 + 3 + 32) + (4 + 5 + 32) = 83 */
+    char buf[] = ":status200namevalue";
+    struct lsxpack_header xhdrs[2];
+    struct lsquic_http_headers headers = { 2, xhdrs, };
+
+    memset(xhdrs, 0, sizeof(xhdrs));
+    lsxpack_header_set_offset2(&xhdrs[0], buf, 0, 7, 7, 3);
+    lsxpack_header_set_offset2(&xhdrs[1], buf, 10, 4, 14, 5);
+
+    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+    test_vals.status = QWH_FULL;
+    test_vals.prefix_sz = 2;
+    test_vals.headers_sz = 40;
+    test_vals.completion_offset = 0;
+
+    /* Disabled by default: peer's limit is ignored */
+    tobjs.conn_pub.u.ietf.peer_max_header_list_size = 82;
+    stream = new_stream(&tobjs, 0, 0x1000);
+    s = lsquic_stream_send_headers(stream, &headers, 0);
+    assert(0 == s);
+    assert(stream->sm_n_buffered == test_vals.prefix_sz + test_vals.headers_sz);
+    lsquic_stream_destroy(stream);
+
+    /* When enabled, one byte over the limit sends nothing */
+    tobjs.eng_pub.enp_settings.es_honor_max_field_section_size = 1;
+    tobjs.conn_pub.u.ietf.peer_max_header_list_size = 82;
+    stream = new_stream(&tobjs, 4, 0x1000);
+    errno = 0;
+    s = lsquic_stream_send_headers(stream, &headers, 0);
+    assert(-1 == s);
+    assert(EMSGSIZE == errno);
+    assert(0 == stream->sm_n_buffered);
+    assert(0 == stream->sm_hblock_sz);
+
+    /* The same stream can send headers after the limit is raised */
+    tobjs.conn_pub.u.ietf.peer_max_header_list_size = 83;
+    s = lsquic_stream_send_headers(stream, &headers, 0);
+    assert(0 == s);
+    assert(stream->sm_n_buffered == test_vals.prefix_sz + test_vals.headers_sz);
+    lsquic_stream_destroy(stream);
+
+    /* Zero means that the peer set no limit */
+    tobjs.conn_pub.u.ietf.peer_max_header_list_size = 0;
+    stream = new_stream(&tobjs, 8, 0x1000);
+    s = lsquic_stream_send_headers(stream, &headers, 0);
+    assert(0 == s);
+    lsquic_stream_destroy(stream);
+
+    deinit_test_objs(&tobjs);
+}
+
+
 int
 main (int argc, char **argv)
 {
@@ -1500,6 +1562,7 @@ main (int argc, char **argv)
     test_hq_filter_truncated_data_frame_split();
     test_hq_filter_truncated_data_frame_late_fin();
     test_other_stream_filter();
+    test_peer_max_field_section_size();
 
     return 0;
 }

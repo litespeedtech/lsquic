@@ -328,6 +328,11 @@ typedef struct ssl_ctx_st * (*lsquic_lookup_cert_f)(
  */
 #define LSQUIC_DF_MAX_HEADER_LIST_SIZE 0
 
+/**
+ * By default, the peer's SETTINGS_MAX_FIELD_SECTION_SIZE is ignored.
+ */
+#define LSQUIC_DF_HONOR_MAX_FIELD_SECTION_SIZE 0
+
 /** Server default for the maximum number of completed header sets buffered
  *  on an HTTP stream while awaiting application processing.
  */
@@ -1263,6 +1268,17 @@ struct lsquic_engine_settings {
      * Default value is @ref LSQUIC_DF_PING_WITHOUT_STREAMS.
      */
     int             es_ping_without_streams;
+
+    /**
+     * When set to true, HTTP/3 checks outgoing field sections against the
+     * peer's SETTINGS_MAX_FIELD_SECTION_SIZE.  If a field section is larger
+     * than the peer's limit, lsquic_stream_send_headers() returns -1 and
+     * sets errno to EMSGSIZE without sending anything.  When false, the
+     * peer's SETTINGS_MAX_FIELD_SECTION_SIZE is ignored.
+     *
+     * Default value is @ref LSQUIC_DF_HONOR_MAX_FIELD_SECTION_SIZE.
+     */
+    int             es_honor_max_field_section_size;
 };
 
 /* Initialize `settings' to default values */
@@ -1833,6 +1849,12 @@ struct lsquic_http_headers
 /**
  * Send headers in @param headers.  This function must be called before
  * writing to the stream.  The value of @param eos is ignored in IETF QUIC.
+ *
+ * In HTTP/3, when es_honor_max_field_section_size is true and the size of
+ * the field section is larger than the peer's
+ * SETTINGS_MAX_FIELD_SECTION_SIZE, -1 is returned and errno is set to
+ * EMSGSIZE.  Nothing is sent and the call can be repeated with a smaller
+ * set of headers.
  */
 int
 lsquic_stream_send_headers (lsquic_stream_t *s,

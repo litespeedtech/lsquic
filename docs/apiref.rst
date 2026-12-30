@@ -431,6 +431,17 @@ settings structure:
        (:rfc:`7540#section-6.5.2`).  0 means no limit.  Defaults
        to :func:`LSQUIC_DF_MAX_HEADER_LIST_SIZE`.
 
+    .. member:: int             es_honor_max_field_section_size
+
+       When set to true, HTTP/3 checks outgoing field sections against the
+       peer's ``SETTINGS_MAX_FIELD_SECTION_SIZE``.  If a field section is
+       larger than the peer's limit, :func:`lsquic_stream_send_headers`
+       returns -1 and sets ``errno`` to ``EMSGSIZE`` without sending
+       anything.  When false, the peer's ``SETTINGS_MAX_FIELD_SECTION_SIZE``
+       is ignored.
+
+       Default value is :macro:`LSQUIC_DF_HONOR_MAX_FIELD_SECTION_SIZE`.
+
     .. member:: unsigned        es_max_header_sets
 
        Maximum number of completed header sets that may be buffered on an HTTP
@@ -1079,6 +1090,10 @@ out of date.  Please check your :file:`lsquic.h` for actual values.*
     Default value of maximum header list size.  If set to non-zero value,
     SETTINGS_MAX_HEADER_LIST_SIZE will be sent to peer after handshake is
     completed (assuming the peer supports this setting frame type).
+
+.. macro:: LSQUIC_DF_HONOR_MAX_FIELD_SECTION_SIZE
+
+    By default, the peer's ``SETTINGS_MAX_FIELD_SECTION_SIZE`` is ignored.
 
 .. macro:: LSQUIC_DF_MAX_HEADER_SETS_SERVER
 
@@ -1956,6 +1971,13 @@ more information.
     :return:
 
         0 on success or -1 on error.
+
+    In HTTP/3, when
+    :member:`lsquic_engine_settings.es_honor_max_field_section_size` is true
+    and the size of the field section is larger than the peer's
+    ``SETTINGS_MAX_FIELD_SECTION_SIZE``, the function returns -1 and sets
+    ``errno`` to ``EMSGSIZE``.  Nothing is sent.  The call can be repeated
+    with a smaller set of headers.
 
     LSQUIC does not maintain a user-visible queue of header sets for this
     function.  A stream can have at most one encoded header block pending in

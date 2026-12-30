@@ -2284,6 +2284,13 @@ set_engine_option (struct lsquic_engine_settings *settings,
             return 0;
         }
         break;
+    case 28:
+        if (0 == strncmp(name, "honor_max_field_section_size", 28))
+        {
+            settings->es_honor_max_field_section_size = atoi(val);
+            return 0;
+        }
+        break;
     case 31:
         if (0 == strncmp(name, "init_max_stream_data_bidi_local", 31))
         {
