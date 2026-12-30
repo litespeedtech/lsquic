@@ -372,7 +372,6 @@ struct lsquic_stream
     /* Valid if STREAM_RESET_AT_RECVD is set: */
     uint64_t                        sm_reset_at;
     uint64_t                        sm_reset_at_final;
-    uint64_t                        sm_reset_at_error;
 
     /* A stream may be generating STREAM or CRYPTO frames */
     size_t                        (*sm_frame_header_sz)(

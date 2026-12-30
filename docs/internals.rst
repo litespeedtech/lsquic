@@ -748,6 +748,13 @@ Connection callbacks check the attached session, the data stream
 interface and this readiness flag before dispatching an event.  This keeps
 ordinary HTTP/3 requests and the CONNECT stream out of that path.
 
+If the creation callback shuts down reading, WebTransport resolves the
+queued STOP_SENDING code after installing the returned context.  An
+explicit code takes precedence.  Reading the last reliable byte of a
+RESET_STREAM_AT during creation also defers the reset notification until
+the context is installed.  The stream keeps the peer's error code in
+``sm_rst_in_code`` for both RESET_STREAM and RESET_STREAM_AT.
+
 The session owns the CONNECT attachment.  An incoming unidirectional
 stream uses its attachment to parse the session ID, then reuses the
 same allocation for data.  If the stream closes before it joins a

@@ -73,6 +73,7 @@ struct wt_stream_ctx
             unsigned char      prefix_len;
             unsigned char      prefix_off;
             signed char        ready;
+            signed char        reset_pending;
         }                              data;
     }                          u;
 };
@@ -2885,10 +2886,19 @@ wt_on_new_stream (void *ctx, struct lsquic_stream *stream)
                                     (lsquic_wt_session_t *) sess, stream);
     }
 
-    /* A read shutdown inside the creation callback can request a
-     * STOP_SENDING code before the application has returned its context.
+    /* A shutdown or read inside the creation callback can queue STOP_SENDING
+     * or finish a RESET_STREAM_AT.  Both callbacks need the returned context.
      */
+    lsquic_stream_set_ctx(stream, app_ctx);
     wctx->u.data.ready = 1;
+    if ((stream->sm_qflags & SMQF_SEND_STOP_SENDING)
+                                        && stream->sm_ss_code == HEC_NO_ERROR)
+        wt_stream_ss_code(stream, &stream->sm_ss_code);
+    if (wctx->u.data.reset_pending)
+    {
+        wctx->u.data.reset_pending = 0;
+        wt_on_reset_core(stream, wctx, 0, conn);
+    }
     LSQ_DEBUG("initialized WT stream %"PRIu64" in session %"PRIu64
             " (dir=%s, initiator=%s, prefix_len=%u)",
             lsquic_stream_id(stream), sess->wts_stream_id,
@@ -2899,7 +2909,8 @@ wt_on_new_stream (void *ctx, struct lsquic_stream *stream)
 
     wt_free_onnew_ctx(onnew);
 
-    return app_ctx;
+    /* A deferred callback may have replaced the application context. */
+    return lsquic_stream_get_ctx(stream);
 }
 
 static void
@@ -2985,8 +2996,17 @@ wt_on_reset (struct lsquic_stream *stream, lsquic_stream_ctx_t *UNUSED_sctx,
     WT_SET_CONN_FROM_STREAM(stream);
     struct wt_stream_ctx *wctx;
 
-    wctx = wt_stream_get_data_ctx(stream);
-    wt_on_reset_core(stream, wctx, how, conn);
+    /* Only the data interface installs this handler.  Reading the last
+     * reliable byte can deliver a read reset before on_new returns.
+     */
+    wctx = lsquic_stream_get_attachment(stream);
+    if (wctx && !wctx->u.data.ready)
+    {
+        assert(how == 0);
+        wctx->u.data.reset_pending = 1;
+    }
+    else
+        wt_on_reset_core(stream, wctx, how, conn);
 }
 
 
