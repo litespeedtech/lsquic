@@ -235,6 +235,15 @@ lsquic_wt_export_keying_material (lsquic_wt_session_t *sess,
 lsquic_conn_t *
 lsquic_wt_session_conn (lsquic_wt_session_t *sess);
 
+/**
+ * Return the application-owned session context, or NULL if sess is NULL
+ * or no context is set.  The initial value is wtap_sess_ctx.  If supplied,
+ * wti_on_session_open() replaces it with its return value.  The context
+ * remains available through wti_on_session_close().
+ */
+lsquic_wt_session_ctx_t *
+lsquic_wt_session_get_ctx (const lsquic_wt_session_t *sess);
+
 /** Return the stream ID of the CONNECT control stream. */
 lsquic_stream_id_t
 lsquic_wt_session_id (lsquic_wt_session_t *sess);

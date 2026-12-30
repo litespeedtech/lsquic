@@ -146,6 +146,11 @@ find_session (struct lsquic_wt_session *sess)
 {
     struct devious_baton_session *it;
 
+    it = (struct devious_baton_session *) lsquic_wt_session_get_ctx(sess);
+    if (it)
+        return it;
+
+    /* The server opens its first streams before wti_on_session_open returns. */
     TAILQ_FOREACH(it, &s_sessions, next_session)
         if (it->wt_sess == sess)
             return it;

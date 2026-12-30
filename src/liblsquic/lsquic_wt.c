@@ -1156,8 +1156,7 @@ wt_test_on_datagram_read (lsquic_wt_session_t *sess, const void *UNUSED_buf,
 {
     struct wt_test_datagram_result *result;
 
-    result = (struct wt_test_datagram_result *)
-                                ((struct lsquic_wt_session *) sess)->wts_sess_ctx;
+    result = (struct wt_test_datagram_result *) lsquic_wt_session_get_ctx(sess);
     result->called += 1;
     result->len = len;
 }
@@ -1169,8 +1168,7 @@ wt_test_on_datagram_read_and_close (lsquic_wt_session_t *sess,
 {
     struct wt_test_datagram_result *result;
 
-    result = (struct wt_test_datagram_result *)
-                                ((struct lsquic_wt_session *) sess)->wts_sess_ctx;
+    result = (struct wt_test_datagram_result *) lsquic_wt_session_get_ctx(sess);
     result->called += 1;
     result->len = len;
     if (result->called == 1)
@@ -4276,7 +4274,6 @@ static void
 wt_fire_session_close_cb (struct lsquic_wt_session *sess)
 {
     const struct lsquic_webtransport_if *wt_if;
-    lsquic_wt_session_ctx_t *sess_ctx;
 
     if (!(sess->wts_flags & WTSF_OPENED))
         return;
@@ -4285,15 +4282,14 @@ wt_fire_session_close_cb (struct lsquic_wt_session *sess)
         return;
 
     wt_if = sess->wts_if;
-    sess_ctx = sess->wts_sess_ctx;
     sess->wts_if = NULL;
-    sess->wts_sess_ctx = NULL;
     sess->wts_flags |= WTSF_ON_CLOSE_CALLED;
 
     if (wt_if && wt_if->wti_on_session_close)
-        wt_if->wti_on_session_close((lsquic_wt_session_t *) sess,
-                sess_ctx, sess->wts_close_code, sess->wts_close_reason,
+        wt_if->wti_on_session_close(sess, sess->wts_sess_ctx,
+                sess->wts_close_code, sess->wts_close_reason,
                 sess->wts_close_reason_len);
+    sess->wts_sess_ctx = NULL;
 }
 
 
@@ -5059,6 +5055,12 @@ lsquic_wt_session_conn (struct lsquic_wt_session *sess)
     return sess->wts_conn_pub->lconn;
 }
 
+
+lsquic_wt_session_ctx_t *
+lsquic_wt_session_get_ctx (const struct lsquic_wt_session *sess)
+{
+    return sess ? sess->wts_sess_ctx : NULL;
+}
 
 
 lsquic_stream_id_t

@@ -248,6 +248,21 @@ A typical callback looks like this:
         return (lsquic_wt_session_ctx_t *) s;
     }
 
+Stream creation and datagram callbacks receive a session handle.  Use
+:func:`lsquic_wt_session_get_ctx` to retrieve the application pointer
+from that handle.
+
+::
+
+    struct my_wt_session *s;
+
+    s = (struct my_wt_session *) lsquic_wt_session_get_ctx(sess);
+
+LSQUIC stores the return value of ``wti_on_session_open()`` when the
+callback returns.  If you open a stream inside that callback, its creation
+callback still sees the initial ``wtap_sess_ctx`` value, usually ``NULL``.
+The getter remains usable during ``wti_on_session_close()``.
+
 Session rejected
 ----------------
 
