@@ -3672,7 +3672,10 @@ send_ctl_move_ack (struct lsquic_send_ctl *ctl, struct lsquic_packet_out *dst,
     const struct frame_rec *frec;
     assert(dst->po_data_sz == 0);
 
-    /* A buffered ACK can be followed by a TIMESTAMP frame. */
+    /* This checks that we only ever expect to move an ACK frame and its
+     * optional TIMESTAMP from one buffered packet to another.  Each has
+     * its own frame record.
+     */
     assert(!(IQUIC_FRAME_REGEN_MASK & src->po_frame_types
                                 & ~(QUIC_FTBIT_ACK | QUIC_FTBIT_TIMESTAMP)));
 

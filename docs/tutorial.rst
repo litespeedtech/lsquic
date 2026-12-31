@@ -851,10 +851,6 @@ v1 when enabled unless it has a session ticket for another enabled version.
 Pass ``LSQVER_RESVED`` to trigger version negotiation and then select
 from the versions enabled in the engine settings.
 
-Removing gQUIC changed the numeric values of the version enumeration and
-the corresponding mask bits.  Rebuild applications and bindings and
-regenerate any stored version masks.  lsquic does not translate old values.
-
 To enable only v1 and v2, set :member:`lsquic_engine_settings.es_versions`.
 
 ::

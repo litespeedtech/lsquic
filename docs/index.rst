@@ -18,10 +18,6 @@ since 2017.
 
 QUIC versions v1, v2, and Internet-Draft version 29 are enabled by default.
 
-Removing gQUIC changed the numeric values of the version enumeration and
-the corresponding mask bits.  Rebuild applications and bindings and
-regenerate any stored version masks.  lsquic does not translate old values.
-
 LSQUIC is licensed under the `MIT License`_; see LICENSE in the source
 distribution for details.
 

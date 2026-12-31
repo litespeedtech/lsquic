@@ -232,7 +232,7 @@ lsquic_mm_get_packet_in (struct lsquic_mm *mm)
 #if LSQUIC_USE_POOLS
 /* Based on commonly used MTUs, ordered from small to large: */
 enum {
-    /* Keep the existing packet buffer size classes. */
+    /* TODO: Revisit the packet buffer size classes for IETF QUIC. */
     PACKET_OUT_PAYLOAD_0 = 1266,
     PACKET_OUT_PAYLOAD_1 = 1336,
     PACKET_OUT_PAYLOAD_2 = 1356,

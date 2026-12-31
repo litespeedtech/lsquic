@@ -1123,13 +1123,11 @@ create_uni_stream_out (struct ietf_full_conn *conn, int priority,
 {
     struct lsquic_stream *stream;
     lsquic_stream_id_t stream_id;
-    enum stream_ctor_flags flags = 0;
 
-    if (priority < 0)
-        flags |= SCF_CRITICAL;
     stream_id = generate_stream_id(conn, SD_UNI);
     stream = lsquic_stream_new(stream_id, &conn->ifc_pub, stream_if,
-                        stream_if_ctx, 0, conn->ifc_max_stream_data_uni, flags);
+                stream_if_ctx, 0, conn->ifc_max_stream_data_uni,
+                priority < 0 ? SCF_CRITICAL : 0);
     if (!stream)
         return -1;
     if (!lsquic_hash_insert(conn->ifc_pub.all_streams, &stream->id,
@@ -1311,20 +1309,12 @@ static int
 ietf_full_conn_init (struct ietf_full_conn *conn,
            struct lsquic_engine_public *enpub, unsigned flags, int ecn)
 {
-    const struct ver_neg *ver_neg;
-    enum send_ctl_flags send_flags = 0;
     unsigned i;
 
     if (flags & IFC_SERVER)
-    {
         conn->ifc_conn.cn_if = ietf_full_conn_iface_ptr;
-        ver_neg = &server_ver_neg;
-    }
     else
-    {
         conn->ifc_conn.cn_if = ietf_full_conn_prehsk_iface_ptr;
-        ver_neg = &conn->ifc_u.cli.ifcli_ver_neg;
-    }
     if (enpub->enp_settings.es_scid_len)
         assert(CN_SCID(&conn->ifc_conn)->len);
     conn->ifc_enpub = enpub;
@@ -1368,10 +1358,9 @@ ietf_full_conn_init (struct ietf_full_conn *conn,
     lsquic_rechist_init(&conn->ifc_rechist[PNS_INIT], 10);
     lsquic_rechist_init(&conn->ifc_rechist[PNS_HSK], 10);
     lsquic_rechist_init(&conn->ifc_rechist[PNS_APP], 1000);
-    if (ecn)
-        send_flags |= SC_ECN;
     lsquic_send_ctl_init(&conn->ifc_send_ctl, &conn->ifc_alset, enpub,
-                                        ver_neg, &conn->ifc_pub, send_flags);
+        flags & IFC_SERVER ? &server_ver_neg : &conn->ifc_u.cli.ifcli_ver_neg,
+        &conn->ifc_pub, ecn ? SC_ECN : 0);
     lsquic_cfcw_init(&conn->ifc_pub.cfcw, &conn->ifc_pub,
                                         conn->ifc_settings->es_init_max_data);
     conn->ifc_pub.all_streams = lsquic_hash_create();
@@ -1406,29 +1395,6 @@ ietf_full_conn_init (struct ietf_full_conn *conn,
 }
 
 
-static enc_session_t *
-create_client_session (struct ietf_full_conn *conn, const char *hostname,
-                    const unsigned char *sess_resume, size_t sess_resume_sz,
-                    void *peer_ctx)
-{
-    return conn->ifc_conn.cn_esf->esfi_create_client(hostname,
-                conn->ifc_enpub, &conn->ifc_conn, CUR_DCID(conn),
-                &conn->ifc_u.cli.ifcli_ver_neg,
-                (void **) conn->ifc_u.cli.crypto_streams, &crypto_stream_if,
-                sess_resume, sess_resume_sz, &conn->ifc_alset,
-                conn->ifc_max_streams_in[SD_UNI], peer_ctx);
-}
-
-
-static struct lsquic_stream *
-new_initial_stream (struct ietf_full_conn *conn)
-{
-    return lsquic_stream_new_crypto(ENC_LEV_INIT, &conn->ifc_pub,
-                            &lsquic_cry_sm_if, conn->ifc_conn.cn_enc_session,
-                            SCF_DI_AUTOSWITCH|SCF_CALL_ON_NEW|SCF_CRITICAL);
-}
-
-
 struct lsquic_conn *
 lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
            unsigned versions, unsigned flags,
@@ -1437,6 +1403,7 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
            const unsigned char *token, size_t token_sz, void* peer_ctx)
 {
     const struct transport_params *params;
+    const struct enc_session_funcs_iquic *esfi;
     struct ietf_full_conn *conn;
     enum lsquic_version ver;
     lsquic_time_t now;
@@ -1460,6 +1427,7 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
     /* An explicit reserved version selects the first flight only. */
     if (ver == LSQVER_RESVED)
         versions |= enpub->enp_settings.es_versions;
+    esfi = &lsquic_enc_session_iquic_ietf_v1;
 
     if (0 != ietf_full_conn_init(conn, enpub, flags,
                                                 enpub->enp_settings.es_ecn))
@@ -1503,14 +1471,22 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
         lsquic_alarmset_set(&conn->ifc_alset, AL_IDLE, now + conn->ifc_idle_to);
     conn->ifc_conn.cn_pf = select_pf_by_ver(ver);
     conn->ifc_conn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
-    conn->ifc_conn.cn_esf = &lsquic_enc_session_iquic_ietf_v1;
+    conn->ifc_conn.cn_esf = esfi;
     lsquic_generate_cid(CUR_DCID(conn), 0);
-    conn->ifc_conn.cn_enc_session = create_client_session(conn, hostname,
-                                    sess_resume, sess_resume_sz, peer_ctx);
+    conn->ifc_conn.cn_enc_session =
+            conn->ifc_conn.cn_esf->esfi_create_client(hostname,
+                conn->ifc_enpub, &conn->ifc_conn, CUR_DCID(conn),
+                &conn->ifc_u.cli.ifcli_ver_neg,
+                (void **) conn->ifc_u.cli.crypto_streams, &crypto_stream_if,
+                sess_resume, sess_resume_sz, &conn->ifc_alset,
+                conn->ifc_max_streams_in[SD_UNI], peer_ctx);
     if (!conn->ifc_conn.cn_enc_session)
         goto err2;
 
-    conn->ifc_u.cli.crypto_streams[ENC_LEV_INIT] = new_initial_stream(conn);
+    conn->ifc_u.cli.crypto_streams[ENC_LEV_INIT] = lsquic_stream_new_crypto(
+                ENC_LEV_INIT, &conn->ifc_pub, &lsquic_cry_sm_if,
+        conn->ifc_conn.cn_enc_session,
+        SCF_DI_AUTOSWITCH|SCF_CALL_ON_NEW|SCF_CRITICAL);
     if (!conn->ifc_u.cli.crypto_streams[ENC_LEV_INIT])
         goto err3;
     if (!lsquic_stream_get_ctx(conn->ifc_u.cli.crypto_streams[ENC_LEV_INIT]))
@@ -7778,8 +7754,12 @@ restart_client_handshake (struct ietf_full_conn *conn)
     enc_session_t *session;
 
     hostname = lconn->cn_esf_c->esf_get_sni(lconn->cn_enc_session);
-    session = create_client_session(conn, hostname, NULL, 0,
-                                                CUR_NPATH(conn)->np_peer_ctx);
+    session = lconn->cn_esf->esfi_create_client(hostname,
+                conn->ifc_enpub, lconn, CUR_DCID(conn),
+                &conn->ifc_u.cli.ifcli_ver_neg,
+                (void **) conn->ifc_u.cli.crypto_streams, &crypto_stream_if,
+                NULL, 0, &conn->ifc_alset, conn->ifc_max_streams_in[SD_UNI],
+                CUR_NPATH(conn)->np_peer_ctx);
     if (!session)
         return -1;
 
@@ -7787,7 +7767,9 @@ restart_client_handshake (struct ietf_full_conn *conn)
     lsquic_stream_destroy(*initial);
     lconn->cn_esf->esfi_destroy(lconn->cn_enc_session);
     lconn->cn_enc_session = session;
-    *initial = new_initial_stream(conn);
+    *initial = lsquic_stream_new_crypto(ENC_LEV_INIT, &conn->ifc_pub,
+                            &lsquic_cry_sm_if, session,
+                            SCF_DI_AUTOSWITCH|SCF_CALL_ON_NEW|SCF_CRITICAL);
     if (*initial && lsquic_stream_get_ctx(*initial))
         return 0;
     else

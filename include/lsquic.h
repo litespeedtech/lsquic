@@ -84,8 +84,8 @@ enum lsquic_version
 /**
  * lsquic supports IETF QUIC draft-29, v1 and v2.  The reserved version
  * triggers version negotiation and is disabled by default.
- * Version numbers and mask bits changed when gQUIC was removed.  Rebuild
- * applications and bindings and regenerate any stored masks.
+ * Version numbers and mask bits can vary between releases.  When upgrading,
+ * rebuild applications and bindings and regenerate stored version masks.
  * @see lsquic_version
  */
 #define LSQUIC_SUPPORTED_VERSIONS ((1 << N_LSQVER) - 1)
@@ -313,17 +313,17 @@ typedef struct ssl_ctx_st * (*lsquic_lookup_cert_f)(
 /** Server push is not supported */
 #define LSQUIC_DF_SUPPORT_PUSH         0
 #define LSQUIC_DF_SUPPORT_TCID0    1
-/** By default, lsquic ignores stateless reset packets. */
+/** By default, LSQUIC ignores stateless reset packets. */
 #define LSQUIC_DF_HONOR_PRST       0
 
 /**
- * By default, lsquic will not send stateless reset packets in response to
+ * By default, LSQUIC will not send stateless reset packets in response to
  * packets that specify unknown connections.
  */
 #define LSQUIC_DF_SEND_PRST        0
 
 /**
- * By default, lsquic will send Version Negotiation packets in response to
+ * By default, LSQUIC will send Version Negotiation packets in response to
  * packets that specify unknown versions.
  */
 #define LSQUIC_DF_SEND_VERNEG      1

@@ -412,14 +412,15 @@ lsquic_engine_init_settings (struct lsquic_engine_settings *settings,
 }
 
 
+#define MAX_MINI_CONN_LIFESPAN_IN_USEC ((1u << 24) - 1)
+
+
 /* Note: if returning an error, err_buf must be valid if non-NULL */
 int
 lsquic_engine_check_settings (const struct lsquic_engine_settings *settings,
                               unsigned flags,
                               char *err_buf, size_t err_buf_sz)
 {
-    enum { MAX_MINI_CONN_LIFESPAN_IN_USEC = (1 << 24) - 1 };
-
     if (0 == (settings->es_versions & LSQUIC_SUPPORTED_VERSIONS))
     {
         if (err_buf)
@@ -581,8 +582,11 @@ static const struct lsquic_packout_mem_if stock_pmi =
 static int
 hash_conns_by_addr (const struct lsquic_engine *engine)
 {
-    return !(engine->flags & ENG_SERVER)
-                                && engine->pub.enp_settings.es_scid_len == 0;
+    if (engine->flags & ENG_SERVER)
+        return 0;
+    if (engine->pub.enp_settings.es_scid_len == 0)
+        return 1;
+    return 0;
 }
 
 
@@ -1487,39 +1491,62 @@ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
         break;
     }
 
-    lsquic_cid_t odcid = { .len = 0 };
-    const lsquic_cid_t *original = NULL;
-    if (engine->pub.enp_settings.es_support_srej
-                            && HETY_INITIAL == packet_in->pi_header_type)
     {
-        int need_retry;
-
-        if (packet_in->pi_token_size)
+        lsquic_cid_t odcid;
+        if (engine->pub.enp_settings.es_support_srej
+                                && HETY_INITIAL == packet_in->pi_header_type)
         {
-            need_retry = lsquic_tg_validate_token(engine->pub.enp_tokgen,
-                                                packet_in, sa_peer, &odcid);
-            if (need_retry
-                    && TOKEN_RETRY == packet_in->pi_data[packet_in->pi_token])
+            /* XXX Need to handle condition when packets are reordered? */
+            const int has_token
+                = packet_in->pi_token && packet_in->pi_token_size;
+            const int need_retry =
+                !!(engine->flags & ENG_FORCE_RETRY);
+            switch ((need_retry << 1) | has_token)
             {
-                /* A server cannot send a second Retry for this attempt. */
-                LSQ_DEBUGC("CID %"CID_FMT" has invalid Retry token",
-                                                CID_BITS(&packet_in->pi_dcid));
-                return NULL;
+            case (0 << 1) | 0:
+                odcid.len = 0;
+                goto create_ietf_mini_conn;
+            case (1 << 1) | 1:
+            case (0 << 1) | 1:
+                odcid.len = 0;
+                if (0 == lsquic_tg_validate_token(engine->pub.enp_tokgen,
+                                                packet_in, sa_peer, &odcid))
+                    goto create_ietf_mini_conn;
+        /* From [draft-ietf-quic-transport-30] Section 8.1.2:
+         " In response to processing an Initial containing a token that was
+         " provided in a Retry packet, a server cannot send another Retry
+         " packet; it can only refuse the connection or permit it to proceed.
+         */
+                if (TOKEN_RETRY == packet_in->pi_data[packet_in->pi_token])
+                {
+                    LSQ_DEBUGC("CID %"CID_FMT" has invalid Retry token",
+                                            CID_BITS(&packet_in->pi_dcid));
+                    return NULL;
+                }
+                /* According to the spec, we SHOULD send CONNECTION_CLOSE
+                 * when receiving an invalid Retry token.  We don't do it
+                 * because it's a lot of code change for an event that is
+                 * not likely to happen: a major browser copying the token
+                 * incorrectly.
+                 */
+                break;
+            default:
+                assert(0);
+                /* fall-through */
+            case (1 << 1) | 0:
+                break;
             }
-            if (odcid.len)
-                original = &odcid;
-        }
-        else
-            need_retry = engine->flags & ENG_FORCE_RETRY;
-        if (need_retry)
-        {
             schedule_req_packet(engine, PACKET_REQ_RETRY, packet_in, sa_local,
                                                             sa_peer, peer_ctx);
             return NULL;
         }
+        else
+            odcid.len = 0;
+  create_ietf_mini_conn:
+        conn = lsquic_mini_conn_ietf_new(&engine->pub, packet_in, version,
+                    sa_peer->sa_family == AF_INET, odcid.len ? &odcid : NULL,
+                    packet_in_size);
     }
-    conn = lsquic_mini_conn_ietf_new(&engine->pub, packet_in, version,
-            sa_peer->sa_family == AF_INET, original, packet_in_size);
     if (!conn)
         return NULL;
     ++engine->mini_conns_count;

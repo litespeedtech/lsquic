@@ -10,8 +10,8 @@ It has been tested on i386, x86_64, and ARM (Raspberry Pi and Android).
 Dependencies
 ------------
 
-Building lsquic requires CMake, Perl, zlib_, a QUIC-capable TLS library
-such as BoringSSL_, and the `ls-qpack`_ Git submodule.  Initialize it with
+Building lsquic requires CMake, Perl, zlib_, BoringSSL_, and the
+`ls-qpack`_ Git submodule.  Initialize the submodule with
 ``git submodule update --init`` from the repository root.
 
 The accompanying demo command-line tools use libevent_.

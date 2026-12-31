@@ -17,10 +17,6 @@ and OpenLiteSpeed.
 
 QUIC versions v1, v2, and Internet-Draft version 29 are enabled by default.
 
-Removing gQUIC changed the numeric values of the version enumeration and
-the corresponding mask bits.  Rebuild applications and bindings and
-regenerate any stored version masks.  lsquic does not translate old values.
-
 Standard Compliance
 -------------------
 
@@ -56,9 +52,8 @@ some compilation and run-time options.
 Requirements
 ------------
 
-Building lsquic requires CMake, Perl, zlib, a QUIC-capable TLS library
-such as BoringSSL, and the ls-qpack Git submodule.  The example programs
-use libevent for the event loop.
+To build LSQUIC, you need CMake, Perl, zlib, BoringSSL, and the ls-qpack
+Git submodule.  The example programs use libevent for the event loop.
 
 Building BoringSSL
 ------------------

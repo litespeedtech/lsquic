@@ -28,11 +28,9 @@ has the form MAJOR.MINOR.PATCH, where
 QUIC Versions
 -------------
 
-lsquic supports QUIC draft-29, v1 and v2.  Draft-29 now has value zero.
-
-Removing gQUIC changed the numeric values of the version enumeration and
-the corresponding mask bits.  Rebuild applications and bindings and
-regenerate any stored version masks.  lsquic does not translate old values.
+lsquic supports QUIC draft-29, v1 and v2.  Draft-29 has value zero.
+Version numbers and mask bits can vary between releases.  When upgrading,
+rebuild applications and bindings and regenerate stored version masks.
 
 .. enum:: lsquic_version
 
@@ -1018,11 +1016,11 @@ out of date.  Please check your :file:`lsquic.h` for actual values.*
 
 .. macro:: LSQUIC_DF_HONOR_PRST
 
-    By default, lsquic ignores stateless reset packets.
+    By default, LSQUIC ignores stateless reset packets.
 
 .. macro:: LSQUIC_DF_SEND_PRST
 
-    By default, lsquic will not send stateless reset packets in response to
+    By default, LSQUIC will not send stateless reset packets in response to
     packets that specify unknown connections.
 
 .. macro:: LSQUIC_DF_PROGRESS_CHECK

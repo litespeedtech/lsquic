@@ -3022,7 +3022,7 @@ The alarm set, ``struct lsquic_alarmset``, is an array of callbacks and
 expiry times.  To speed up operations, setting and unsetting alarms is
 done via macros.
 
-The functions to ring [4]_ the alarms and to calculate the next alarm
+The functions to ring [2]_ the alarms and to calculate the next alarm
 time use a loop.  It would be possible to maintain a different data
 structure, such as a min-heap, to keep the alarm, and that would obviate
 the need to loop in ``lsquic_alarmset_mintime()``.  It is not worth it:
@@ -3552,6 +3552,6 @@ QLOG
    one byte at a time. It could be made to do that, but the effort is
    not worth it.
 
-.. [4]
+.. [2]
    This term was picked consciously: alarms *ring*, while timers do
    other things, such as "fire" and so on.
