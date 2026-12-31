@@ -1900,7 +1900,7 @@ lsquic_engine_connect (lsquic_engine_t *engine, enum lsquic_version version,
     {
         enum lsquic_version resumed = lsquic_sess_resume_version(sess_resume,
                                                             sess_resume_len);
-        if (resumed < LSQVER_RESVED)
+        if ((unsigned) resumed < LSQVER_RESVED)
             version = resumed;
         else
         {
