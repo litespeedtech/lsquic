@@ -379,10 +379,9 @@ lsquic_pofi_next (struct packet_out_frec_iter *pofi);
 
 lsquic_packet_out_t *
 lsquic_packet_out_new (struct lsquic_mm *, struct malo *, int use_cid,
-                       const struct lsquic_conn *, enum packno_bits,
-                       const lsquic_ver_tag_t *,
-                       const struct network_path *, enum header_type,
-                       size_t token_sz);
+                        const struct lsquic_conn *, enum packno_bits,
+                        const lsquic_ver_tag_t *, const struct network_path *,
+                        enum header_type, size_t token_sz);
 
 void
 lsquic_packet_out_destroy (lsquic_packet_out_t *,

@@ -26,8 +26,7 @@
 
 
 void
-lsquic_rechist_init (struct lsquic_rechist *rechist,
-                                                        unsigned max_ranges)
+lsquic_rechist_init (struct lsquic_rechist *rechist, unsigned max_ranges)
 {
     memset(rechist, 0, sizeof(*rechist));
     /* '1' is an odd case that would add an extra conditional in

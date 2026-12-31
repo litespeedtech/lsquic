@@ -221,10 +221,9 @@ lsquic_packet_out_add_stream (struct lsquic_packet_out *packet_out,
 
 lsquic_packet_out_t *
 lsquic_packet_out_new (struct lsquic_mm *mm, struct malo *malo, int use_cid,
-                const struct lsquic_conn *lconn, enum packno_bits bits,
-                const lsquic_ver_tag_t *ver_tag,
-                const struct network_path *path, enum header_type header_type,
-                size_t token_sz)
+            const struct lsquic_conn *lconn, enum packno_bits bits,
+            const lsquic_ver_tag_t *ver_tag, const struct network_path *path,
+            enum header_type header_type, size_t token_sz)
 {
     lsquic_packet_out_t *packet_out;
     enum packet_out_flags flags;

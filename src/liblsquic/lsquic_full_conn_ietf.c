@@ -12017,8 +12017,7 @@ test_queued_fin_reset (struct ietf_full_conn *conn)
     TAILQ_INIT(&pub->read_streams);
     TAILQ_INIT(&pub->service_streams);
     lsquic_conn_cap_init(&pub->conn_cap, 0x4000);
-    stream = lsquic_stream_new(4, pub, &stream_if, NULL, 0x4000, 0x4000,
-                                                                    0);
+    stream = lsquic_stream_new(4, pub, &stream_if, NULL, 0x4000, 0x4000, 0);
     assert(stream);
     assert(8 == lsquic_stream_write(stream, "response", 8));
     assert(0 == lsquic_stream_shutdown(stream, 1));
