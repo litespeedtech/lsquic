@@ -6,13 +6,13 @@ API Reference
 Preliminaries
 -------------
 
-All declarations are in :file:`lsquic.h`, so it is enough to
+Include :file:`lsquic.h` for the core API.  For WebTransport, include
+:file:`lsquic_wt.h` after it.
 
 ::
 
     #include <lsquic.h>
-
-in each source file.
+    #include <lsquic_wt.h>
 
 
 Library Version
@@ -1716,6 +1716,31 @@ correspond to requests.  In client mode, a new stream is created by
 
     If connection is going away, :func:`on_new_stream()` is called with the
     stream parameter set to NULL.
+
+Stream Context
+--------------
+
+.. function:: lsquic_stream_ctx_t *lsquic_stream_get_ctx (const lsquic_stream_t *s)
+
+    Return the current application context for the stream.  On a WebTransport
+    data stream the initial value comes from ``wti_on_uni_stream()`` or
+    ``wti_on_bidi_stream()``.  The application may return ``NULL``.
+
+.. function:: void lsquic_stream_set_ctx (lsquic_stream_t *stream, lsquic_stream_ctx_t *ctx)
+
+    Set the context passed to subsequent stream callbacks.  Pass ``NULL``
+    to clear it.  The application owns the old and new contexts.  Changing
+    the pointer preserves the stream's WebTransport session and state.
+
+.. function:: lsquic_wt_session_ctx_t *lsquic_wt_session_get_ctx (const lsquic_wt_session_t *sess)
+
+    Return the application's WebTransport session context.  The initial
+    value is ``wtap_sess_ctx``.  When ``wti_on_session_open()`` returns,
+    LSQUIC stores its return value as the session context.  The pointer
+    remains available during ``wti_on_session_close()``.
+
+    Return ``NULL`` if ``sess`` is ``NULL`` or the session has no context.
+    Each stream retains its own independent application context.
 
 Stream Events
 -------------

@@ -1326,7 +1326,7 @@ stream_reset_in_ietf (struct lsquic_stream *stream, uint64_t final_size,
     if (stream->stream_flags & STREAM_RESET_AT_RECVD)
     {
         if (stream->sm_reset_at_final != final_size
-                                || stream->sm_reset_at_error != error_code)
+                                || stream->sm_rst_in_code != error_code)
         {
             lconn = stream->conn_pub->lconn;
             lconn->cn_if->ci_abort_error(lconn, 0,
@@ -1337,7 +1337,7 @@ stream_reset_in_ietf (struct lsquic_stream *stream, uint64_t final_size,
                 "%"PRIu64" (final: %"PRIu64" vs %"PRIu64"; error: "
                 "%"PRIu64" vs %"PRIu64")", frame_name, stream->id,
                 stream->sm_reset_at_final, final_size,
-                stream->sm_reset_at_error, error_code);
+                stream->sm_rst_in_code, error_code);
             return -1;
         }
 
@@ -1375,7 +1375,7 @@ stream_reset_in_ietf (struct lsquic_stream *stream, uint64_t final_size,
     stream->stream_flags |= STREAM_RESET_AT_RECVD;
     stream->sm_reset_at = reliable_size;
     stream->sm_reset_at_final = final_size;
-    stream->sm_reset_at_error = error_code;
+    stream->sm_rst_in_code = error_code;
     if (stream->sm_qflags & SMQF_WAIT_FIN_OFF)
     {
         stream->sm_qflags &= ~SMQF_WAIT_FIN_OFF;

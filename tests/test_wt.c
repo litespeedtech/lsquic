@@ -9,12 +9,28 @@
 #include "lsquic.h"
 #include "lsquic_wt.h"
 #include "lsquic_int_types.h"
+#include "lsquic_packet_common.h"
+#include "lsquic_packet_in.h"
+#include "lsquic_malo.h"
+#include "lsquic_conn_flow.h"
+#include "lsquic_rtt.h"
 #include "lsquic_hash.h"
 #include "lsquic_hq.h"
 #include "lsquic_varint.h"
 #include "lsquic_sfcw.h"
 #include "lsquic_conn.h"
 #include "lsquic_stream.h"
+#include "lsquic_conn_public.h"
+#include "lsquic_mm.h"
+#include "lsquic_engine_public.h"
+#include "lsquic_cubic.h"
+#include "lsquic_pacer.h"
+#include "lsquic_senhist.h"
+#include "lsquic_bw_sampler.h"
+#include "lsquic_minmax.h"
+#include "lsquic_bbr.h"
+#include "lsquic_adaptive_cc.h"
+#include "lsquic_send_ctl.h"
 
 #define WT_APP_ERROR_MAX         0xFFFFFFFFULL
 #define WT_APP_ERROR_MIN_H3      0x52E4A40FA8DBULL
@@ -30,6 +46,8 @@
 #define WT_TEST_HTTP_DG_WRITE_CB_CLOSE      (1u << 4)
 #define WT_TEST_HTTP_DG_WRITE_CONSUME_FAIL  (1u << 5)
 #define WT_TEST_HTTP_DG_WRITE_DATAGRAM_MODE (1u << 6)
+
+const struct lsquic_stream_if *lsquic_wt_uni_stream_if (void);
 
 int lsquic_wt_test_app_error_to_h3_error (uint64_t wt_error_code,
                                           uint64_t *h3_error_code);
@@ -302,7 +320,6 @@ static void
 test_stream_helpers (void)
 {
     struct lsquic_stream stream;
-    struct lsquic_wt_session *sess;
 
     memset(&stream, 0, sizeof(stream));
 
@@ -322,24 +339,11 @@ test_stream_helpers (void)
     assert(lsquic_wt_stream_dir(&stream) == LSQWT_UNI);
     assert(lsquic_wt_stream_initiator(&stream) == LSQWT_SERVER);
 
-    sess = (struct lsquic_wt_session *) (uintptr_t) 0x1234;
-    stream.sm_attachment = sess;
-    assert(lsquic_wt_session_from_stream(&stream) == sess);
+    assert(lsquic_wt_session_from_stream(&stream) == NULL);
     assert(lsquic_wt_session_from_stream(NULL) == NULL);
 
     assert(lsquic_wt_stream_dir(NULL) == LSQWT_BIDI);
     assert(lsquic_wt_stream_initiator(NULL) == LSQWT_CLIENT);
-}
-
-static void
-test_invalid_public_api (void)
-{
-    struct lsquic_stream stream;
-
-    memset(&stream, 0, sizeof(stream));
-
-    assert(lsquic_wt_stream_get_ctx(NULL) == NULL);
-    assert(lsquic_wt_stream_get_ctx(&stream) == NULL);
 }
 
 
@@ -883,6 +887,444 @@ test_stream_switch_failure_restores_state (void)
 }
 
 
+/* Deliberately too small to hold any private WebTransport state. */
+struct lsquic_stream_ctx
+{
+    unsigned char               sc_tag;
+};
+
+
+enum wt_stream_case
+{
+    WT_BIDI,
+    WT_UNI_IMMEDIATE,
+    WT_UNI_BUFFERED,
+    WT_UNI_CLOSE_UNBOUND,
+    WT_UNI_SHUTDOWN,
+    WT_UNI_CLOSE,
+    WT_UNI_EXPLICIT_CODE,
+    WT_UNI_RESET_AT,
+    N_WT_STREAM_CASES,
+};
+
+
+struct lsquic_wt_session_ctx
+{
+    struct lsquic_stream       *wsc_data;
+    struct lsquic_stream_ctx   *wsc_expected;
+    enum wt_stream_case         wsc_case;
+    unsigned                    wsc_calls;
+    unsigned                    wsc_session_closes;
+};
+
+
+static void
+user_stream_progress (struct lsquic_conn *UNUSED_conn)
+{
+}
+
+
+static struct lsquic_stream_ctx *
+http_on_new_stream (void *ctx, struct lsquic_stream *UNUSED_stream)
+{
+    return ctx;
+}
+
+
+static void
+http_on_close (struct lsquic_stream *stream, struct lsquic_stream_ctx *ctx)
+{
+    assert(ctx == lsquic_stream_get_ctx(stream));
+}
+
+
+static void
+check_wt_hooks_ignored (struct lsquic_stream *stream)
+{
+    uint64_t code = UINT64_MAX;
+
+    assert(-1 == stream->conn_pub->cp_get_ss_code(stream, &code));
+    assert(code == UINT64_MAX);
+    stream->conn_pub->cp_on_stream_committed(stream);
+}
+
+
+static struct lsquic_stream_ctx *
+wt_on_bidi_stream (struct lsquic_wt_session *sess, struct lsquic_stream *stream)
+{
+    struct lsquic_wt_session_ctx *ctx = lsquic_wt_session_get_ctx(sess);
+
+    assert(lsquic_wt_session_from_stream(stream) == sess);
+    assert(lsquic_stream_get_ctx(stream) == NULL);
+    /* Session membership precedes delivery of data callbacks. */
+    check_wt_hooks_ignored(stream);
+    ctx->wsc_data = stream;
+    return ctx->wsc_expected;
+}
+
+
+static void
+wt_on_stream_event (struct lsquic_stream *stream, struct lsquic_stream_ctx *ctx)
+{
+    struct lsquic_wt_session_ctx *sctx;
+
+    sctx = lsquic_wt_session_get_ctx(lsquic_wt_session_from_stream(stream));
+    assert(sctx && sctx->wsc_data == stream);
+    assert(ctx == sctx->wsc_expected);
+    assert(ctx == lsquic_stream_get_ctx(stream));
+    ++sctx->wsc_calls;
+}
+
+
+static struct lsquic_stream_ctx *
+wt_on_uni_stream (struct lsquic_wt_session *sess, struct lsquic_stream *stream)
+{
+    struct lsquic_wt_session_ctx *ctx = lsquic_wt_session_get_ctx(sess);
+    unsigned char byte;
+
+    assert(!ctx->wsc_data);
+    assert(lsquic_wt_session_from_stream(stream) == sess);
+    assert(!lsquic_stream_get_ctx(stream));
+    ctx->wsc_data = stream;
+    switch (ctx->wsc_case)
+    {
+    case WT_UNI_SHUTDOWN:
+        assert(0 == lsquic_stream_shutdown(stream, 0));
+        break;
+    case WT_UNI_CLOSE:
+        assert(0 == lsquic_stream_close(stream));
+        break;
+    case WT_UNI_EXPLICIT_CODE:
+        assert(0 == lsquic_wt_stream_stop_sending(stream, 7));
+        break;
+    case WT_UNI_RESET_AT:
+        assert(1 == lsquic_stream_read(stream, &byte, 1));
+        assert(byte == 'x');
+        break;
+    default:
+        break;
+    }
+    assert(ctx->wsc_calls == 0);
+    return ctx->wsc_expected;
+}
+
+
+static void
+wt_on_stream_reset (struct lsquic_stream *stream, struct lsquic_stream_ctx *ctx,
+                                 const struct lsquic_wt_stream_error *error)
+{
+    wt_on_stream_event(stream, ctx);
+    assert(error->kind == LSQWT_STREAM_ERROR_APPLICATION);
+    assert(error->wire_code == WT_APP_ERROR_MIN_H3 + 9);
+    assert(error->application_code == 9);
+    lsquic_stream_set_ctx(stream, NULL);
+}
+
+
+static void
+wt_on_session_close (struct lsquic_wt_session *sess,
+    struct lsquic_wt_session_ctx *ctx, uint32_t UNUSED_code,
+    const char *UNUSED_reason, size_t UNUSED_reason_len)
+{
+    assert(ctx == lsquic_wt_session_get_ctx(sess));
+    ++ctx->wsc_session_closes;
+}
+
+
+static uint32_t
+wt_on_ss_code (struct lsquic_stream *stream, struct lsquic_stream_ctx *ctx)
+{
+    wt_on_stream_event(stream, ctx);
+    return 0;
+}
+
+
+static void
+check_wt_data_callbacks (struct lsquic_stream *stream,
+                         struct lsquic_wt_session *sess)
+{
+    struct lsquic_wt_session_ctx *ctx = lsquic_wt_session_get_ctx(sess);
+    uint64_t code = UINT64_MAX;
+
+    assert(lsquic_wt_session_from_stream(stream) == sess);
+    assert(lsquic_stream_get_ctx(stream) == ctx->wsc_expected);
+    ctx->wsc_calls = 0;
+    stream->stream_if->on_read(stream, stream->st_ctx);
+    assert(ctx->wsc_calls == 1);
+    stream->stream_if->on_write(stream, stream->st_ctx);
+    assert(ctx->wsc_calls == 2);
+    assert(0 == stream->conn_pub->cp_get_ss_code(stream, &code));
+    assert(code == WT_APP_ERROR_MIN_H3);
+    assert(ctx->wsc_calls == 3);
+    stream->conn_pub->cp_on_stream_committed(stream);
+    assert(ctx->wsc_calls == 4);
+    assert(lsquic_wt_session_from_stream(stream) == sess);
+}
+
+
+static struct lsquic_stream *
+new_incoming_uni (struct lsquic_conn_public *pub)
+{
+    static unsigned char bytes[] = { 4, 'x' };  /* Session ID and payload. */
+    struct lsquic_packet_in *packet;
+    struct stream_frame *frame;
+    struct lsquic_stream *stream;
+    lsquic_stream_id_t id;
+
+    id = pub->lconn->cn_flags & LSCONN_SERVER ? 2 : 3;
+    stream = lsquic_stream_new(id, pub, lsquic_wt_uni_stream_if(), NULL,
+                                0, 0, SCF_IETF | SCF_CALL_ON_NEW);
+    assert(stream && lsquic_stream_get_attachment(stream));
+    assert(lsquic_hash_insert(pub->all_streams, &stream->id,
+                            sizeof(stream->id), stream, &stream->sm_hash_el));
+    packet = lsquic_mm_get_packet_in(pub->mm);
+    assert(packet);
+    packet->pi_data = bytes;
+    packet->pi_data_sz = sizeof(bytes);
+    packet->pi_refcnt = 1;
+    frame = lsquic_malo_get(pub->mm->malo.stream_frame);
+    assert(frame);
+    memset(frame, 0, sizeof(*frame));
+    frame->packet_in = packet;
+    frame->data_frame.df_data = bytes;
+    frame->data_frame.df_size = sizeof(bytes);
+    assert(0 == lsquic_stream_frame_in(stream, frame));
+    return stream;
+}
+
+
+static void
+check_wt_uni_callbacks (struct lsquic_stream *stream,
+                struct lsquic_wt_session_ctx *ctx,
+                struct lsquic_stream_ctx *replacement)
+{
+    switch (ctx->wsc_case)
+    {
+    case WT_UNI_IMMEDIATE:
+    case WT_UNI_BUFFERED:
+        assert(lsquic_stream_get_ctx(stream) == ctx->wsc_expected);
+        stream->stream_if->on_read(stream, stream->st_ctx);
+        assert(ctx->wsc_calls == 1);
+        ctx->wsc_expected = replacement;
+        lsquic_stream_set_ctx(stream, replacement);
+        stream->stream_if->on_read(stream, stream->st_ctx);
+        assert(ctx->wsc_calls == 2);
+        break;
+    case WT_UNI_SHUTDOWN:
+    case WT_UNI_CLOSE:
+        assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
+        assert(ctx->wsc_calls == 1);
+        assert(stream->sm_ss_code == WT_APP_ERROR_MIN_H3);
+        break;
+    case WT_UNI_EXPLICIT_CODE:
+        assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
+        assert(ctx->wsc_calls == 0);
+        assert(stream->sm_ss_code == WT_APP_ERROR_MIN_H3 + 7);
+        break;
+    case WT_UNI_RESET_AT:
+        assert(ctx->wsc_calls == 1);
+        assert(!lsquic_stream_get_ctx(stream));  /* Cleared by on_reset. */
+        ctx->wsc_expected = NULL;
+        assert(0 == lsquic_stream_reset_stream_at_in(stream, 3, 2,
+                                                WT_APP_ERROR_MIN_H3 + 9));
+        assert(ctx->wsc_calls == 1);
+        break;
+    default:
+        assert(0);
+    }
+}
+
+
+static void
+test_wt_uni_contexts (struct lsquic_stream *control,
+                      const struct lsquic_wt_accept_params *params)
+{
+    struct lsquic_conn_public *pub = control->conn_pub;
+    struct lsquic_wt_session_ctx *ctx = params->wtap_sess_ctx;
+    struct lsquic_stream_ctx replacement = { 4 };
+    struct lsquic_wt_session *sess;
+    struct lsquic_stream *stream;
+    void *attachment;
+    unsigned calls;
+
+    stream = new_incoming_uni(pub);
+    attachment = lsquic_stream_get_attachment(stream);
+    if (ctx->wsc_case == WT_UNI_BUFFERED
+                                || ctx->wsc_case == WT_UNI_CLOSE_UNBOUND)
+    {
+        stream->stream_if->on_read(stream, stream->st_ctx);
+        assert(!lsquic_wt_session_from_stream(stream));
+        assert(!(stream->sm_qflags & SMQF_WANT_READ));
+        assert(lsquic_stream_get_attachment(stream) == attachment);
+        if (ctx->wsc_case == WT_UNI_CLOSE_UNBOUND)
+        {
+            assert(0 == lsquic_stream_close(stream));
+            assert(stream->sm_qflags & SMQF_CALL_ONCLOSE);
+            lsquic_stream_call_on_close(stream);
+            assert(!lsquic_stream_get_attachment(stream));
+        }
+        assert(0 == lsquic_wt_accept(control, params));
+    }
+    else
+    {
+        assert(0 == lsquic_wt_accept(control, params));
+        if (ctx->wsc_case == WT_UNI_RESET_AT)
+            assert(0 == lsquic_stream_reset_stream_at_in(stream, 3, 2,
+                                                    WT_APP_ERROR_MIN_H3 + 9));
+        stream->stream_if->on_read(stream, stream->st_ctx);
+    }
+
+    sess = lsquic_wt_session_from_stream(control);
+    assert(sess);
+    if (ctx->wsc_case == WT_UNI_CLOSE_UNBOUND)
+    {
+        assert(!ctx->wsc_data && !ctx->wsc_calls);
+        assert(!lsquic_stream_get_attachment(stream));
+    }
+    else
+    {
+        assert(ctx->wsc_data == stream);
+        assert(lsquic_wt_session_from_stream(stream) == sess);
+        assert(lsquic_stream_get_attachment(stream) == attachment);
+        check_wt_uni_callbacks(stream, ctx, &replacement);
+        if (!lsquic_stream_is_closed(stream))
+            assert(0 == lsquic_stream_close(stream));
+        calls = ctx->wsc_calls;
+        assert(stream->sm_qflags & SMQF_CALL_ONCLOSE);
+        lsquic_stream_call_on_close(stream);
+        assert(ctx->wsc_calls == calls + 1);
+        assert(!lsquic_stream_get_ctx(stream));
+        assert(lsquic_stream_get_attachment(stream) == attachment);
+        assert(lsquic_wt_session_from_stream(stream) == sess);
+    }
+
+    /* A bound stream pins the session until destruction, even after close. */
+    control->stream_flags |= STREAM_FIN_REACHED;
+    lsquic_stream_destroy(control);
+    assert(ctx->wsc_session_closes == (ctx->wsc_case == WT_UNI_CLOSE_UNBOUND));
+    calls = ctx->wsc_calls;
+    lsquic_hash_erase(pub->all_streams, &stream->sm_hash_el);
+    lsquic_stream_destroy(stream);
+    assert(ctx->wsc_calls == calls);
+    assert(ctx->wsc_session_closes == 1);
+}
+
+
+static void
+test_wt_stream_contexts (int server, enum wt_stream_case test_case)
+{
+    static const struct conn_iface conn_if = {
+        .ci_user_stream_progress = user_stream_progress,
+    };
+    static const struct lsquic_stream_if http_if = {
+        .on_new_stream = http_on_new_stream,
+        .on_close = http_on_close,
+    };
+    static const struct lsquic_webtransport_if wt_if = {
+        .wti_on_session_close = wt_on_session_close,
+        .wti_on_uni_stream = wt_on_uni_stream,
+        .wti_on_bidi_stream = wt_on_bidi_stream,
+        .wti_on_stream_reset = wt_on_stream_reset,
+        .wti_on_stream_read = wt_on_stream_event,
+        .wti_on_stream_write = wt_on_stream_event,
+        .wti_on_stream_close = wt_on_stream_event,
+        .wti_on_stream_committed = wt_on_stream_event,
+        .wti_on_stream_ss_code = wt_on_ss_code,
+    };
+    static const struct network_path path = { .np_pack_size = 1370 };
+    struct lsquic_engine_public enpub = { 0 };
+    struct lsquic_conn conn = { 0 };
+    struct lsquic_conn_public pub = { 0 };
+    struct lsquic_send_ctl send_ctl = { 0 };
+    struct lsquic_wt_session_ctx ctx = { 0 };
+    struct lsquic_wt_accept_params params = { 0 };
+    struct lsquic_stream_ctx request_ctx = { 1 }, control_ctx = { 2 },
+                             initial = { 3 }, replacement = { 4 };
+    struct lsquic_stream *request, *control, *data;
+    struct lsquic_wt_session *sess;
+    const enum stream_ctor_flags flags = SCF_IETF | SCF_CALL_ON_NEW;
+
+    enpub.enp_stream_if = &http_if;
+    enpub.enp_settings.es_http_datagrams = 1;
+    enpub.enp_settings.es_webtransport = 1;
+    enpub.enp_flags = ENPUB_HTTP | ENPUB_PROC;
+    conn.cn_if = &conn_if;
+    if (server)
+        conn.cn_flags |= LSCONN_SERVER;
+    pub.lconn = &conn;
+    pub.enpub = &enpub;
+    pub.mm = &enpub.enp_mm;
+    assert(0 == lsquic_mm_init(pub.mm));
+    pub.send_ctl = &send_ctl;
+    pub.path = &path;
+    pub.cp_flags = CP_H3_PEER_SETTINGS | CP_WEBTRANSPORT | CP_CONNECT_PROTOCOL;
+    pub.all_streams = lsquic_hash_create();
+    assert(pub.all_streams);
+    TAILQ_INIT(&pub.wt_sessions);
+    TAILQ_INIT(&pub.read_streams);
+    TAILQ_INIT(&pub.sending_streams);
+    TAILQ_INIT(&pub.service_streams);
+    lsquic_cfcw_init(&pub.cfcw, &pub, 0x4000);
+
+    control = lsquic_stream_new(4, &pub, &http_if, &control_ctx, 0, 0,
+                                flags | SCF_HTTP);
+    assert(control);
+    if (server) /* The CONNECT response is already being sent. */
+        control->sm_send_headers_state = SSHS_HBLOCK_SENDING;
+    params.wtap_wt_if = &wt_if;
+    params.wtap_sess_ctx = &ctx;
+    ctx.wsc_expected = server ? NULL : &initial;
+    ctx.wsc_case = test_case;
+    if (test_case != WT_BIDI)
+    {
+        test_wt_uni_contexts(control, &params);
+        goto cleanup;
+    }
+    assert(0 == lsquic_wt_accept(control, &params));
+    sess = lsquic_wt_session_from_stream(control);
+    assert(sess && lsquic_wt_session_get_ctx(sess) == &ctx);
+
+    request = lsquic_stream_new(8, &pub, &http_if, &request_ctx, 0, 0,
+                                flags | SCF_HTTP);
+    assert(request);
+    check_wt_hooks_ignored(request);
+    check_wt_hooks_ignored(control);
+    assert(ctx.wsc_calls == 0);
+    assert(lsquic_stream_get_ctx(request) == &request_ctx);
+    assert(lsquic_stream_get_ctx(control) == &control_ctx);
+    assert(lsquic_wt_session_from_stream(request) == NULL);
+    assert(lsquic_wt_session_from_stream(control) == sess);
+
+    /* Switch an incoming bidi stream with a pre-existing HTTP context. */
+    data = lsquic_stream_new(server ? 12 : 1, &pub, &http_if, &request_ctx,
+                             0, 0, flags);
+    assert(data);
+    pub.cp_on_hq_switch_stream(data, lsquic_stream_id(control));
+    assert(!(data->sm_qflags & SMQF_SEND_RST));
+    assert(ctx.wsc_data == data);
+    check_wt_data_callbacks(data, sess);
+
+    lsquic_stream_set_ctx(data, &replacement);
+    ctx.wsc_expected = &replacement;
+    check_wt_data_callbacks(data, sess);
+    lsquic_stream_set_ctx(data, NULL);
+    ctx.wsc_expected = NULL;
+    check_wt_data_callbacks(data, sess);
+
+    lsquic_stream_destroy(data);
+    assert(ctx.wsc_calls == 5);  /* on_close still sees the session. */
+    request->stream_flags |= STREAM_FIN_REACHED;
+    control->stream_flags |= STREAM_FIN_REACHED;
+    lsquic_stream_destroy(request);
+    lsquic_stream_destroy(control);
+cleanup:
+    assert(TAILQ_EMPTY(&pub.wt_sessions));
+    lsquic_conn_http_dg_cleanup(&pub);
+    lsquic_hash_destroy(pub.all_streams);
+    lsquic_mm_cleanup(pub.mm);
+}
+
+
 static void
 test_extra_resp_header_validation (void)
 {
@@ -1071,10 +1513,12 @@ test_truncated_capsule_type_fin_aborts (void)
 int
 main (void)
 {
+    enum wt_stream_case test_case;
+
+    assert(0 == lsquic_global_init(LSQUIC_GLOBAL_CLIENT | LSQUIC_GLOBAL_SERVER));
     test_error_code_mapping();
     test_peer_query_helpers();
     test_stream_helpers();
-    test_invalid_public_api();
     test_incoming_session_id_validation();
     test_dgq_policies();
     test_close_capsule_and_close_state();
@@ -1089,6 +1533,11 @@ main (void)
     test_pending_replay_stops_on_close();
     test_destroy_while_closing();
     test_stream_switch_failure_restores_state();
+    for (test_case = WT_BIDI; test_case < N_WT_STREAM_CASES; ++test_case)
+    {
+        test_wt_stream_contexts(0, test_case);
+        test_wt_stream_contexts(1, test_case);
+    }
     test_extra_resp_header_validation();
     test_dgq_overflow_rejected();
     test_open_stream_init_failure();
@@ -1098,5 +1547,6 @@ main (void)
     test_read_error_closes_stream();
     test_truncated_uni_session_id_is_malformed();
     test_truncated_capsule_type_fin_aborts();
+    lsquic_global_cleanup();
     return 0;
 }

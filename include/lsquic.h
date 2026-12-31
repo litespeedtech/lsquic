@@ -2015,14 +2015,16 @@ lsquic_stream_id_t
 lsquic_stream_id (const lsquic_stream_t *s);
 
 /**
- * Returns stream ctx associated with the stream.  (The context is what
- * is returned by @ref on_new_stream callback).
+ * Return the current application context.  The initial context comes from
+ * @ref on_new_stream or, for WebTransport data streams, from the appropriate
+ * WebTransport stream creation callback.
  */
 lsquic_stream_ctx_t *
 lsquic_stream_get_ctx (const lsquic_stream_t *s);
 
 /**
- * Set user-supplied context associated with the stream.
+ * Set the application context for subsequent callbacks.  NULL clears it.
+ * The application retains ownership of the context.
  */
 void
 lsquic_stream_set_ctx (lsquic_stream_t *stream, lsquic_stream_ctx_t *ctx);
