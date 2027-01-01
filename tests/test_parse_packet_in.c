@@ -79,6 +79,7 @@ main (void)
         assert(parse(&packet, buf, i, i) < 0);
         assert(0 == parse(&packet, buf, i + 1, i));
         assert(packet.pi_dcid.len == i && packet.pi_header_sz == i + 1);
+        assert(packet.pi_version == N_LSQVER);
         assert(1 == lsquic_dcid_from_packet(buf, i + 1, i, &len));
         assert(len == i);
         assert(lsquic_dcid_from_packet(buf, i, i, &len) < 0);

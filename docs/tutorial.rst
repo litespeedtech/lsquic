@@ -847,7 +847,8 @@ The values in :type:`lsquic_version` are bit positions, distinct from wire versi
   };
 
 Pass ``N_LSQVER`` to let the engine select a version.  The client prefers
-v1 when enabled unless it has a session ticket for another enabled version.
+v1 when enabled.  A session ticket for a supported version overrides the
+version argument and can select a version outside the engine's version mask.
 Pass ``LSQVER_RESVED`` to trigger version negotiation and then select
 from the versions enabled in the engine settings.
 

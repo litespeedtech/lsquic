@@ -485,8 +485,8 @@ enum lsquic_cc
 struct lsquic_engine_settings {
     /**
      * Bit mask of enabled versions, indexed by enum lsquic_version.
-     * The client prefers v1 when choosing a version automatically unless
-     * resuming a session for another enabled version.
+     * When choosing from this mask, the client prefers v1 if enabled.
+     * A session ticket for a supported version can override the choice.
      */
     unsigned        es_versions;
 
@@ -1462,9 +1462,10 @@ lsquic_engine_new (unsigned lsquic_engine_flags,
 /**
  * Create a client connection to peer identified by `peer_ctx'.
  *
- * To let the engine specify QUIC version, use N_LSQVER.  If session resumption
- * information identifies an enabled version, that version is preferred.
- * Data for a retired version is ignored.
+ * Use N_LSQVER to let the engine select a version from es_versions.
+ * Session resumption data for a supported version overrides the version
+ * argument and can select a version outside es_versions.  Data for an
+ * unknown or retired version is ignored.
  *
  * If `base_plpmtu' is set to zero, it is selected based on the
  * engine settings, QUIC version, and IP version.

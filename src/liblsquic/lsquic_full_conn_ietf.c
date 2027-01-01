@@ -7794,6 +7794,13 @@ process_incoming_packet_verneg (struct ietf_full_conn *conn,
     {
         LSQ_DEBUG("Processing version-negotiation packet");
 
+        if (conn->ifc_flags & IFC_RETRIED)
+        {
+            /* [RFC 9000], Section 6.2 */
+            LSQ_DEBUG("ignore version negotiation after Retry");
+            return 0;
+        }
+
         if (conn->ifc_u.cli.ifcli_ver_neg.vn_state != VN_START)
         {
             LSQ_DEBUG("ignore a likely duplicate version negotiation packet");

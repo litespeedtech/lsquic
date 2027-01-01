@@ -330,8 +330,8 @@ settings structure:
     .. member:: unsigned        es_versions
 
         Bit mask of enabled versions, indexed by :type:`lsquic_version`.
-        A client choosing automatically prefers v1 when enabled unless
-        resuming a session for another enabled version.
+        When choosing from this mask, the client prefers v1 if enabled.
+        A session ticket for a supported version can override the choice.
 
         The default value is :macro:`LSQUIC_DF_VERSIONS`.
 
@@ -1451,8 +1451,11 @@ In client mode, a new connection is created by
 
     :param version:
 
-        To let the engine specify QUIC version, use N_LSQVER.  If session resumption
-        information is supplied, version is picked from there instead.
+        Use ``N_LSQVER`` to let the engine select a version from
+        :member:`lsquic_engine_settings.es_versions`.  Session resumption
+        data for a supported version overrides the version argument and
+        can select a version outside that mask.  Data for an unknown or
+        retired version is ignored.
 
     :param local_sa:
 

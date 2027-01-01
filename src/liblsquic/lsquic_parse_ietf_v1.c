@@ -1921,6 +1921,7 @@ lsquic_ietf_v1_parse_packet_in_short_begin (struct lsquic_packet_in *packet_in,
     packet_in->pi_header_sz     = header_sz;
     packet_in->pi_data_sz       = length;
     packet_in->pi_quic_ver      = 0;
+    packet_in->pi_version       = N_LSQVER;
     packet_in->pi_refcnt        = 0;
     packet_in->pi_frame_types   = 0;
     memset(&packet_in->pi_next, 0, sizeof(packet_in->pi_next));
