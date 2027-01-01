@@ -15,7 +15,7 @@ $tmpfile = '.tags.' . $$ . rand;
 $ctags = $ENV{UCTAGS} || 'ctags';
 $queue_h = '/usr/include/sys/queue.h';
 
-@dirs = qw(include bin tests src/lshpack src/liblsquic);
+@dirs = qw(include bin tests src/liblsquic);
 
 system($ctags, '-f', $tmpfile,
     ('--kinds-c=+p') x !!$do_docs,  # Index function prototypes
@@ -48,11 +48,9 @@ while (<TMPFILE>)
     if (
         s/^(mini|full|ietf_full|ietf_mini|evanescent)_conn_ci_/ci_/
      or s/^(nocopy|hash|error)_di_/di_/
-     or s/^(gquic)_(be|Q046|Q050)_/pf_/
      or s/^ietf_v[0-9][0-9]*_/pf_/
      or s/^stock_shi_/shi_/
      or s/^iquic_esf_/esf_/
-     or s/^gquic[0-9]?_esf_/esf_/
      or s/^iquic_esfi_/esfi_/
      or s/^lsquic_[sh]pi_/pii_/
      or s/^(lsquic_cubic|lsquic_bbr)_/cci_/

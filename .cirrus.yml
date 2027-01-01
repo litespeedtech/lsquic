@@ -6,8 +6,6 @@ task:
         - pkg install -y cmake libevent git go
         - git clone https://boringssl.googlesource.com/boringssl
         - cd boringssl
-        # This is so that both GQUIC and IETF branches build.  Just picking
-        # a known good revision:
         - git checkout 0.20250807.0
         - cmake .
         - make

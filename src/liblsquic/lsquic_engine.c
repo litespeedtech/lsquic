@@ -66,7 +66,6 @@
 #include "lsquic_conn.h"
 #include "lsquic_full_conn.h"
 #include "lsquic_util.h"
-#include "lsquic_qtags.h"
 #include "lsquic_enc_sess.h"
 #include "lsquic_mm.h"
 #include "lsquic_engine_public.h"
@@ -74,7 +73,6 @@
 #include "lsquic_ev_log.h"
 #include "lsquic_version.h"
 #include "lsquic_pr_queue.h"
-#include "lsquic_mini_conn.h"
 #include "lsquic_trechist.h"
 #include "lsquic_mini_conn_ietf.h"
 #include "lsquic_stock_shi.h"
@@ -83,7 +81,6 @@
 #include "lsquic_attq.h"
 #include "lsquic_min_heap.h"
 #include "lsquic_http1x_if.h"
-#include "lsquic_handshake.h"
 #include "lsquic_crand.h"
 #include "lsquic_ietf.h"
 
@@ -359,9 +356,10 @@ lsquic_engine_init_settings (struct lsquic_engine_settings *settings,
     settings->es_ua              = LSQUIC_DF_UA;
     settings->es_ecn             = LSQUIC_DF_ECN;
     
-    settings->es_pdmd            = QTAG_X509;
-    settings->es_aead            = QTAG_AESG;
-    settings->es_kexs            = QTAG_C255;
+    /* Preserve the historical defaults of these unused settings. */
+    settings->es_pdmd            = 0x39303558;
+    settings->es_aead            = 0x47534541;
+    settings->es_kexs            = 0x35353243;
     settings->es_support_push    = LSQUIC_DF_SUPPORT_PUSH;
     settings->es_support_tcid0   = LSQUIC_DF_SUPPORT_TCID0;
     settings->es_support_nstp    = LSQUIC_DF_SUPPORT_NSTP;
@@ -414,20 +412,15 @@ lsquic_engine_init_settings (struct lsquic_engine_settings *settings,
 }
 
 
+#define MAX_MINI_CONN_LIFESPAN_IN_USEC ((1u << 24) - 1)
+
+
 /* Note: if returning an error, err_buf must be valid if non-NULL */
 int
 lsquic_engine_check_settings (const struct lsquic_engine_settings *settings,
                               unsigned flags,
                               char *err_buf, size_t err_buf_sz)
 {
-    if (settings->es_cfcw < LSQUIC_MIN_FCW ||
-        settings->es_sfcw < LSQUIC_MIN_FCW)
-    {
-        if (err_buf)
-            snprintf(err_buf, err_buf_sz, "%s",
-                                            "flow control window set too low");
-        return -1;
-    }
     if (0 == (settings->es_versions & LSQUIC_SUPPORTED_VERSIONS))
     {
         if (err_buf)
@@ -591,11 +584,6 @@ hash_conns_by_addr (const struct lsquic_engine *engine)
 {
     if (engine->flags & ENG_SERVER)
         return 0;
-    if (engine->pub.enp_settings.es_versions & LSQUIC_FORCED_TCID0_VERSIONS)
-        return 1;
-    if ((engine->pub.enp_settings.es_versions & LSQUIC_GQUIC_HEADER_VERSIONS)
-                                && engine->pub.enp_settings.es_support_tcid0)
-        return 1;
     if (engine->pub.enp_settings.es_scid_len == 0)
         return 1;
     return 0;
@@ -656,17 +644,6 @@ lsquic_engine_new (unsigned flags,
         engine->pub.enp_settings        = *api->ea_settings;
     else
         lsquic_engine_init_settings(&engine->pub.enp_settings, flags);
-    int tag_buf_len;
-    tag_buf_len = lsquic_gen_ver_tags(engine->pub.enp_ver_tags_buf,
-                                    sizeof(engine->pub.enp_ver_tags_buf),
-                                    engine->pub.enp_settings.es_versions);
-    if (tag_buf_len <= 0)
-    {
-        LSQ_ERROR("cannot generate version tags buffer");
-        free(engine);
-        return NULL;
-    }
-    engine->pub.enp_ver_tags_len = tag_buf_len;
     engine->pub.enp_flags = ENPUB_CAN_SEND;
     engine->pub.enp_stream_if       = api->ea_stream_if;
     engine->pub.enp_stream_if_ctx   = api->ea_stream_if_ctx;
@@ -804,12 +781,6 @@ lsquic_engine_new (unsigned flags,
             return NULL;
         }
     }
-    if ((flags & LSENG_SERVER) && 0 != lsquic_init_gquic_crypto(&engine->pub))
-    {
-        lsquic_engine_destroy(engine);
-        return NULL;
-    }
-
     if (alpn_len)
     {
         engine->pub.enp_alpn = malloc(alpn_len + 1);
@@ -1194,19 +1165,13 @@ new_full_conn_server (lsquic_engine_t *engine, lsquic_conn_t *mini_conn,
                                                         lsquic_time_t now)
 {
     const lsquic_cid_t *cid;
-    server_conn_ctor_f ctor;
     lsquic_conn_t *conn;
     unsigned flags;
     if (0 != maybe_grow_conn_heaps(engine))
         return NULL;
     flags = engine->flags & (ENG_SERVER|ENG_HTTP);
 
-    if (mini_conn->cn_flags & LSCONN_IETF)
-        ctor = lsquic_ietf_full_conn_server_new;
-    else
-        ctor = lsquic_gquic_full_conn_server_new;
-
-    conn = ctor(&engine->pub, flags, mini_conn);
+    conn = lsquic_ietf_full_conn_server_new(&engine->pub, flags, mini_conn);
     if (!conn)
     {
         /* Otherwise, full_conn_server_new prints its own warnings */
@@ -1239,12 +1204,9 @@ static enum
     VER_SUPPORTED,
     VER_UNSUPPORTED,
 }
-
-
 version_matches (lsquic_engine_t *engine, const lsquic_packet_in_t *packet_in,
                  enum lsquic_version *pversion)
 {
-    lsquic_ver_tag_t ver_tag;
     enum lsquic_version version;
 
     if (!packet_in->pi_quic_ver)
@@ -1253,9 +1215,8 @@ version_matches (lsquic_engine_t *engine, const lsquic_packet_in_t *packet_in,
         return VER_NOT_SPECIFIED;
     }
 
-    memcpy(&ver_tag, packet_in->pi_data + packet_in->pi_quic_ver, sizeof(ver_tag));
-    version = lsquic_tag2ver(ver_tag);
-    if (version < N_LSQVER)
+    version = packet_in->pi_version;
+    if (version < LSQVER_RESVED)
     {
         if (engine->pub.enp_settings.es_versions & (1 << version))
         {
@@ -1269,8 +1230,7 @@ version_matches (lsquic_engine_t *engine, const lsquic_packet_in_t *packet_in,
                                                 lsquic_ver2str[version]);
     }
     else
-        LSQ_DEBUG("client-supplied version tag 0x%08X is not recognized",
-                                                ver_tag);
+        LSQ_DEBUG("client-supplied version is reserved or unknown");
 
     return VER_UNSUPPORTED;
 }
@@ -1285,7 +1245,7 @@ schedule_req_packet (struct lsquic_engine *engine, enum packet_req_type type,
     if (0 == lsquic_prq_new_req(engine->pr_queue, type, packet_in, peer_ctx,
                                                             sa_local, sa_peer))
         LSQ_DEBUGC("scheduled %s packet for cid %"CID_FMT,
-                    lsquic_preqt2str[type], CID_BITS(&packet_in->pi_conn_id));
+                    lsquic_preqt2str[type], CID_BITS(&packet_in->pi_dcid));
     else
         LSQ_DEBUG("cannot schedule %s packet", lsquic_preqt2str[type]);
 }
@@ -1305,9 +1265,7 @@ schedule_mini_retry (struct lsquic_engine *engine, struct lsquic_conn *conn,
         return;
     }
 
-    assert(conn->cn_flags & LSCONN_IETF);
     if (0 == lsquic_prq_new_req_ext(engine->pr_queue, PACKET_REQ_RETRY,
-                    0 /* Only supporting retry on IETF mini conns for now */,
                     conn->cn_version, path->np_pack_size, &conn->cn_cid,
                     &path->np_dcid, path->np_peer_ctx, NP_LOCAL_SA(path),
                     NP_PEER_SA(path)
@@ -1389,16 +1347,16 @@ find_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
         el = find_conn_by_addr(engine->conns_hash, sa_local);
         if ((packet_in->pi_flags & PI_CONN_ID)
                 && !dcid_checks_out(lsquic_hashelem_getdata(el),
-                                                    &packet_in->pi_conn_id))
+                                                    &packet_in->pi_dcid))
         {
             LSQ_DEBUGC("DCID matches no SCID in connection %"CID_FMT": drop it",
-                CID_BITS(&packet_in->pi_conn_id));
+                CID_BITS(&packet_in->pi_dcid));
             return NULL;
         }
     }
     else if (packet_in->pi_flags & PI_CONN_ID)
         el = lsquic_hash_find(engine->conns_hash,
-                    packet_in->pi_conn_id.idbuf, packet_in->pi_conn_id.len);
+                    packet_in->pi_dcid.idbuf, packet_in->pi_dcid.len);
     else
     {
         LSQ_DEBUG("packet header does not have connection ID: discarding");
@@ -1410,15 +1368,6 @@ find_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
 
     conn = lsquic_hashelem_getdata(el);
     conn->cn_pf->pf_parse_packet_in_finish(packet_in, ppstate);
-    if ((engine->flags & ENG_CONNS_BY_ADDR)
-        && !(conn->cn_flags & LSCONN_IETF)
-        && (packet_in->pi_flags & PI_CONN_ID)
-        && !LSQUIC_CIDS_EQ(CN_SCID(conn), &packet_in->pi_conn_id))
-    {
-        LSQ_DEBUG("connection IDs do not match");
-        return NULL;
-    }
-
     return conn;
 }
 
@@ -1445,9 +1394,9 @@ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
         return NULL;
     }
     LSQ_DEBUGC("To find connection by CID %"CID_FMT,
-                    CID_BITS(&packet_in->pi_conn_id));
+                    CID_BITS(&packet_in->pi_dcid));
     el = lsquic_hash_find(engine->conns_hash,
-                    packet_in->pi_conn_id.idbuf, packet_in->pi_conn_id.len);
+                    packet_in->pi_dcid.idbuf, packet_in->pi_dcid.len);
 
     if (el)
     {
@@ -1472,7 +1421,7 @@ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
 
     if (engine->purga
         && (puel = lsquic_purga_contains(engine->purga,
-                                        &packet_in->pi_conn_id), puel))
+                                        &packet_in->pi_dcid), puel))
     {
         switch (puel->puel_type)
         {
@@ -1481,17 +1430,17 @@ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
             if (puel->puel_time > packet_in->pi_received)
             {
                 LSQ_DEBUGC("CID %"CID_FMT" is %s for another %"PRIu64
-                    "usec, ignore packet", CID_BITS(&packet_in->pi_conn_id),
+                    "usec, ignore packet", CID_BITS(&packet_in->pi_dcid),
                     puty2str[puel->puel_type],
                     puel->puel_time - packet_in->pi_received);
                 return NULL;
             }
             LSQ_DEBUGC("CID %"CID_FMT" is no longer %s",
-                CID_BITS(&packet_in->pi_conn_id), puty2str[puel->puel_type]);
+                CID_BITS(&packet_in->pi_dcid), puty2str[puel->puel_type]);
             break;
         case PUTY_CONN_DELETED:
             LSQ_DEBUGC("Connection with CID %"CID_FMT" was deleted",
-                                            CID_BITS(&packet_in->pi_conn_id));
+                                            CID_BITS(&packet_in->pi_dcid));
             if (puel->puel_time < packet_in->pi_received)
             {
                 if (puel->puel_count < 4)
@@ -1513,7 +1462,6 @@ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
     }
 
     if (engine->pub.enp_settings.es_send_prst
-            && !(packet_in->pi_flags & PI_GQUIC)
             && HETY_NOT_SET == packet_in->pi_header_type)
         goto maybe_send_prst;
 
@@ -1543,8 +1491,6 @@ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
         break;
     }
 
-
-    if ((1 << version) & LSQUIC_IETF_VERSIONS)
     {
         lsquic_cid_t odcid;
         if (engine->pub.enp_settings.es_support_srej
@@ -1574,7 +1520,7 @@ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
                 if (TOKEN_RETRY == packet_in->pi_data[packet_in->pi_token])
                 {
                     LSQ_DEBUGC("CID %"CID_FMT" has invalid Retry token",
-                                            CID_BITS(&packet_in->pi_conn_id));
+                                            CID_BITS(&packet_in->pi_dcid));
                     return NULL;
                 }
                 /* According to the spec, we SHOULD send CONNECTION_CLOSE
@@ -1600,10 +1546,6 @@ find_or_create_conn (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
         conn = lsquic_mini_conn_ietf_new(&engine->pub, packet_in, version,
                     sa_peer->sa_family == AF_INET, odcid.len ? &odcid : NULL,
                     packet_in_size);
-    }
-    else
-    {
-        conn = lsquic_mini_conn_new(&engine->pub, packet_in, version);
     }
     if (!conn)
         return NULL;
@@ -1722,14 +1664,6 @@ process_packet_in (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
     lsquic_conn_t *conn;
     const unsigned char *packet_in_data;
 
-    if (lsquic_packet_in_is_gquic_prst(packet_in)
-                                && !engine->pub.enp_settings.es_honor_prst)
-    {
-        lsquic_mm_put_packet_in(&engine->pub.enp_mm, packet_in);
-        LSQ_DEBUG("public reset packet: discarding");
-        return 1;
-    }
-
     if (engine->flags & ENG_SERVER)
     {
         conn = find_or_create_conn(engine, packet_in, ppstate, sa_local,
@@ -1744,7 +1678,6 @@ process_packet_in (lsquic_engine_t *engine, lsquic_packet_in_t *packet_in,
     {
         if (engine->pub.enp_settings.es_honor_prst
                 && packet_in_size == packet_in->pi_data_sz /* Full UDP packet */
-                && !(packet_in->pi_flags & PI_GQUIC)
                 && engine->pub.enp_srst_hash
                 && (conn = find_conn_by_srst(engine, packet_in)))
         {
@@ -1862,8 +1795,6 @@ lsquic_engine_destroy (lsquic_engine_t *engine)
 #endif
     if (engine->pub.enp_tokgen)
         lsquic_tg_destroy(engine->pub.enp_tokgen);
-    if (engine->flags & LSENG_SERVER)
-        lsquic_cleanup_gquic_crypto(&engine->pub);
 #if LSQUIC_CONN_STATS
     if (engine->stats_fh)
     {
@@ -1994,8 +1925,11 @@ lsquic_engine_connect (lsquic_engine_t *engine, enum lsquic_version version,
     is_ipv4 = peer_sa->sa_family == AF_INET;
     if (sess_resume && sess_resume_len)
     {
-        version = lsquic_sess_resume_version(sess_resume, sess_resume_len);
-        if (version >= N_LSQVER)
+        enum lsquic_version resumed = lsquic_sess_resume_version(sess_resume,
+                                                            sess_resume_len);
+        if ((unsigned) resumed < LSQVER_RESVED)
+            version = resumed;
+        else
         {
             LSQ_INFO("session resumption version is bad, won't use");
             sess_resume = NULL;
@@ -2010,14 +1944,9 @@ lsquic_engine_connect (lsquic_engine_t *engine, enum lsquic_version version,
     }
     else
         versions = 1u << version;
-    if (versions & LSQUIC_IETF_VERSIONS)
-        conn = lsquic_ietf_full_conn_client_new(&engine->pub, versions,
-                    flags, hostname, base_plpmtu,
-                    is_ipv4, sess_resume, sess_resume_len, token, token_sz, peer_ctx);
-    else
-        conn = lsquic_gquic_full_conn_client_new(&engine->pub, versions,
-                            flags, hostname, base_plpmtu, is_ipv4,
-                            sess_resume, sess_resume_len);
+    conn = lsquic_ietf_full_conn_client_new(&engine->pub, versions, flags,
+            hostname, base_plpmtu, is_ipv4, sess_resume, sess_resume_len,
+            token, token_sz, peer_ctx);
     if (!conn)
         goto err;
     EV_LOG_CREATE_CONN(lsquic_conn_log_cid(conn), local_sa, peer_sa);
@@ -2878,8 +2807,7 @@ send_packets_out (struct lsquic_engine *engine,
         *packet = packet_out;
         ++packet;
         ++iov;
-        if ((conn->cn_flags & LSCONN_IETF)
-            && ((1 << packet_out->po_header_type)
+        if (((1 << packet_out->po_header_type)
               & ((1 << HETY_INITIAL)|(1 << HETY_HANDSHAKE)|(1 << HETY_0RTT)))
 #ifndef NDEBUG
             && (engine->flags & ENG_COALESCE)
@@ -3186,8 +3114,7 @@ process_connections (lsquic_engine_t *engine, conn_iter_f next_conn,
                 /* In all other cases, the idle timeout would make the next
                  * tick time non-zero:
                  */
-                assert((conn->cn_flags & LSCONN_IETF)
-                    && engine->pub.enp_settings.es_idle_timeout == 0);
+                assert(engine->pub.enp_settings.es_idle_timeout == 0);
         }
     }
 
@@ -3223,42 +3150,18 @@ lsquic_engine_packet_in (lsquic_engine_t *engine,
     const unsigned char *const packet_end = packet_in_data + packet_in_size;
     struct packin_parse_state ppstate;
     lsquic_packet_in_t *packet_in;
-    int (*parse_packet_in_begin) (struct lsquic_packet_in *, size_t length,
-                int is_server, unsigned cid_len, struct packin_parse_state *);
     unsigned n_zeroes;
-    int s, is_ietf;
+    int s;
     lsquic_cid_t cid;
 
     ENGINE_CALLS_INCR(engine);
 
-    if (engine->flags & ENG_SERVER)
-        parse_packet_in_begin = lsquic_parse_packet_in_server_begin;
-    else if (engine->flags & ENG_CONNS_BY_ADDR)
-    {
-        struct lsquic_hash_elem *el;
-        const struct lsquic_conn *conn;
-        el = find_conn_by_addr(engine->conns_hash, sa_local);
-        if (!el)
-            return -1;
-        conn = lsquic_hashelem_getdata(el);
-        if ((1 << conn->cn_version) & LSQUIC_GQUIC_HEADER_VERSIONS)
-            parse_packet_in_begin = lsquic_gquic_parse_packet_in_begin;
-        else if ((1 << conn->cn_version) & LSQUIC_IETF_VERSIONS)
-            parse_packet_in_begin = lsquic_ietf_v1_parse_packet_in_begin;
-        else if (conn->cn_version == LSQVER_050)
-            parse_packet_in_begin = lsquic_Q050_parse_packet_in_begin;
-        else
-        {
-            assert(conn->cn_version == LSQVER_046);
-            parse_packet_in_begin = lsquic_Q046_parse_packet_in_begin;
-        }
-    }
-    else
-        parse_packet_in_begin = lsquic_parse_packet_in_begin;
+    if ((engine->flags & ENG_CONNS_BY_ADDR)
+                        && !find_conn_by_addr(engine->conns_hash, sa_local))
+        return -1;
 
     engine->curr_conn = NULL;
     n_zeroes = 0;
-    is_ietf = 0;
 #ifdef _MSC_VER
     s = 0;
     cid.len = 0;
@@ -3275,9 +3178,9 @@ lsquic_engine_packet_in (lsquic_engine_t *engine,
          */
         packet_in->pi_data = (unsigned char *) packet_in_data;
         packet_in->pi_pkt_size = packet_in_size;
-        if (0 != parse_packet_in_begin(packet_in, packet_end - packet_in_data,
-                                engine->flags & ENG_SERVER,
-                                engine->pub.enp_settings.es_scid_len, &ppstate))
+        if (0 != lsquic_parse_packet_in_begin(packet_in,
+                packet_end - packet_in_data, engine->flags & ENG_SERVER,
+                engine->pub.enp_settings.es_scid_len, &ppstate))
         {
             LSQ_DEBUG("Cannot parse incoming packet's header");
             maybe_count_garbage(engine, packet_end - packet_in_data);
@@ -3290,21 +3193,16 @@ lsquic_engine_packet_in (lsquic_engine_t *engine,
          * " Receivers SHOULD ignore any subsequent packets with a different
          * " Destination Connection ID than the first packet in the datagram.
          */
-        if (is_ietf && packet_in_data > packet_begin)
+        if (packet_in_data > packet_begin
+                            && !LSQUIC_CIDS_EQ(&packet_in->pi_dcid, &cid))
         {
-            if (!((packet_in->pi_flags & (PI_GQUIC|PI_CONN_ID)) == PI_CONN_ID
-                                && LSQUIC_CIDS_EQ(&packet_in->pi_dcid, &cid)))
-            {
-                packet_in_data += packet_in->pi_data_sz;
-                maybe_count_garbage(engine, packet_in->pi_data_sz);
-                lsquic_mm_put_packet_in(&engine->pub.enp_mm, packet_in);
-                continue;
-            }
+            packet_in_data += packet_in->pi_data_sz;
+            maybe_count_garbage(engine, packet_in->pi_data_sz);
+            lsquic_mm_put_packet_in(&engine->pub.enp_mm, packet_in);
+            continue;
         }
-
-        is_ietf = 0 == (packet_in->pi_flags & PI_GQUIC);
         packet_in_data += packet_in->pi_data_sz;
-        if (is_ietf && packet_in_data < packet_end)
+        if (packet_in_data < packet_end)
         {
             cid = packet_in->pi_dcid;
             if (packet_begin == packet_in->pi_data) /* Only log once: */

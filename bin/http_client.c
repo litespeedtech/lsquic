@@ -223,7 +223,6 @@ struct lsquic_conn_ctx {
                                              * never exceed hcc_cc_reqs_per_conn in client_ctx.
                                              */
     enum {
-        CH_SESSION_RESUME_SAVED   = 1 << 0,
         CH_RECV_NO_ERROR_CLOSE    = 1 << 1,
     }                    ch_flags;
 };
@@ -477,51 +476,6 @@ http_client_on_hsk_done (lsquic_conn_t *conn, enum lsquic_hsk_status status)
 }
 
 
-/* Now only used for gQUIC and will be going away after that */
-static void
-http_client_on_sess_resume_info (lsquic_conn_t *conn, const unsigned char *buf,
-                                                                size_t bufsz)
-{
-    lsquic_conn_ctx_t *const conn_h = lsquic_conn_get_ctx(conn);
-    struct http_client_ctx *const client_ctx = conn_h->client_ctx;
-    FILE *file;
-    size_t nw;
-
-    assert(client_ctx->hcc_sess_resume_file_name);
-
-    /* Our client is rather limited: only one file and only one ticket per
-     * connection can be saved.
-     */
-    if (conn_h->ch_flags & CH_SESSION_RESUME_SAVED)
-    {
-        LSQ_DEBUG("session resumption information already saved for this "
-                                                                "connection");
-        return;
-    }
-
-    file = fopen(client_ctx->hcc_sess_resume_file_name, "wb");
-    if (!file)
-    {
-        LSQ_WARN("cannot open %s for writing: %s",
-            client_ctx->hcc_sess_resume_file_name, strerror(errno));
-        return;
-    }
-
-    nw = fwrite(buf, 1, bufsz, file);
-    if (nw == bufsz)
-    {
-        LSQ_DEBUG("wrote %zd bytes of session resumption information to %s",
-            nw, client_ctx->hcc_sess_resume_file_name);
-        conn_h->ch_flags |= CH_SESSION_RESUME_SAVED;
-    }
-    else
-        LSQ_WARN("error: fwrite(%s) returns %zd instead of %zd: %s",
-            client_ctx->hcc_sess_resume_file_name, nw, bufsz, strerror(errno));
-
-    fclose(file);
-}
-
-
 struct lsquic_stream_ctx {
     lsquic_stream_t     *stream;
     struct http_client_ctx   *client_ctx;
@@ -588,16 +542,12 @@ http_client_on_new_stream (void *stream_if_ctx, lsquic_stream_t *stream)
     lsquic_stream_wantwrite(stream, 1);
     if (randomly_reprioritize_streams)
     {
-        if ((1 << lsquic_conn_quic_version(lsquic_stream_conn(stream)))
-                                                    & LSQUIC_IETF_VERSIONS)
-            lsquic_stream_set_http_prio(stream,
-                &(struct lsquic_ext_http_prio){
-                    .urgency = random() & 7,
-                    .incremental = random() & 1,
-                }
-            );
-        else
-            lsquic_stream_set_priority(stream, 1 + (random() & 0xFF));
+        lsquic_stream_set_http_prio(stream,
+            &(struct lsquic_ext_http_prio){
+                .urgency = random() & 7,
+                .incremental = random() & 1,
+            }
+        );
     }
     if (s_priority_specs)
         maybe_perform_priority_actions(stream, st_h);
@@ -833,7 +783,6 @@ http_client_on_read (lsquic_stream_t *stream, lsquic_stream_ctx_t *st_h)
 {
     struct http_client_ctx *const client_ctx = st_h->client_ctx;
     ssize_t nread;
-    unsigned old_prio, new_prio;
     unsigned char buf[0x200];
     unsigned nreads = 0;
 #ifdef WIN32
@@ -887,32 +836,16 @@ http_client_on_read (lsquic_stream_t *stream, lsquic_stream_ctx_t *st_h)
                                     ? st_h->download_fh : stdout);
             if (randomly_reprioritize_streams && (st_h->count++ & 0x3F) == 0)
             {
-                if ((1 << lsquic_conn_quic_version(lsquic_stream_conn(stream)))
-                                                        & LSQUIC_IETF_VERSIONS)
+                struct lsquic_ext_http_prio ehp;
+                if (0 == lsquic_stream_get_http_prio(stream, &ehp))
                 {
-                    struct lsquic_ext_http_prio ehp;
-                    if (0 == lsquic_stream_get_http_prio(stream, &ehp))
-                    {
-                        ehp.urgency = 7 & (ehp.urgency + 1);
-                        ehp.incremental = !ehp.incremental;
-#ifndef NDEBUG
-                        const int s =
-#endif
-                        lsquic_stream_set_http_prio(stream, &ehp);
-                        assert(s == 0);
-                    }
-                }
-                else
-                {
-                    old_prio = lsquic_stream_priority(stream);
-                    new_prio = 1 + (random() & 0xFF);
+                    ehp.urgency = 7 & (ehp.urgency + 1);
+                    ehp.incremental = !ehp.incremental;
 #ifndef NDEBUG
                     const int s =
 #endif
-                    lsquic_stream_set_priority(stream, new_prio);
+                    lsquic_stream_set_http_prio(stream, &ehp);
                     assert(s == 0);
-                    LSQ_DEBUG("changed stream %"PRIu64" priority from %u to %u",
-                                lsquic_stream_id(stream), old_prio, new_prio);
                 }
             }
             if (s_priority_specs)
@@ -1067,6 +1000,7 @@ static struct lsquic_stream_if hq_client_if = {
     .on_read                = hq_client_on_read,
     .on_write               = hq_client_on_write,
     .on_close               = http_client_on_close,
+    .on_hsk_done            = http_client_on_hsk_done,
     .on_conncloseframe_received = http_client_on_conncloseframe_received,
 };
 
@@ -1364,12 +1298,10 @@ hset_dump (const struct hset *hset, FILE *out)
     const struct hset_elem *el;
 
     STAILQ_FOREACH(el, hset, next)
-        if (el->xhdr.flags & (LSXPACK_HPACK_VAL_MATCHED|LSXPACK_QPACK_IDX))
-            fprintf(out, "%.*s (%s static table idx %u): %.*s\n",
+        if (el->xhdr.flags & LSXPACK_QPACK_IDX)
+            fprintf(out, "%.*s (qpack static table idx %u): %.*s\n",
                 (int) el->xhdr.name_len, lsxpack_header_get_name(&el->xhdr),
-                el->xhdr.flags & LSXPACK_HPACK_VAL_MATCHED ? "hpack" : "qpack",
-                el->xhdr.flags & LSXPACK_HPACK_VAL_MATCHED ? el->xhdr.hpack_index
-                                                    : el->xhdr.qpack_index,
+                el->xhdr.qpack_index,
                 (int) el->xhdr.val_len, lsxpack_header_get_value(&el->xhdr));
         else
             fprintf(out, "%.*s: %.*s\n",
@@ -1845,7 +1777,6 @@ main (int argc, char **argv)
             client_ctx.hcc_retire_cid_after_nbytes = atoi(optarg);
             break;
         case '0':
-            http_client_if.on_sess_resume_info = http_client_on_sess_resume_info;
             client_ctx.hcc_sess_resume_file_name = optarg;
             goto common_opts;
         case '3':

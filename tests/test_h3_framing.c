@@ -38,6 +38,7 @@
 #include "lsquic_mm.h"
 #include "lsquic_conn_public.h"
 #include "lsquic_logger.h"
+#include "lsquic_int_types.h"
 #include "lsquic_parse.h"
 #include "lsquic_conn.h"
 #include "lsquic_engine_public.h"
@@ -376,7 +377,6 @@ init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
                 unsigned initial_stream_window, unsigned short packet_sz,
                 enum lsquic_version version, int server)
 {
-    unsigned flags = 0;
     int s;
     memset(tobjs, 0, sizeof(*tobjs));
     LSCONN_INITIALIZE(&tobjs->lconn);
@@ -386,12 +386,6 @@ init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
     tobjs->ctor_flags = SCF_CALL_ON_NEW | SCF_DI_AUTOSWITCH;
     if (server)
         tobjs->lconn.cn_flags |= LSCONN_SERVER;
-    if ((1 << version) & LSQUIC_IETF_VERSIONS)
-    {
-        tobjs->lconn.cn_flags |= LSCONN_IETF;
-        tobjs->ctor_flags |= SCF_IETF;
-        flags = SC_IETF;
-    }
     network_path.np_pack_size = packet_sz;
     tobjs->lconn.cn_if = &our_conn_if;
     lsquic_mm_init(&tobjs->eng_pub.enp_mm);
@@ -419,7 +413,7 @@ init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
                                          LSQUIC_DF_MAX_HEADER_SETS_CLIENT;
     tobjs->eng_pub.enp_hsi_if = &tobjs->hsi_if;
     lsquic_send_ctl_init(&tobjs->send_ctl, &tobjs->alset, &tobjs->eng_pub,
-                                    &tobjs->ver_neg, &tobjs->conn_pub, flags);
+                                    &tobjs->ver_neg, &tobjs->conn_pub, 0);
     tobjs->send_ctl.sc_cc.cubic.cu_cwnd = ~0UL;
     tobjs->send_ctl.sc_cong_ctl = &tobjs->send_ctl.sc_cc.cubic;
     tobjs->stream_if = &stream_if;
@@ -427,16 +421,13 @@ init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
     s_abort_error.count = 0;
     s_abort_error.is_app = 0;
     s_abort_error.error_code = 0;
-    if (tobjs->lconn.cn_flags & LSCONN_IETF)
-    {
-        lsquic_qeh_init(&tobjs->qeh, &tobjs->lconn);
-        s = lsquic_qeh_settings(&tobjs->qeh, 0, 0, 0, 0);
-        assert(0 == s);
-        tobjs->conn_pub.u.ietf.qeh = &tobjs->qeh;
-        lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, server,
-                                                        &tobjs->eng_pub, 0, 0);
-        tobjs->conn_pub.u.ietf.qdh = &tobjs->qdh;
-    }
+    lsquic_qeh_init(&tobjs->qeh, &tobjs->lconn);
+    s = lsquic_qeh_settings(&tobjs->qeh, 0, 0, 0, 0);
+    assert(0 == s);
+    tobjs->conn_pub.qeh = &tobjs->qeh;
+    lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, server,
+                                                    &tobjs->eng_pub, 0, 0);
+    tobjs->conn_pub.qdh = &tobjs->qdh;
 }
 
 
@@ -444,11 +435,8 @@ static void
 deinit_test_objs (struct test_objs *tobjs)
 {
     assert(!lsquic_malo_first(tobjs->eng_pub.enp_mm.malo.stream_frame));
-    if (tobjs->lconn.cn_flags & LSCONN_IETF)
-    {
-        lsquic_qdh_cleanup(&tobjs->qdh);
-        lsquic_qeh_cleanup(&tobjs->qeh);
-    }
+    lsquic_qdh_cleanup(&tobjs->qdh);
+    lsquic_qeh_cleanup(&tobjs->qeh);
     lsquic_send_ctl_cleanup(&tobjs->send_ctl);
     lsquic_malo_destroy(tobjs->conn_pub.packet_out_malo);
     lsquic_mm_cleanup(&tobjs->eng_pub.enp_mm);
@@ -556,7 +544,7 @@ use_test_hset_if_with_qpack (struct test_objs *tobjs,
     lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn,
                         !!(tobjs->lconn.cn_flags & LSCONN_SERVER),
                         &tobjs->eng_pub, dyn_table_size, max_risked_streams);
-    tobjs->conn_pub.u.ietf.qdh = &tobjs->qdh;
+    tobjs->conn_pub.qdh = &tobjs->qdh;
 }
 
 
@@ -1043,7 +1031,6 @@ test_pwritev (enum lsquic_version version, int http, int sched_immed,
     /* Some values that are large enough: */
     const size_t buf_in_sz = MAX(n_packets * packet_sz, 0x1000),
                  buf_out_sz = (float) buf_in_sz * 1.1;
-    const int ietf = (1 << version) & LSQUIC_IETF_VERSIONS;
 
     s_snapshot_state = 0;
     s_ack_written = 0;
@@ -1091,21 +1078,12 @@ test_pwritev (enum lsquic_version version, int http, int sched_immed,
         tobjs.stream_if = &pwritev_stream_if;
     }
 
-    if (ietf)
-        stream = new_stream(&tobjs, 0, buf_out_sz);
-    else
-        stream = new_stream(&tobjs, 5, buf_out_sz);
+    stream = new_stream(&tobjs, 0, buf_out_sz);
 
     if (http)
     {
-        if (ietf)
-        {
-            s = lsquic_stream_send_headers(stream, &headers, 0);
-            assert(0 == s);
-        }
-        else
-            /* Model headers already flushed on the gQUIC headers stream. */
-            stream->stream_flags |= STREAM_HEADERS_SENT | STREAM_HDRS_FLUSHED;
+        s = lsquic_stream_send_headers(stream, &headers, 0);
+        assert(0 == s);
     }
 
     if (prologue_sz)
@@ -1137,26 +1115,12 @@ test_pwritev (enum lsquic_version version, int http, int sched_immed,
 
     assert(pwritev_stream_ctx.nw >= 0);
 
-    /* A zero-byte short write can leave an empty STREAM frame.  gQUIC
-     * requires FIN on such a frame.  Exercise the short-write case in
-     * lsquic_packet_out_turn_on_fin() before parsing it.
-     */
-    const int empty_legacy = !ietf && !prologue_sz && !pwritev_stream_ctx.nw
-                            && lsquic_send_ctl_n_scheduled(&tobjs.send_ctl);
-    if (empty_legacy)
-    {
-        assert(stream->tosend_off == 0);
-        assert(0 == lsquic_stream_shutdown(stream, 1));
-    }
-
     /* Verify written data: */
     nw = read_from_scheduled_packets(&tobjs.send_ctl, stream->id,
                                             buf_out, buf_out_sz, 0, &fin, 1);
-    if (empty_legacy)
-        assert(nw == 0 && fin);
     assert(nw <= buf_in_sz);
 
-    if (ietf && http)
+    if (http)
     {   /* Remove framing and verify contents */
         const unsigned char *src;
         unsigned char *dst;
@@ -1256,16 +1220,19 @@ main_test_pwritev_combo (int combo_start, int combo_end)
         {
             lsquic_stream_set_pwritev_params(combos[combo_idx].iovecs, combos[combo_idx].frames);
 
-            for (version = 0; version < N_LSQVER; ++version)
-                if ((1 << version) & LSQUIC_SUPPORTED_VERSIONS)
-                    for (http = 0; http < 2; ++http)
-                        for (sched_immed = 0; sched_immed <= 1; ++sched_immed)
-                            for (i = 0; i < sizeof(limits) / sizeof(limits[i]); ++i)
-                                for (j = 0; j < sizeof(packet_sz) / sizeof(packet_sz[0]); ++j)
-                                    for (k = 0; k < sizeof(prologues) / sizeof(prologues[0]); ++k)
-                                        for (n_packets = 1; n_packets < 21; ++n_packets)
-                                            test_pwritev(version, http, sched_immed,
-                                                    limits[i], packet_sz[j], prologues[k], n_packets);
+            for (version = 0; version < LSQVER_RESVED; ++version)
+                for (http = 0; http < 2; ++http)
+                    for (sched_immed = 0; sched_immed <= 1; ++sched_immed)
+                        for (i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i)
+                            for (j = 0; j < sizeof(packet_sz)
+                                                    / sizeof(packet_sz[0]); ++j)
+                                for (k = 0; k < sizeof(prologues)
+                                                    / sizeof(prologues[0]); ++k)
+                                    for (n_packets = 1; n_packets < 21;
+                                                                    ++n_packets)
+                                        test_pwritev(version, http, sched_immed,
+                                                limits[i], packet_sz[j],
+                                                prologues[k], n_packets);
         }
     }
 
@@ -1348,9 +1315,6 @@ fuzz_guided_pwritev_testing (const char *input)
 
     switch (buf[8] & 7)
     {
-    case 0: version = LSQVER_043; break;
-    case 1: version = LSQVER_046; break;
-    case 2: version = LSQVER_050; break;
     case 3: version = LSQVER_I002; break;
     case 4: version = LSQVER_ID29; break;
     default:

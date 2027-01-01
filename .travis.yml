@@ -30,8 +30,6 @@ install:
 before_script:
     - git clone https://boringssl.googlesource.com/boringssl
     - cd boringssl
-    # This is so that both GQUIC and IETF branches build.  Just picking
-    # a known good revision:
     - git checkout a2278d4d2cabe73f6663e3299ea7808edfa306b9
     - cmake .
     - make

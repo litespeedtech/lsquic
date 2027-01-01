@@ -123,8 +123,7 @@ Numbers in different spaces are not comparable.  During the handshake this
 can end a round at the wrong boundary or misplace ECN recovery and probe
 boundaries.  Samples are normally application-limited then, limiting the
 expected effect to early connection behavior.  Transport ECN validation
-still operates separately for each packet number space.  gQUIC has a single
-packet number space and is unaffected by this limitation.
+still operates separately for each packet number space.
 
 Unavailable draft behavior
 ==========================

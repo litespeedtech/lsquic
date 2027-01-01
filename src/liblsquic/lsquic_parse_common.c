@@ -1,5 +1,6 @@
 /* Copyright (c) 2017 - 2026 LiteSpeed Technologies Inc.  See LICENSE. */
-#include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/queue.h>
 #include <sys/types.h>
@@ -13,202 +14,34 @@
 #include "lsquic_parse.h"
 #include "lsquic_enc_sess.h"
 #include "lsquic_version.h"
-#include "lsquic_qtags.h"
-
-
-static int
-parse_ietf_v1_or_Q046plus_long_begin (struct lsquic_packet_in *packet_in,
-                size_t length, int is_server, unsigned cid_len,
-                struct packin_parse_state *state)
-{
-    enum lsquic_version version;
-    if (length < 6)
-        return -1;
-    version = lsquic_tag2ver_fast(packet_in->pi_data + 1);
-    if (version != N_LSQVER)
-    {
-        packet_in->pi_version = version;
-        packet_in->pi_flags |= PI_VER_PARSED;
-    }
-    switch (version)
-    {
-    case LSQVER_046:
-        return lsquic_Q046_parse_packet_in_long_begin(packet_in, length,
-                                                is_server, cid_len, state);
-    case LSQVER_050:
-        return lsquic_Q050_parse_packet_in_long_begin(packet_in, length,
-                                                is_server, cid_len, state);
-    default:
-        return lsquic_ietf_v1_parse_packet_in_long_begin(packet_in, length,
-                                                is_server, cid_len, state);
-    }
-}
-
-
-static int (* const parse_begin_funcs[32]) (struct lsquic_packet_in *,
-                size_t length, int is_server, unsigned cid_len,
-                struct packin_parse_state *) =
-{
-    /* Xs vary, Gs are iGnored: */
-#define PBEL(mask) [(mask) >> 3]
-    /* 1X11 XGGG: */
-    PBEL(0x80|0x40|0x20|0x10|0x08)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x00|0x20|0x10|0x08)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x40|0x20|0x10|0x00)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x00|0x20|0x10|0x00)  = parse_ietf_v1_or_Q046plus_long_begin,
-    /* 1X00 XGGG: */
-    PBEL(0x80|0x40|0x00|0x00|0x08)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x00|0x00|0x00|0x08)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x40|0x00|0x00|0x00)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x00|0x00|0x00|0x00)  = parse_ietf_v1_or_Q046plus_long_begin,
-    /* 1X01 XGGG: */
-    PBEL(0x80|0x40|0x00|0x10|0x08)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x00|0x00|0x10|0x08)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x40|0x00|0x10|0x00)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x00|0x00|0x10|0x00)  = parse_ietf_v1_or_Q046plus_long_begin,
-    /* 1X10 XGGG: */
-    PBEL(0x80|0x40|0x20|0x00|0x08)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x00|0x20|0x00|0x08)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x40|0x20|0x00|0x00)  = parse_ietf_v1_or_Q046plus_long_begin,
-    PBEL(0x80|0x00|0x20|0x00|0x00)  = parse_ietf_v1_or_Q046plus_long_begin,
-    /* 01XX XGGG */
-    PBEL(0x00|0x40|0x00|0x00|0x00)  = lsquic_ietf_v1_parse_packet_in_short_begin,
-    PBEL(0x00|0x40|0x00|0x00|0x08)  = lsquic_ietf_v1_parse_packet_in_short_begin,
-    PBEL(0x00|0x40|0x00|0x10|0x00)  = lsquic_ietf_v1_parse_packet_in_short_begin,
-    PBEL(0x00|0x40|0x00|0x10|0x08)  = lsquic_ietf_v1_parse_packet_in_short_begin,
-    PBEL(0x00|0x40|0x20|0x00|0x00)  = lsquic_ietf_v1_parse_packet_in_short_begin,
-    PBEL(0x00|0x40|0x20|0x00|0x08)  = lsquic_ietf_v1_parse_packet_in_short_begin,
-    PBEL(0x00|0x40|0x20|0x10|0x00)  = lsquic_ietf_v1_parse_packet_in_short_begin,
-    PBEL(0x00|0x40|0x20|0x10|0x08)  = lsquic_ietf_v1_parse_packet_in_short_begin,
-    /* 00XX 0GGG */
-    PBEL(0x00|0x00|0x00|0x00|0x00)  = lsquic_Q046_parse_packet_in_short_begin,
-    PBEL(0x00|0x00|0x00|0x10|0x00)  = lsquic_Q046_parse_packet_in_short_begin,
-    PBEL(0x00|0x00|0x20|0x00|0x00)  = lsquic_Q046_parse_packet_in_short_begin,
-    PBEL(0x00|0x00|0x20|0x10|0x00)  = lsquic_Q046_parse_packet_in_short_begin,
-    /* 00XX 1GGG */
-    PBEL(0x00|0x00|0x00|0x00|0x08)  = lsquic_gquic_parse_packet_in_begin,
-    PBEL(0x00|0x00|0x00|0x10|0x08)  = lsquic_gquic_parse_packet_in_begin,
-    PBEL(0x00|0x00|0x20|0x00|0x08)  = lsquic_gquic_parse_packet_in_begin,
-    PBEL(0x00|0x00|0x20|0x10|0x08)  = lsquic_gquic_parse_packet_in_begin,
-#undef PBEL
-};
 
 
 int
-lsquic_parse_packet_in_server_begin (struct lsquic_packet_in *packet_in,
-                    size_t length, int is_server_UNUSED, unsigned cid_len,
-                    struct packin_parse_state *state)
-{
-    if (length)
-        return parse_begin_funcs[ packet_in->pi_data[0] >> 3 ](
-                                    packet_in, length, 1, cid_len, state);
-    else
-        return -1;
-
-}
-
-
-int
-lsquic_parse_packet_in_begin (lsquic_packet_in_t *packet_in, size_t length,
+lsquic_parse_packet_in_begin (struct lsquic_packet_in *packet_in, size_t length,
             int is_server, unsigned cid_len, struct packin_parse_state *state)
 {
-    if (length > 0)
-    {
-        switch (packet_in->pi_data[0] & 0xC0)
-        {
-        case 0xC0:
-        case 0x80:
-            return parse_ietf_v1_or_Q046plus_long_begin(packet_in,
-                                        length, is_server, cid_len, state);
-        case 0x00:
-            return lsquic_gquic_parse_packet_in_begin(packet_in, length,
+    if (!length)
+        return -1;
+    else if (packet_in->pi_data[0] & 0x80)
+        return lsquic_ietf_v1_parse_packet_in_long_begin(packet_in, length,
                                                     is_server, cid_len, state);
-        default:
-            return lsquic_ietf_v1_parse_packet_in_short_begin(packet_in,
-                                        length, is_server, cid_len, state);
-        }
-    }
+    else if ((packet_in->pi_data[0] & 0x40) && cid_len <= MAX_CID_LEN)
+        return lsquic_ietf_v1_parse_packet_in_short_begin(packet_in, length,
+                                                    is_server, cid_len, state);
     else
         return -1;
 }
 
 
-int
-lsquic_ietf_v1_parse_packet_in_begin (struct lsquic_packet_in *packet_in,
-            size_t length, int is_server, unsigned cid_len,
-            struct packin_parse_state *state)
-{
-    if (length > 0)
-    {
-        if (0 == (packet_in->pi_data[0] & 0x80))
-            return lsquic_ietf_v1_parse_packet_in_short_begin(packet_in, length,
-                                                    is_server, cid_len, state);
-        else
-            return lsquic_ietf_v1_parse_packet_in_long_begin(packet_in, length,
-                                                    is_server, cid_len, state);
-    }
-    else
-        return -1;
-}
-
-
-int
-lsquic_Q046_parse_packet_in_begin (struct lsquic_packet_in *packet_in,
-            size_t length, int is_server, unsigned cid_len,
-            struct packin_parse_state *state)
-{
-    assert(!is_server);
-    assert(cid_len == GQUIC_CID_LEN);
-    if (length > 0)
-    {
-        if (0 == (packet_in->pi_data[0] & 0x80))
-            return lsquic_ietf_v1_parse_packet_in_short_begin(packet_in, length,
-                                    is_server, is_server ? cid_len : 0, state);
-        else
-            return lsquic_Q046_parse_packet_in_long_begin(packet_in, length,
-                                                    is_server, cid_len, state);
-    }
-    else
-        return -1;
-}
-
-
-int
-lsquic_Q050_parse_packet_in_begin (struct lsquic_packet_in *packet_in,
-            size_t length, int is_server, unsigned cid_len,
-            struct packin_parse_state *state)
-{
-    assert(!is_server);
-    assert(cid_len == GQUIC_CID_LEN);
-    if (length > 0)
-    {
-        if (0 == (packet_in->pi_data[0] & 0x80))
-            return lsquic_ietf_v1_parse_packet_in_short_begin(packet_in, length,
-                                    is_server, is_server ? cid_len : 0, state);
-        else
-            return lsquic_Q050_parse_packet_in_long_begin(packet_in, length,
-                                                    is_server, cid_len, state);
-    }
-    else
-        return -1;
-}
-
-
-/* TODO This function uses the full packet parsing functionality to get at
- * the CID.  This is an overkill and could be optimized -- at the cost of
- * some code duplication, of course.
- */
 int
 lsquic_cid_from_packet (const unsigned char *buf, size_t bufsz,
                                                             lsquic_cid_t *cid)
 {
-    struct lsquic_packet_in packet_in;
-    struct packin_parse_state pps;
-    int s;
+    struct lsquic_packet_in packet_in = { .pi_data = (unsigned char *) buf };
+    struct packin_parse_state state;
 
-    packet_in.pi_data = (unsigned char *) buf;
-    s = lsquic_parse_packet_in_server_begin(&packet_in, bufsz, 1, 8, &pps);
-    if (0 == s && (packet_in.pi_flags & PI_CONN_ID))
+    if (0 == lsquic_parse_packet_in_begin(&packet_in, bufsz, 1, 8, &state)
+                                        && (packet_in.pi_flags & PI_CONN_ID))
     {
         *cid = packet_in.pi_dcid;
         return 0;
@@ -222,117 +55,154 @@ int
 lsquic_dcid_from_packet (const unsigned char *buf, size_t bufsz,
                                 unsigned server_cid_len, uint8_t *cid_len)
 {
-    const unsigned char *p;
-    unsigned dcil, scil;
+    if (!bufsz)
+        return -1;
+    else if (buf[0] & 0x80)
+    {
+        /* The SCID length must follow the DCID. */
+        if (bufsz < 7 || buf[5] > MAX_CID_LEN || buf[5] > bufsz - 7)
+            return -1;
+        *cid_len = buf[5];
+        return 6;
+    }
+    else if ((buf[0] & 0x40) && server_cid_len <= MAX_CID_LEN
+                                                && server_cid_len < bufsz)
+    {
+        *cid_len = server_cid_len;
+        return 1;
+    }
+    else
+        return -1;
+}
 
-    if (bufsz < 9)
+
+static const char *const ecn2str[4] =
+{
+    [ECN_NOT_ECT]   = "",
+    [ECN_ECT0]      = "ECT(0)",
+    [ECN_ECT1]      = "ECT(1)",
+    [ECN_CE]        = "CE",
+};
+
+
+void
+lsquic_acki2str (const struct ack_info *acki, char *buf, size_t bufsz)
+{
+    size_t off, nw;
+    enum ecn ecn;
+    unsigned n;
+
+    off = 0;
+    for (n = 0; n < acki->n_ranges; ++n)
+    {
+        nw = snprintf(buf + off, bufsz - off, "[%"PRIu64"-%"PRIu64"]",
+                acki->ranges[n].high, acki->ranges[n].low);
+        if (nw > bufsz - off)
+            return;
+        off += nw;
+    }
+
+    if (acki->flags & AI_TRUNCATED)
+    {
+        nw = snprintf(buf + off, bufsz - off, RANGES_TRUNCATED_STR);
+        if (nw > bufsz - off)
+            return;
+        off += nw;
+    }
+
+    if (acki->flags & AI_ECN)
+    {
+        for (ecn = 1; ecn <= 3; ++ecn)
+        {
+            nw = snprintf(buf + off, bufsz - off, " %s: %"PRIu64"%.*s",
+                        ecn2str[ecn], acki->ecn_counts[ecn], ecn < 3, ";");
+            if (nw > bufsz - off)
+                return;
+            off += nw;
+        }
+    }
+}
+
+
+/* `dst' serves both as source and destination.  `src' is the new frame */
+int
+lsquic_merge_acks (struct ack_info *dst, const struct ack_info *src)
+{
+    const struct lsquic_packno_range *a, *a_end, *b, *b_end, **p;
+    struct lsquic_packno_range *out, *out_end;
+    unsigned i;
+    int ok;
+    struct lsquic_packno_range out_ranges[256];
+
+    if (!(dst->n_ranges && src->n_ranges))
         return -1;
 
-    switch (buf[0] >> 3)
+    a = dst->ranges;
+    a_end = a + dst->n_ranges;
+    b = src->ranges;
+    b_end = b + src->n_ranges;
+    out = out_ranges;
+    out_end = out + sizeof(out_ranges) / sizeof(out_ranges[0]);
+
+    if (a->high >= b->high)
+        *out = *a;
+    else
+        *out = *b;
+
+    while (1)
     {
-    /* Xs vary, Gs are iGnored: */
-    /* 1X11 XGGG: */
-    /*
-    case (0x80|0x40|0x20|0x10|0x08) >> 3:
-    case (0x80|0x00|0x20|0x10|0x08) >> 3:
-    case (0x80|0x40|0x20|0x10|0x00) >> 3:
-    case (0x80|0x00|0x20|0x10|0x00) >> 3:
-    */
-  Q046_long:
-        /* lsquic_Q046_parse_packet_in_long_begin */
-        if (bufsz < 14)
-            return -1;
-        p = buf + 5;
-        dcil = p[0] >> 4;
-        if (dcil)
-            dcil += 3;
-        scil = p[0] & 0xF;
-        if (scil)
-            scil += 3;
-        ++p;
-        if (dcil == GQUIC_CID_LEN && scil == 0)
+        if (a < a_end && b < b_end)
         {
-            *cid_len = GQUIC_CID_LEN;
-            return (unsigned) (p - buf);
+            if (a->high >= b->high)
+                p = &a;
+            else
+                p = &b;
         }
+        else if (a < a_end)
+            p = &a;
+        else if (b < b_end)
+            p = &b;
+        else
+        {
+            ++out;
+            break;
+        }
+
+        if ((*p)->high + 1 >= out->low)
+        {
+            /* A range may lie wholly inside the output range */
+            if ((*p)->low < out->low)
+                out->low = (*p)->low;
+        }
+        else if (out + 1 < out_end)
+            *++out = **p;
         else
             return -1;
-    /* 1X00 XGGG: */
-    /*
-    case (0x80|0x40|0x00|0x00|0x08) >> 3:
-    case (0x80|0x00|0x00|0x00|0x08) >> 3:
-    case (0x80|0x40|0x00|0x00|0x00) >> 3:
-    case (0x80|0x00|0x00|0x00|0x00) >> 3:
-    case (0x80|0x40|0x00|0x10|0x08) >> 3:
-    case (0x80|0x00|0x00|0x10|0x08) >> 3:
-    case (0x80|0x40|0x00|0x10|0x00) >> 3:
-    case (0x80|0x00|0x00|0x10|0x00) >> 3:
-    case (0x80|0x40|0x20|0x00|0x08) >> 3:
-    case (0x80|0x00|0x20|0x00|0x08) >> 3:
-    case (0x80|0x40|0x20|0x00|0x00) >> 3:
-    case (0x80|0x00|0x20|0x00|0x00) >> 3:
-    */
-    default:
-        /* parse_ietf_v1_or_Q046plus_long_begin */
-        if (buf[4] == (unsigned) '6')
-            goto Q046_long;
-        /* lsquic_Q050_parse_packet_in_long_begin or
-            lsquic_ietf_v1_parse_packet_in_long_begin */
-        if (bufsz < 14)
-            return -1;
-        dcil = buf[5];
-        if (dcil <= MAX_CID_LEN && 6 + dcil < bufsz)
-        {
-            *cid_len = dcil;
-            return 6;
-        }
-        else
-            return -1;
-    /* 01XX XGGG */
-    case (0x00|0x40|0x00|0x00|0x00) >> 3:
-    case (0x00|0x40|0x00|0x00|0x08) >> 3:
-    case (0x00|0x40|0x00|0x10|0x00) >> 3:
-    case (0x00|0x40|0x00|0x10|0x08) >> 3:
-    case (0x00|0x40|0x20|0x00|0x00) >> 3:
-    case (0x00|0x40|0x20|0x00|0x08) >> 3:
-    case (0x00|0x40|0x20|0x10|0x00) >> 3:
-    case (0x00|0x40|0x20|0x10|0x08) >> 3:
-        /* lsquic_ietf_v1_parse_packet_in_short_begin */
-        if (1 + server_cid_len <= bufsz)
-        {
-            *cid_len = server_cid_len;
-            return 1;
-        }
-        else
-            return -1;
-    /* 00XX 0GGG */
-    case (0x00|0x00|0x00|0x00|0x00) >> 3:
-    case (0x00|0x00|0x00|0x10|0x00) >> 3:
-    case (0x00|0x00|0x20|0x00|0x00) >> 3:
-    case (0x00|0x00|0x20|0x10|0x00) >> 3:
-        /* lsquic_Q046_parse_packet_in_short_begin */
-        if (1 + server_cid_len <= bufsz && (buf[0] & 0x40))
-        {
-            *cid_len = server_cid_len;
-            return 1;
-        }
-        else
-            return -1;
-    /* 00XX 1GGG */
-    case (0x00|0x00|0x00|0x00|0x08) >> 3:
-    case (0x00|0x00|0x00|0x10|0x08) >> 3:
-    case (0x00|0x00|0x20|0x00|0x08) >> 3:
-    case (0x00|0x00|0x20|0x10|0x08) >> 3:
-        /* lsquic_gquic_parse_packet_in_begin */
-        if (1 + GQUIC_CID_LEN <= bufsz
-                        && (buf[0] & PACKET_PUBLIC_FLAGS_8BYTE_CONNECTION_ID))
-        {
-            *cid_len = server_cid_len;
-            return 1;
-        }
+        ++*p;
+    }
+
+    if (src->flags & AI_ECN)
+    {
+        /* New ACK frame (src) should not contain ECN counts that are smaller
+         * than previous ACK frame, otherwise we cannot merge.
+         */
+        ok = 1;
+        for (i = 0; i < sizeof(src->ecn_counts)
+                                        / sizeof(src->ecn_counts[0]); ++i)
+            ok &= dst->ecn_counts[i] <= src->ecn_counts[i];
+        if (ok)
+            for (i = 0; i < sizeof(src->ecn_counts)
+                                            / sizeof(src->ecn_counts[0]); ++i)
+                dst->ecn_counts[i] = src->ecn_counts[i];
         else
             return -1;
     }
+    dst->flags |= src->flags;
+    dst->lack_delta = src->lack_delta;
+    dst->n_ranges = out - out_ranges;
+    memcpy(dst->ranges, out_ranges, sizeof(out_ranges[0]) * dst->n_ranges);
+
+    return 0;
 }
 
 

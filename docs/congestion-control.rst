@@ -121,8 +121,8 @@ Build and Loopback Transfer
 ---------------------------
 
 The following commands use a Unix shell, a C/C++ toolchain, CMake, Perl,
-zlib, libevent, and a built QUIC-capable BoringSSL or OpenSSL library.
-Initialize the HPACK/QPACK submodules as described in :doc:`gettingstarted`.
+zlib, libevent, and BoringSSL.
+Initialize the ls-qpack submodule as described in :doc:`gettingstarted`.
 The ``openssl`` command-line tool is also needed for the temporary test
 certificate.  From the repository root, build the examples in a fresh
 directory, replacing the TLS library path below:

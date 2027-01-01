@@ -2,11 +2,8 @@
 /*
  * lsquic_conn.h -- Connection interface
  *
- * There are two types of connections: full (lsquic_full_conn.h) and mini
- * (lsquic_mini_conn.h).  The function pointers and struct in this header
- * file provide a unified interface engine.c can use to interact with
- * either of the connection types.  For this to work, struct lsquic_conn
- * must be the first element of struct full_conn and struct mini_conn.
+ * The engine uses the same interface for mini, full, and evanescent
+ * connections.  Each implementation embeds struct lsquic_conn first.
  */
 #ifndef LSQUIC_CONN_H
 #define LSQUIC_CONN_H
@@ -45,7 +42,6 @@ enum lsquic_conn_flags {
     LSCONN_HANDSHAKE_DONE = (1 << 6),
     LSCONN_CLOSING        = (1 << 7),
     LSCONN_PEER_GOING_AWAY= (1 << 8),
-    LSCONN_TCID0          = (1 << 9),
     LSCONN_VER_SET        = (1 <<10),   /* cn_version is set */
     LSCONN_EVANESCENT     = (1 <<11),   /* evanescent connection */
     LSCONN_TICKABLE       = (1 <<12),   /* Connection is in the Tickable Queue */
@@ -59,7 +55,6 @@ enum lsquic_conn_flags {
     LSCONN_SKIP_ON_PROC   = (1 <<20),
     LSCONN_UNUSED_21      = (1 <<21),
     LSCONN_SERVER         = (1 <<22),
-    LSCONN_IETF           = (1 <<23),
     LSCONN_RETRY_CONN     = (1 <<24),   /* This is a retry connection */
     LSCONN_VER_UPDATED    = (1 <<25),
     LSCONN_NO_BL          = (1 <<26),
@@ -181,11 +176,6 @@ struct conn_iface
     int
     (*ci_is_push_enabled) (struct lsquic_conn *);
 
-    /* Optional: only used by gQUIC frames reader */
-    /* If stream is already closed, NULL is returned */
-    struct lsquic_stream *
-    (*ci_get_stream_by_id) (struct lsquic_conn *, lsquic_stream_id_t stream_id);
-
     struct lsquic_engine *
     (*ci_get_engine) (struct lsquic_conn *);
 
@@ -203,18 +193,6 @@ struct conn_iface
 
     void
     (*ci_stateless_reset) (struct lsquic_conn *);
-
-    int
-    (*ci_crypto_keysize) (const struct lsquic_conn *);
-
-    int
-    (*ci_crypto_alg_keysize) (const struct lsquic_conn *);
-
-    enum lsquic_crypto_ver
-    (*ci_crypto_ver) (const struct lsquic_conn *);
-
-    const char *
-    (*ci_crypto_cipher) (const struct lsquic_conn *);
 
     int
     (*ci_push_stream) (struct lsquic_conn *, void *hset, struct lsquic_stream *,
@@ -346,10 +324,8 @@ struct lsquic_conn
     void                        *cn_enc_session;
     const struct enc_session_funcs_common
                                 *cn_esf_c;
-    union {
-        const struct enc_session_funcs_gquic   *g;
-        const struct enc_session_funcs_iquic   *i;
-    }                            cn_esf;
+    const struct enc_session_funcs_iquic
+                                *cn_esf;
 #define cn_cid cn_cces[0].cce_cid
     STAILQ_ENTRY(lsquic_conn)    cn_next_closed_conn;
     /* This and cn_next_closed_conn could be made into a union, as new full
@@ -410,9 +386,6 @@ lsquic_conn_copy_and_release_pi_data (const lsquic_conn_t *conn,
 
 void
 lsquic_generate_cid (lsquic_cid_t *cid, size_t len);
-
-void
-lsquic_generate_cid_gquic (lsquic_cid_t *cid);
 
 void
 lsquic_generate_scid (void *, struct lsquic_conn *lconn, uint8_t *scid,

@@ -126,7 +126,7 @@ send_ctl_init_bw_sampler (struct lsquic_send_ctl *ctl)
     if (!(ctl->sc_flags & SC_BW_SAMPLER_INIT))
     {
         lsquic_bw_sampler_init(&ctl->sc_bw_sampler, ctl->sc_conn_pub->lconn,
-                               ctl->sc_retx_frames);
+                               IQUIC_FRAME_RETX_MASK);
         ctl->sc_flags |= SC_BW_SAMPLER_INIT;
     }
 }
@@ -279,7 +279,7 @@ LSQUIC_TEST_WEAK
 enum packno_bits
 lsquic_send_ctl_guess_packno_bits (lsquic_send_ctl_t *ctl)
 {
-    return PACKNO_BITS_1;   /* This is 2 bytes in both GQUIC and IQUIC */
+    return PACKNO_BITS_1;
 }
 
 
@@ -306,7 +306,7 @@ static int
 send_ctl_packet_needs_retx_tracking (const struct lsquic_send_ctl *ctl,
                                      const struct lsquic_packet_out *packet_out)
 {
-    return (packet_out->po_frame_types & ctl->sc_retx_frames)
+    return (packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK)
                                 || (packet_out->po_flags & PO_BW_PROBE_FILL);
 }
 
@@ -351,7 +351,7 @@ send_ctl_last_unacked_retx_packet (const struct lsquic_send_ctl *ctl,
     TAILQ_FOREACH_REVERSE(packet_out, &ctl->sc_unacked_packets[pns],
                                             lsquic_packets_tailq, po_next)
         if (0 == (packet_out->po_flags & (PO_LOSS_REC|PO_POISON))
-                && (packet_out->po_frame_types & ctl->sc_retx_frames)
+                && (packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK)
                 && !(packet_out->po_flags & PO_BW_PROBE_FILL))
             return packet_out;
     return NULL;
@@ -364,7 +364,7 @@ have_unacked_handshake_packets (const lsquic_send_ctl_t *ctl)
     const lsquic_packet_out_t *packet_out;
     enum packnum_space pns;
 
-    for (pns = ctl->sc_flags & SC_IETF ? PNS_INIT : PNS_APP; pns < N_PNS; ++pns)
+    for (pns = PNS_INIT; pns < N_PNS; ++pns)
         TAILQ_FOREACH(packet_out, &ctl->sc_unacked_packets[pns], po_next)
             if (packet_out->po_flags & PO_HELLO)
                 return 1;
@@ -484,16 +484,6 @@ retx_alarm_rings (enum alarm_id al_id, void *ctx, lsquic_time_t expiry, lsquic_t
 }
 
 
-static lsquic_packno_t
-first_packno (const struct lsquic_send_ctl *ctl)
-{
-    if (ctl->sc_flags & SC_IETF)
-        return 0;
-    else
-        return 1;
-}
-
-
 static void
 send_ctl_pick_initial_packno (struct lsquic_send_ctl *ctl)
 {
@@ -511,7 +501,7 @@ send_ctl_pick_initial_packno (struct lsquic_send_ctl *ctl)
     }
     else
 #endif
-    ctl->sc_cur_packno = first_packno(ctl) - 1;
+        ctl->sc_cur_packno = UINT64_MAX;
 }
 
 
@@ -585,7 +575,7 @@ lsquic_send_ctl_init (lsquic_send_ctl_t *ctl, struct lsquic_alarmset *alset,
     ctl->sc_alset = alset;
     ctl->sc_ver_neg = ver_neg;
     ctl->sc_conn_pub = conn_pub;
-    assert(!(flags & ~(SC_IETF|SC_NSTP|SC_ECN)));
+    assert(!(flags & ~SC_ECN));
     ctl->sc_flags = flags;
     send_ctl_pick_initial_packno(ctl);
     if (enpub->enp_settings.es_pace_packets)
@@ -596,14 +586,10 @@ lsquic_send_ctl_init (lsquic_send_ctl_t *ctl, struct lsquic_alarmset *alset,
         ctl->sc_ecn = ECN_NOT_ECT;
     for (i = 0; i < N_PNS; ++i)
         ctl->sc_ecn_largest_acked[i] = UINT64_MAX;
-    if (flags & SC_IETF)
-        ctl->sc_retx_frames = IQUIC_FRAME_RETX_MASK;
-    else
-        ctl->sc_retx_frames = GQUIC_FRAME_RETRANSMITTABLE_MASK;
     lsquic_alarmset_init_alarm(alset, AL_RETX_INIT, retx_alarm_rings, ctl);
     lsquic_alarmset_init_alarm(alset, AL_RETX_HSK, retx_alarm_rings, ctl);
     lsquic_alarmset_init_alarm(alset, AL_RETX_APP, retx_alarm_rings, ctl);
-    lsquic_senhist_init(&ctl->sc_senhist, ctl->sc_flags & SC_IETF);
+    lsquic_senhist_init(&ctl->sc_senhist);
 #ifndef NDEBUG
     /* TODO: the logic to select the "previously sent" packno should not be
      * duplicated here and in lsquic_senhist_init()...
@@ -630,8 +616,7 @@ lsquic_send_ctl_init (lsquic_send_ctl_t *ctl, struct lsquic_alarmset *alset,
     LSQ_DEBUG("sanity checks enabled");
 #endif
     ctl->sc_gap = UINT64_MAX - 1 /* Can't have +1 == 0 */;
-    if ((ctl->sc_conn_pub->lconn->cn_flags & (LSCONN_IETF|LSCONN_SERVER))
-                                                == (LSCONN_IETF|LSCONN_SERVER))
+    if (ctl->sc_conn_pub->lconn->cn_flags & LSCONN_SERVER)
         ctl->sc_can_send = send_ctl_can_send_pre_hsk;
     else
         ctl->sc_can_send = send_ctl_can_send;
@@ -778,10 +763,7 @@ set_retx_alarm (struct lsquic_send_ctl *ctl, enum packnum_space pns,
     switch (rm)
     {
     case RETX_MODE_HANDSHAKE:
-    /* Google QUIC handshake retransmission timeout (not used for IETF QUIC).
-     * Based on draft-iyengar-quic-loss-recovery-01 (pre-IETF).
-     * IETF QUIC uses PTO algorithm from RFC 9002 Section 6.2 instead.
-     *
+        /* Back off the handshake timer while CRYPTO data is outstanding.
      *  if (handshake packets are outstanding):
      *      alarm_duration = max(1.5 * smoothed_rtt, 10ms) << handshake_count;
      *      handshake_count++;
@@ -1548,7 +1530,7 @@ send_ctl_handle_regular_lost_packet (struct lsquic_send_ctl *ctl,
     loss_record = NULL;
     if (reason == PLR_PROBE)
     {
-        assert(packet_out->po_frame_types & ctl->sc_retx_frames);
+        assert(packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK);
         loss_record = send_ctl_record_loss(ctl, packet_out);
         if (!loss_record)
             /* Leave the original in flight so its state and number survive. */
@@ -1587,7 +1569,7 @@ send_ctl_handle_regular_lost_packet (struct lsquic_send_ctl *ctl,
         lsquic_send_ctl_disable_ecn(ctl);
     }
 
-    if (packet_out->po_frame_types & ctl->sc_retx_frames)
+    if (packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK)
     {
         LSQ_DEBUG("lost retransmittable packet #%"PRIu64,
                                                     packet_out->po_packno);
@@ -1690,7 +1672,7 @@ largest_retx_packet_number (const struct lsquic_send_ctl *ctl,
         if (0 == (packet_out->po_flags & (PO_POISON|PO_BW_PROBE_FILL))
                 && (!(packet_out->po_flags & PO_LOSS_REC)
                     || (packet_out->po_lflags & POL_TLP_PENDING))
-                && (packet_out->po_frame_types & ctl->sc_retx_frames))
+                && (packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK))
             return packet_out->po_packno;
     }
     return 0;
@@ -1763,12 +1745,8 @@ send_ctl_detect_losses (struct lsquic_send_ctl *ctl, enum packnum_space pns,
             continue;
         }
 
-        /* Probe-fill packets are never retransmitted.  In gQUIC, their PING
-         * frame is retransmittable, so they have to be excluded explicitly
-         * here and below to make gQUIC behave like IETF QUIC.
-         */
         if (largest_retx_packno
-            && (packet_out->po_frame_types & ctl->sc_retx_frames)
+            && (packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK)
             && 0 == (packet_out->po_flags & (PO_MTU_PROBE|PO_BW_PROBE_FILL))
             && largest_retx_packno <= ctl->sc_largest_acked_packno)
         {
@@ -1791,7 +1769,7 @@ send_ctl_detect_losses (struct lsquic_send_ctl *ctl, enum packnum_space pns,
         {
             LSQ_DEBUG("loss by sent time detected: packet #%"PRIu64,
                                                     packet_out->po_packno);
-            if ((packet_out->po_frame_types & ctl->sc_retx_frames)
+            if ((packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK)
                     && !(packet_out->po_lflags & POL_TLP_PENDING)
                     && 0 == (packet_out->po_flags
                                         & (PO_MTU_PROBE|PO_BW_PROBE_FILL)))
@@ -1863,7 +1841,6 @@ lsquic_send_ctl_got_ack (lsquic_send_ctl_t *ctl,
     const struct lsquic_packno_range *range =
                                     &acki->ranges[ acki->n_ranges - 1 ];
     lsquic_packet_out_t *packet_out, *next;
-    lsquic_packno_t smallest_unacked;
     lsquic_packno_t prev_largest_acked;
     lsquic_packno_t ack2ed[2];
     unsigned packet_sz;
@@ -1916,9 +1893,6 @@ lsquic_send_ctl_got_ack (lsquic_send_ctl_t *ctl,
 
     if (UNLIKELY(!packet_out))
         goto no_unacked_packets;
-
-    smallest_unacked = packet_out->po_packno;
-    LSQ_DEBUG("Smallest unacked: %"PRIu64, smallest_unacked);
 
     ack2ed[1] = 0;
 
@@ -2043,7 +2017,7 @@ lsquic_send_ctl_got_ack (lsquic_send_ctl_t *ctl,
     }
     lsquic_send_ctl_sanity_check(ctl);
 
-    if ((ctl->sc_flags & SC_NSTP) && ack2ed[1] > ctl->sc_largest_ack2ed[pns])
+    if (ack2ed[1] > ctl->sc_largest_ack2ed[pns])
         ctl->sc_largest_ack2ed[pns] = ack2ed[1];
 
     if (ctl->sc_n_in_flight_retx == 0)
@@ -2106,18 +2080,7 @@ lsquic_send_ctl_got_ack (lsquic_send_ctl_t *ctl,
         lsquic_send_ctl_disable_ecn(ctl);
     }
 
-  update_n_stop_waiting:
-    if (!(ctl->sc_flags & (SC_NSTP|SC_IETF)))
-    {
-        if (smallest_unacked > smallest_acked(acki))
-            /* Peer is acking packets that have been acked already.  Schedule
-             * ACK and STOP_WAITING frame to chop the range if we get two of
-             * these in a row.
-             */
-            ++ctl->sc_n_stop_waiting;
-        else
-            ctl->sc_n_stop_waiting = 0;
-    }
+  end_ack:
     lsquic_send_ctl_sanity_check(ctl);
     if (ctl->sc_ci->cci_end_ack)
         ctl->sc_ci->cci_end_ack(CGP(ctl), ctl->sc_bytes_unacked_all);
@@ -2126,9 +2089,8 @@ lsquic_send_ctl_got_ack (lsquic_send_ctl_t *ctl,
     return 0;
 
   no_unacked_packets:
-    smallest_unacked = lsquic_senhist_largest(&ctl->sc_senhist) + 1;
     ctl->sc_flags |= SC_WAS_QUIET;
-    goto update_n_stop_waiting;
+    goto end_ack;
 }
 
 
@@ -2142,12 +2104,12 @@ lsquic_send_ctl_smallest_unacked (lsquic_send_ctl_t *ctl)
      * on purpose).  Thus, the first packet on the unacked packets list has
      * the smallest packet number of all packets on that list.
      */
-    for (pns = ctl->sc_flags & SC_IETF ? PNS_INIT : PNS_APP; pns < N_PNS; ++pns)
+    for (pns = PNS_INIT; pns < N_PNS; ++pns)
         if ((packet_out = TAILQ_FIRST(&ctl->sc_unacked_packets[pns])))
             /* We're OK with using a loss record */
             return packet_out->po_packno;
 
-    return lsquic_senhist_largest(&ctl->sc_senhist) + first_packno(ctl);
+    return lsquic_senhist_largest(&ctl->sc_senhist);
 }
 
 
@@ -2627,7 +2589,7 @@ lsquic_send_ctl_expire_all (lsquic_send_ctl_t *ctl)
 {
     enum packnum_space pns;
 
-    for (pns = ctl->sc_flags & SC_IETF ? PNS_INIT : PNS_APP; pns < N_PNS; ++pns)
+    for (pns = PNS_INIT; pns < N_PNS; ++pns)
     {
         lsquic_alarmset_unset(ctl->sc_alset, AL_RETX_INIT + pns);
         send_ctl_expire(ctl, pns, EXFI_ALL);
@@ -3005,10 +2967,10 @@ lsquic_send_ctl_have_outgoing_retx_frames (const lsquic_send_ctl_t *ctl)
 {
     const lsquic_packet_out_t *packet_out;
     TAILQ_FOREACH(packet_out, &ctl->sc_scheduled_packets, po_next)
-        if (packet_out->po_frame_types & ctl->sc_retx_frames)
+        if (packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK)
             return 1;
     TAILQ_FOREACH(packet_out, &ctl->sc_tosplit_packets, po_next)
-        if (packet_out->po_frame_types & ctl->sc_retx_frames)
+        if (packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK)
             return 1;
     return 0;
 }
@@ -3030,7 +2992,6 @@ send_ctl_set_packet_out_token (const struct lsquic_send_ctl *ctl,
     memcpy(token, ctl->sc_token, ctl->sc_token_sz);
     packet_out->po_token = token;
     packet_out->po_token_len = ctl->sc_token_sz;
-    packet_out->po_flags |= PO_NONCE;
     LSQ_DEBUG("set initial token on packet");
     return 0;
 }
@@ -3053,8 +3014,8 @@ send_ctl_allocate_packet (struct lsquic_send_ctl *ctl, enum packno_bits bits,
 
     packet_out = lsquic_packet_out_new(&ctl->sc_enpub->enp_mm,
                     ctl->sc_conn_pub->packet_out_malo,
-                    !(ctl->sc_flags & SC_TCID0), ctl->sc_conn_pub->lconn, bits,
-                    ctl->sc_ver_neg->vn_tag, NULL, path, hety,
+                    1, ctl->sc_conn_pub->lconn, bits,
+                    ctl->sc_ver_neg->vn_tag, path, hety,
                     pns == PNS_INIT ? ctl->sc_token_sz : 0);
     if (!packet_out)
         return NULL;
@@ -3264,8 +3225,8 @@ update_for_resending (lsquic_send_ctl_t *ctl, lsquic_packet_out_t *packet_out)
     }
     else
         packet_out->po_flags &= ~PO_SENT_SZ;
-    assert(packet_out->po_frame_types & ~BQUIC_FRAME_REGEN_MASK);
-    packet_out->po_frame_types &= ~BQUIC_FRAME_REGEN_MASK;
+    assert(packet_out->po_frame_types & ~IQUIC_FRAME_REGEN_MASK);
+    packet_out->po_frame_types &= ~IQUIC_FRAME_REGEN_MASK;
     packet_out->po_packno = packno;
     lsquic_packet_out_set_ecn(packet_out, ctl->sc_ecn);
 
@@ -3321,22 +3282,6 @@ lsquic_send_ctl_reschedule_packets (lsquic_send_ctl_t *ctl)
         LSQ_DEBUG("rescheduled %u packets", n);
 
     return n;
-}
-
-
-void
-lsquic_send_ctl_set_tcid0 (lsquic_send_ctl_t *ctl, int tcid0)
-{
-    if (tcid0)
-    {
-        LSQ_INFO("set TCID flag");
-        ctl->sc_flags |=  SC_TCID0;
-    }
-    else
-    {
-        LSQ_INFO("unset TCID flag");
-        ctl->sc_flags &= ~SC_TCID0;
-    }
 }
 
 
@@ -3727,26 +3672,31 @@ send_ctl_move_ack (struct lsquic_send_ctl *ctl, struct lsquic_packet_out *dst,
     const struct frame_rec *frec;
     assert(dst->po_data_sz == 0);
 
-    /* This checks that we only ever expect to move an ACK frame from one
-     * buffered packet to another.  We don't generate any other regen frame
-     * types in buffered packets.
+    /* This checks that we only ever expect to move an ACK frame and its
+     * optional TIMESTAMP from one buffered packet to another.  Each has
+     * its own frame record.
      */
-    assert(!(BQUIC_FRAME_REGEN_MASK & (1 << src->po_frame_types)
-                                                        & ~QUIC_FTBIT_ACK));
+    assert(!(IQUIC_FRAME_REGEN_MASK & src->po_frame_types
+                                & ~(QUIC_FTBIT_ACK | QUIC_FTBIT_TIMESTAMP)));
 
     if (lsquic_packet_out_avail(dst) >= src->po_regen_sz
                 && (frec = lsquic_pofi_first(&pofi, src), frec != NULL)
                     && frec->fe_frame_type == QUIC_FRAME_ACK)
     {
+        do
+        {
+            if (0 != lsquic_packet_out_add_frame(dst, &ctl->sc_enpub->enp_mm,
+                                        frec->fe_u.data, frec->fe_frame_type,
+                                        frec->fe_off, frec->fe_len))
+                return -1;
+        }
+        while (frec->fe_off + frec->fe_len < src->po_regen_sz
+                                        && (frec = lsquic_pofi_next(&pofi)));
         memcpy(dst->po_data, src->po_data, src->po_regen_sz);
-        if (0 != lsquic_packet_out_add_frame(dst, &ctl->sc_enpub->enp_mm,
-                    frec->fe_frame_type, QUIC_FRAME_ACK, dst->po_data_sz,
-                    src->po_regen_sz))
-            return -1;
+        dst->po_ack2ed = src->po_ack2ed;
         dst->po_data_sz = src->po_regen_sz;
         dst->po_regen_sz = src->po_regen_sz;
-        dst->po_frame_types |= (BQUIC_FRAME_REGEN_MASK & src->po_frame_types);
-        src->po_frame_types &= ~BQUIC_FRAME_REGEN_MASK;
+        dst->po_frame_types |= (IQUIC_FRAME_REGEN_MASK & src->po_frame_types);
         lsquic_packet_out_chop_regen(src);
     }
 
@@ -3848,9 +3798,9 @@ send_ctl_maybe_flush_decoder (struct lsquic_send_ctl *ctl,
 {
     struct lsquic_stream *decoder;
 
-    if ((ctl->sc_flags & SC_IETF) && ctl->sc_conn_pub->u.ietf.qdh)
+    if (ctl->sc_conn_pub->qdh)
     {
-        decoder = ctl->sc_conn_pub->u.ietf.qdh->qdh_dec_sm_out;
+        decoder = ctl->sc_conn_pub->qdh->qdh_dec_sm_out;
         if (decoder && decoder != caller
                                 && lsquic_stream_has_data_to_flush(decoder))
         {
@@ -4017,7 +3967,7 @@ resize_one_new_packet (void *ctx)
     struct lsquic_packet_out *packet_out;
     enum packno_bits bits;
 
-    if ((ctl->sc_flags & SC_IETF) && one_ctx->pns != PNS_APP)
+    if (one_ctx->pns != PNS_APP)
         bits = lsquic_send_ctl_packno_bits(ctl, one_ctx->pns);
     else
         bits = lsquic_send_ctl_calc_packno_bits(ctl);
@@ -4351,11 +4301,10 @@ lsquic_send_ctl_retry (struct lsquic_send_ctl *ctl,
         if (HETY_INITIAL != packet_out->po_header_type)
             continue;
 
-        if (packet_out->po_nonce)
+        if (packet_out->po_token)
         {
-            free(packet_out->po_nonce);
-            packet_out->po_nonce = NULL;
-            packet_out->po_flags &= ~PO_NONCE;
+            free(packet_out->po_token);
+            packet_out->po_token = NULL;
         }
 
         if (0 != send_ctl_set_packet_out_token(ctl, packet_out))
@@ -4720,7 +4669,6 @@ lsquic_send_ctl_repath (struct lsquic_send_ctl *ctl,
         &ctl->sc_buffered_packets[1].bpq_packets,
     };
 
-    assert(ctl->sc_flags & SC_IETF);
 
     count = 0;
     for (q = queues; q < queues + sizeof(queues) / sizeof(queues[0]); ++q)
@@ -4774,7 +4722,7 @@ lsquic_send_ctl_cancel_path_verification (struct lsquic_send_ctl *ctl,
             assert((packet_out->po_frame_types
                     & (QUIC_FTBIT_PATH_CHALLENGE|QUIC_FTBIT_PATH_RESPONSE))
                    || packet_out->po_frame_types == QUIC_FTBIT_PADDING);
-            assert(!(packet_out->po_frame_types & ctl->sc_retx_frames));
+            assert(!(packet_out->po_frame_types & IQUIC_FRAME_RETX_MASK));
             send_ctl_maybe_renumber_sched_to_right(ctl, packet_out);
             send_ctl_sched_remove(ctl, packet_out);
             assert(packet_out->po_loss_chain == packet_out);
@@ -4831,7 +4779,6 @@ lsquic_send_ctl_resize (struct lsquic_send_ctl *ctl)
     size_t size, capacity;
     int path_ids /* assuming a reasonable number of paths */, q_idxs;
 
-    assert(ctl->sc_flags & SC_IETF);
 
     /* Probe-fill packets carry no frame records, so the resizer would only
      * discard them.  Drop them up front: this way, a queue that has to be
@@ -4870,19 +4817,6 @@ lsquic_send_ctl_resize (struct lsquic_send_ctl *ctl)
 
     LSQ_DEBUG("resized packets in queues: 0x%X", q_idxs);
     lsquic_send_ctl_sanity_check(ctl);
-}
-
-
-void
-lsquic_send_ctl_return_enc_data (struct lsquic_send_ctl *ctl)
-{
-    struct lsquic_packet_out *packet_out;
-
-    assert(!(ctl->sc_flags & SC_IETF));
-
-    TAILQ_FOREACH(packet_out, &ctl->sc_scheduled_packets, po_next)
-        if (packet_out->po_flags & PO_ENCRYPTED)
-            send_ctl_return_enc_data(ctl, packet_out);
 }
 
 
@@ -4995,7 +4929,6 @@ lsquic_send_ctl_dcid_changed (struct lsquic_send_ctl *ctl,
     };
     unsigned count;
 
-    assert(ctl->sc_flags & SC_IETF);
 
     count = 0;
     for (q = queues; q < queues + sizeof(queues) / sizeof(queues[0]); ++q)
@@ -5279,7 +5212,6 @@ lsquic_send_ctl_0rtt_to_1rtt (struct lsquic_send_ctl *ctl)
         &ctl->sc_buffered_packets[1].bpq_packets,
     };
 
-    assert(ctl->sc_flags & SC_IETF);
 
     while (packet_out = TAILQ_FIRST(&ctl->sc_0rtt_stash), packet_out != NULL)
     {

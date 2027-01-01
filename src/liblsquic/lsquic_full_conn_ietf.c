@@ -1127,7 +1127,7 @@ create_uni_stream_out (struct ietf_full_conn *conn, int priority,
     stream_id = generate_stream_id(conn, SD_UNI);
     stream = lsquic_stream_new(stream_id, &conn->ifc_pub, stream_if,
                 stream_if_ctx, 0, conn->ifc_max_stream_data_uni,
-                SCF_IETF | (priority < 0 ? SCF_CRITICAL : 0));
+                priority < 0 ? SCF_CRITICAL : 0);
     if (!stream)
         return -1;
     if (!lsquic_hash_insert(conn->ifc_pub.all_streams, &stream->id,
@@ -1176,7 +1176,7 @@ create_bidi_stream_out (struct ietf_full_conn *conn)
     lsquic_stream_id_t stream_id;
     enum stream_ctor_flags flags;
 
-    flags = SCF_IETF|SCF_DI_AUTOSWITCH;
+    flags = SCF_DI_AUTOSWITCH;
     if (conn->ifc_enpub->enp_settings.es_rw_once)
         flags |= SCF_DISP_RW_ONCE;
     if (conn->ifc_enpub->enp_settings.es_delay_onclose)
@@ -1355,20 +1355,20 @@ ietf_full_conn_init (struct ietf_full_conn *conn,
      * use little memory when under attack and be robust (fast).  The
      * value 1000 limits receive history to about 16KB.
      */
-    lsquic_rechist_init(&conn->ifc_rechist[PNS_INIT], 1, 10);
-    lsquic_rechist_init(&conn->ifc_rechist[PNS_HSK], 1, 10);
-    lsquic_rechist_init(&conn->ifc_rechist[PNS_APP], 1, 1000);
+    lsquic_rechist_init(&conn->ifc_rechist[PNS_INIT], 10);
+    lsquic_rechist_init(&conn->ifc_rechist[PNS_HSK], 10);
+    lsquic_rechist_init(&conn->ifc_rechist[PNS_APP], 1000);
     lsquic_send_ctl_init(&conn->ifc_send_ctl, &conn->ifc_alset, enpub,
         flags & IFC_SERVER ? &server_ver_neg : &conn->ifc_u.cli.ifcli_ver_neg,
-        &conn->ifc_pub, SC_IETF|SC_NSTP|(ecn ? SC_ECN : 0));
+        &conn->ifc_pub, ecn ? SC_ECN : 0);
     lsquic_cfcw_init(&conn->ifc_pub.cfcw, &conn->ifc_pub,
                                         conn->ifc_settings->es_init_max_data);
     conn->ifc_pub.all_streams = lsquic_hash_create();
     if (!conn->ifc_pub.all_streams)
         return -1;
-    conn->ifc_pub.u.ietf.qeh = &conn->ifc_qeh;
-    conn->ifc_pub.u.ietf.qdh = &conn->ifc_qdh;
-    conn->ifc_pub.u.ietf.hcso = &conn->ifc_hcso;
+    conn->ifc_pub.qeh = &conn->ifc_qeh;
+    conn->ifc_pub.qdh = &conn->ifc_qdh;
+    conn->ifc_pub.hcso = &conn->ifc_hcso;
 
     conn->ifc_peer_hq_settings.header_table_size     = HQ_DF_QPACK_MAX_TABLE_CAPACITY;
     conn->ifc_peer_hq_settings.qpack_blocked_streams = HQ_DF_QPACK_BLOCKED_STREAMS;
@@ -1405,7 +1405,7 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
     const struct transport_params *params;
     const struct enc_session_funcs_iquic *esfi;
     struct ietf_full_conn *conn;
-    enum lsquic_version ver, sess_resume_version;
+    enum lsquic_version ver;
     lsquic_time_t now;
 
     conn = calloc(1, sizeof(*conn));
@@ -1413,8 +1413,6 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
         goto err0;
     now = lsquic_time_now();
     conn->ifc_last_tick = now;
-    /* Set the flags early so that correct CID is used for logging */
-    conn->ifc_conn.cn_flags |= LSCONN_IETF;
     conn->ifc_conn.cn_cces = conn->ifc_cces;
     conn->ifc_conn.cn_n_cces = sizeof(conn->ifc_cces)
                                                 / sizeof(conn->ifc_cces[0]);
@@ -1422,17 +1420,13 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
         goto err1;
     conn->ifc_conn.cn_logid = *CN_SCID(&conn->ifc_conn);
     assert(versions);
-    versions &= LSQUIC_IETF_VERSIONS;
     if (versions & (1 << LSQVER_I001))
         ver = LSQVER_I001;
     else
         ver = highest_bit_set(versions);
-    if (sess_resume)
-    {
-        sess_resume_version = lsquic_sess_resume_version(sess_resume, sess_resume_sz);
-        if (sess_resume_version < N_LSQVER && ((1 << sess_resume_version) & versions))
-            ver = sess_resume_version;
-    }
+    /* An explicit reserved version selects the first flight only. */
+    if (ver == LSQVER_RESVED)
+        versions |= enpub->enp_settings.es_versions;
     esfi = &lsquic_enc_session_iquic_ietf_v1;
 
     if (0 != ietf_full_conn_init(conn, enpub, flags,
@@ -1477,10 +1471,10 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
         lsquic_alarmset_set(&conn->ifc_alset, AL_IDLE, now + conn->ifc_idle_to);
     conn->ifc_conn.cn_pf = select_pf_by_ver(ver);
     conn->ifc_conn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
-    conn->ifc_conn.cn_esf.i = esfi;
+    conn->ifc_conn.cn_esf = esfi;
     lsquic_generate_cid(CUR_DCID(conn), 0);
     conn->ifc_conn.cn_enc_session =
-            conn->ifc_conn.cn_esf.i->esfi_create_client(hostname,
+            conn->ifc_conn.cn_esf->esfi_create_client(hostname,
                 conn->ifc_enpub, &conn->ifc_conn, CUR_DCID(conn),
                 &conn->ifc_u.cli.ifcli_ver_neg,
                 (void **) conn->ifc_u.cli.crypto_streams, &crypto_stream_if,
@@ -1492,7 +1486,7 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
     conn->ifc_u.cli.crypto_streams[ENC_LEV_INIT] = lsquic_stream_new_crypto(
                 ENC_LEV_INIT, &conn->ifc_pub, &lsquic_cry_sm_if,
         conn->ifc_conn.cn_enc_session,
-        SCF_IETF|SCF_DI_AUTOSWITCH|SCF_CALL_ON_NEW|SCF_CRITICAL);
+        SCF_DI_AUTOSWITCH|SCF_CALL_ON_NEW|SCF_CRITICAL);
     if (!conn->ifc_u.cli.crypto_streams[ENC_LEV_INIT])
         goto err3;
     if (!lsquic_stream_get_ctx(conn->ifc_u.cli.crypto_streams[ENC_LEV_INIT]))
@@ -1509,7 +1503,7 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
     conn->ifc_created = now;
     LSQ_DEBUG("logging using client SCID");
     if (sess_resume && (params
-            = conn->ifc_conn.cn_esf.i->esfi_get_peer_transport_params(
+            = conn->ifc_conn.cn_esf->esfi_get_peer_transport_params(
                             conn->ifc_conn.cn_enc_session), params != NULL))
     {
         LSQ_DEBUG("initializing transport parameters for 0RTT");
@@ -1525,7 +1519,7 @@ lsquic_ietf_full_conn_client_new (struct lsquic_engine_public *enpub,
   err4:
     lsquic_stream_destroy(conn->ifc_u.cli.crypto_streams[ENC_LEV_INIT]);
   err3:
-    conn->ifc_conn.cn_esf.i->esfi_destroy(conn->ifc_conn.cn_enc_session);
+    conn->ifc_conn.cn_esf->esfi_destroy(conn->ifc_conn.cn_enc_session);
   err2:
     lsquic_send_ctl_cleanup(&conn->ifc_send_ctl);
     if (conn->ifc_pub.all_streams)
@@ -1601,7 +1595,7 @@ lsquic_ietf_full_conn_server_new (struct lsquic_engine_public *enpub,
     ++conn->ifc_scid_seqno;
     conn->ifc_conn.cn_logid = mini_conn->cn_logid;
     /* Set the flags early so that correct CID is used for logging */
-    conn->ifc_conn.cn_flags |= LSCONN_IETF | LSCONN_SERVER;
+    conn->ifc_conn.cn_flags |= LSCONN_SERVER;
 
     if (0 != ietf_full_conn_init(conn, enpub, flags,
                                         lsquic_mini_conn_ietf_ecn_ok(imc)))
@@ -3209,7 +3203,7 @@ ietf_full_conn_ci_destroy (struct lsquic_conn *lconn)
         conn->ifc_enpub->enp_stream_if->on_conn_closed(&conn->ifc_conn);
     assert(conn->ifc_conn.cn_conn_ctx == NULL);
     if (conn->ifc_conn.cn_enc_session)
-        conn->ifc_conn.cn_esf.i->esfi_destroy(conn->ifc_conn.cn_enc_session);
+        conn->ifc_conn.cn_esf->esfi_destroy(conn->ifc_conn.cn_enc_session);
     while (!STAILQ_EMPTY(&conn->ifc_stream_ids_to_ss))
     {
         sits = STAILQ_FIRST(&conn->ifc_stream_ids_to_ss);
@@ -3390,7 +3384,7 @@ maybe_start_migration (struct ietf_full_conn *conn)
         struct sockaddr_in6 v6;
     } sockaddr;
 
-    params = lconn->cn_esf.i->esfi_get_peer_transport_params(
+    params = lconn->cn_esf->esfi_get_peer_transport_params(
                                                         lconn->cn_enc_session);
     if (!(params->tp_set & (1 << TPI_PREFERRED_ADDRESS)))
         return;
@@ -3771,7 +3765,7 @@ handshake_ok (struct lsquic_conn *lconn)
      */
     lconn->cn_flags |= LSCONN_HANDSHAKE_DONE;
 
-    params = lconn->cn_esf.i->esfi_get_peer_transport_params(
+    params = lconn->cn_esf->esfi_get_peer_transport_params(
                                                         lconn->cn_enc_session);
     if (!params)
     {
@@ -4897,7 +4891,7 @@ handshake_confirmed (struct ietf_full_conn *conn)
     ignore_hsk(conn);
     /* Even in ID-25, we wait for 1-RTT ACK on the server before dropping keys.
      */
-    conn->ifc_conn.cn_esf.i->esfi_handshake_confirmed(
+    conn->ifc_conn.cn_esf->esfi_handshake_confirmed(
                                         conn->ifc_conn.cn_enc_session);
     if (!(conn->ifc_flags & (IFC_SERVER|IFC_MIGRA)))
     {
@@ -5375,7 +5369,7 @@ new_stream (struct ietf_full_conn *conn, lsquic_stream_id_t stream_id,
     const int call_on_new = flags & SCF_CALL_ON_NEW;
 
     flags &= ~SCF_CALL_ON_NEW;
-    flags |= SCF_DI_AUTOSWITCH|SCF_IETF;
+    flags |= SCF_DI_AUTOSWITCH;
 
     if ((conn->ifc_flags & IFC_HTTP) && ((stream_id >> SD_SHIFT) & 1) == SD_UNI)
     {
@@ -5669,7 +5663,7 @@ process_crypto_frame_server (struct ietf_full_conn *conn,
         return (unsigned) parsed_len;
     }
 
-    if (0 != conn->ifc_conn.cn_esf.i->esfi_data_in(
+    if (0 != conn->ifc_conn.cn_esf->esfi_data_in(
                     conn->ifc_conn.cn_enc_session,
                     lsquic_packet_in_enc_level(packet_in),
                     stream_frame.data_frame.df_data,
@@ -5679,7 +5673,7 @@ process_crypto_frame_server (struct ietf_full_conn *conn,
         return 0;
     }
 
-    if (!conn->ifc_conn.cn_esf.i->esfi_in_init(conn->ifc_conn.cn_enc_session))
+    if (!conn->ifc_conn.cn_esf->esfi_in_init(conn->ifc_conn.cn_enc_session))
     {
         LSQ_DEBUG("handshake confirmed: send HANDSHAKE_DONE");
         conn->ifc_flags &= ~IFC_PROC_CRYPTO;
@@ -5751,7 +5745,7 @@ process_crypto_frame_client (struct ietf_full_conn *conn,
     {
         stream = lsquic_stream_new_crypto(enc_level, &conn->ifc_pub,
                     &lsquic_cry_sm_if, conn->ifc_conn.cn_enc_session,
-                    SCF_IETF|SCF_DI_AUTOSWITCH|SCF_CALL_ON_NEW|SCF_CRITICAL);
+                    SCF_DI_AUTOSWITCH|SCF_CALL_ON_NEW|SCF_CRITICAL);
         if (!stream)
         {
             lsquic_malo_put(stream_frame);
@@ -7301,7 +7295,7 @@ process_retry_packet (struct ietf_full_conn *conn,
         return -1;
 
     lsquic_scid_from_packet_in(packet_in, &scid);
-    if (0 != conn->ifc_conn.cn_esf.i->esfi_reset_dcid(
+    if (0 != conn->ifc_conn.cn_esf->esfi_reset_dcid(
                     conn->ifc_conn.cn_enc_session, CUR_DCID(conn), &scid))
         return -1;
 
@@ -7572,7 +7566,7 @@ process_regular_packet (struct ietf_full_conn *conn,
     is_dcid_changed = !LSQUIC_CIDS_EQ(CN_SCID(&conn->ifc_conn),
                                         &packet_in->pi_dcid);
     if (pns == PNS_INIT)
-        conn->ifc_conn.cn_esf.i->esfi_set_iscid(conn->ifc_conn.cn_enc_session,
+        conn->ifc_conn.cn_esf->esfi_set_iscid(conn->ifc_conn.cn_enc_session,
                                                                     packet_in);
     else
     {
@@ -7730,16 +7724,6 @@ process_regular_packet (struct ietf_full_conn *conn,
 }
 
 
-static int
-verneg_ok (const struct ietf_full_conn *conn)
-{
-    enum lsquic_version ver;
-
-    ver = highest_bit_set(conn->ifc_u.cli.ifcli_ver_neg.vn_supp);
-    return (1 << ver) & LSQUIC_IETF_VERSIONS;
-}
-
-
 static void
 enable_ping_alarm_for_handshake (struct ietf_full_conn *conn)
 {
@@ -7754,6 +7738,42 @@ switch_version (struct ietf_full_conn *conn, enum lsquic_version version)
 {
     conn->ifc_conn.cn_version = version;
     return iquic_esfi_switch_version(conn->ifc_conn.cn_enc_session, NULL, 0);
+}
+
+
+/* A Version Negotiation packet requires a fresh ClientHello.  In addition
+ * to the Initial keys, the transport parameters and ALPN can change.
+ */
+static int
+restart_client_handshake (struct ietf_full_conn *conn)
+{
+    struct lsquic_conn *const lconn = &conn->ifc_conn;
+    struct lsquic_stream **const initial =
+                                &conn->ifc_u.cli.crypto_streams[ENC_LEV_INIT];
+    const char *hostname;
+    enc_session_t *session;
+
+    hostname = lconn->cn_esf_c->esf_get_sni(lconn->cn_enc_session);
+    session = lconn->cn_esf->esfi_create_client(hostname,
+                conn->ifc_enpub, lconn, CUR_DCID(conn),
+                &conn->ifc_u.cli.ifcli_ver_neg,
+                (void **) conn->ifc_u.cli.crypto_streams, &crypto_stream_if,
+                NULL, 0, &conn->ifc_alset, conn->ifc_max_streams_in[SD_UNI],
+                CUR_NPATH(conn)->np_peer_ctx);
+    if (!session)
+        return -1;
+
+    lsquic_send_ctl_empty_pns(&conn->ifc_send_ctl, PNS_INIT);
+    lsquic_stream_destroy(*initial);
+    lconn->cn_esf->esfi_destroy(lconn->cn_enc_session);
+    lconn->cn_enc_session = session;
+    *initial = lsquic_stream_new_crypto(ENC_LEV_INIT, &conn->ifc_pub,
+                            &lsquic_cry_sm_if, session,
+                            SCF_DI_AUTOSWITCH|SCF_CALL_ON_NEW|SCF_CRITICAL);
+    if (*initial && lsquic_stream_get_ctx(*initial))
+        return 0;
+    else
+        return -1;
 }
 
 
@@ -7773,6 +7793,13 @@ process_incoming_packet_verneg (struct ietf_full_conn *conn,
     if (lsquic_packet_in_is_verneg(packet_in))
     {
         LSQ_DEBUG("Processing version-negotiation packet");
+
+        if (conn->ifc_flags & IFC_RETRIED)
+        {
+            /* [RFC 9000], Section 6.2 */
+            LSQ_DEBUG("ignore version negotiation after Retry");
+            return 0;
+        }
 
         if (conn->ifc_u.cli.ifcli_ver_neg.vn_state != VN_START)
         {
@@ -7815,18 +7842,6 @@ process_incoming_packet_verneg (struct ietf_full_conn *conn,
             return 0;
         }
 
-        /* [RFC 9000] Section 6.2 (Using Server Retry):
-         " A client that supports only this version of QUIC MUST abandon the
-         " current connection attempt if it receives a Version Negotiation
-         " packet [...]
-         */
-        if (!verneg_ok(conn))
-        {
-            ABORT_WITH_FLAG(conn, LSQ_LOG_NOTICE, IFC_ERROR|IFC_HSK_FAILED,
-                "version negotiation not permitted in this version of QUIC");
-            return -1;
-        }
-
         versions &= conn->ifc_u.cli.ifcli_ver_neg.vn_supp;
         if (0 == versions)
         {
@@ -7836,8 +7851,13 @@ process_incoming_packet_verneg (struct ietf_full_conn *conn,
         }
 
         set_versions(conn, versions, NULL);
+        if (0 != restart_client_handshake(conn))
+        {
+            ABORT_WITH_FLAG(conn, LSQ_LOG_WARN, IFC_ERROR|IFC_HSK_FAILED,
+                        "cannot restart handshake after version negotiation");
+            return -1;
+        }
         conn->ifc_u.cli.ifcli_ver_neg.vn_state = VN_IN_PROGRESS;
-        lsquic_send_ctl_expire_all(&conn->ifc_send_ctl);
         return 0;
     }
     else if (HETY_RETRY == packet_in->pi_header_type)
@@ -8303,7 +8323,7 @@ ietf_full_conn_ci_set_min_datagram_size (struct lsquic_conn *lconn,
 {
     struct ietf_full_conn *conn = (struct ietf_full_conn *) lconn;
     const struct transport_params *const params =
-        lconn->cn_esf.i->esfi_get_peer_transport_params(lconn->cn_enc_session);
+        lconn->cn_esf->esfi_get_peer_transport_params(lconn->cn_enc_session);
 
     if (!(conn->ifc_flags & IFC_DATAGRAMS))
     {
@@ -10210,7 +10230,7 @@ check_dcid_invariants (struct ietf_full_conn *conn)
 const char *
 lsquic_ietf_full_conn_test_check_dcids (struct lsquic_conn *lconn)
 {
-    if ((lconn->cn_flags & (LSCONN_IETF|LSCONN_MINI)) != LSCONN_IETF)
+    if (lconn->cn_flags & LSCONN_MINI)
         return NULL;
     else
         return check_dcid_invariants((struct ietf_full_conn *) lconn);
@@ -10241,7 +10261,7 @@ lsquic_ietf_full_conn_test_issue_scid (struct lsquic_conn *lconn,
 
     if (retire_prior_to == UINT_MAX)
         retire_prior_to = conn->ifc_scid_seqno;
-    if ((lconn->cn_flags & (LSCONN_IETF|LSCONN_MINI)) != LSCONN_IETF
+    if ((lconn->cn_flags & LSCONN_MINI)
             || !(lconn->cn_flags & LSCONN_HANDSHAKE_DONE)
             || retire_prior_to > conn->ifc_scid_seqno
             || ((1u << lconn->cn_n_cces) - 1) == lconn->cn_cces_mask
@@ -10321,7 +10341,7 @@ init_dcid_retirement_test_ctx (struct dcid_retirement_test_ctx *ctx)
     conn->ifc_conn.cn_n_cces = sizeof(conn->ifc_cces)
                                             / sizeof(conn->ifc_cces[0]);
     conn->ifc_conn.cn_cces_mask = 1;
-    conn->ifc_conn.cn_flags = LSCONN_IETF | LSCONN_SERVER
+    conn->ifc_conn.cn_flags = LSCONN_SERVER
                                              | LSCONN_HANDSHAKE_DONE;
     conn->ifc_conn.cn_version = LSQVER_I001;
     conn->ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
@@ -10347,7 +10367,7 @@ init_dcid_retirement_test_ctx (struct dcid_retirement_test_ctx *ctx)
         return -1;
     lsquic_alarmset_init(&conn->ifc_alset, &conn->ifc_conn);
     lsquic_send_ctl_init(&conn->ifc_send_ctl, &conn->ifc_alset, enpub,
-                            &ctx->ver_neg, &conn->ifc_pub, SC_IETF);
+                            &ctx->ver_neg, &conn->ifc_pub, 0);
     ctx->send_ctl_inited = 1;
     conn->ifc_send_ctl.sc_flags &= ~SC_PACE;
     for (path_id = 0; path_id < N_PATHS; ++path_id)
@@ -10355,7 +10375,7 @@ init_dcid_retirement_test_ctx (struct dcid_retirement_test_ctx *ctx)
     conn->ifc_paths[0].cop_path.np_pack_size = IQUIC_MIN_INIT_PACKET_SZ;
     conn->ifc_paths[0].cop_flags = COP_INITIALIZED | COP_VALIDATED;
     conn->ifc_used_paths = 1;
-    lsquic_rechist_init(&conn->ifc_rechist[PNS_APP], 1, 32);
+    lsquic_rechist_init(&conn->ifc_rechist[PNS_APP], 32);
     ctx->rechist_inited = 1;
     return 0;
 }
@@ -11912,7 +11932,7 @@ run_send_ctl_test (unsigned flags, void (*test)(struct ietf_full_conn *))
     conn.ifc_conn.cn_cces = conn.ifc_cces;
     conn.ifc_conn.cn_n_cces = sizeof(conn.ifc_cces) / sizeof(conn.ifc_cces[0]);
     conn.ifc_conn.cn_cces_mask = 1;
-    conn.ifc_conn.cn_flags = LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
+    conn.ifc_conn.cn_flags = LSCONN_HANDSHAKE_DONE;
     if (flags & LSENG_SERVER)
         conn.ifc_conn.cn_flags |= LSCONN_SERVER;
     conn.ifc_flags = flags;
@@ -11932,7 +11952,7 @@ run_send_ctl_test (unsigned flags, void (*test)(struct ietf_full_conn *))
     assert(conn.ifc_pub.packet_out_malo);
     lsquic_alarmset_init(&conn.ifc_alset, &conn.ifc_conn);
     lsquic_send_ctl_init(&conn.ifc_send_ctl, &conn.ifc_alset, &enpub,
-                                    &ver_neg, &conn.ifc_pub, SC_IETF);
+                                    &ver_neg, &conn.ifc_pub, 0);
     conn.ifc_send_ctl.sc_flags &= ~SC_PACE;
     lsquic_send_ctl_path_validated(&conn.ifc_send_ctl);
     test(&conn);
@@ -12004,8 +12024,7 @@ test_queued_fin_reset (struct ietf_full_conn *conn)
     TAILQ_INIT(&pub->read_streams);
     TAILQ_INIT(&pub->service_streams);
     lsquic_conn_cap_init(&pub->conn_cap, 0x4000);
-    stream = lsquic_stream_new(4, pub, &stream_if, NULL, 0x4000, 0x4000,
-                                                                    SCF_IETF);
+    stream = lsquic_stream_new(4, pub, &stream_if, NULL, 0x4000, 0x4000, 0);
     assert(stream);
     assert(8 == lsquic_stream_write(stream, "response", 8));
     assert(0 == lsquic_stream_shutdown(stream, 1));
@@ -12081,7 +12100,7 @@ path_test_init (struct path_probe_test *test, unsigned flags, unsigned mtu)
     conn->ifc_conn.cn_cces_mask = 1;
     conn->ifc_cces[0].cce_flags = CCE_USED | CCE_SEQNO;
     conn->ifc_cces[0].cce_cid.len = 8;
-    conn->ifc_conn.cn_flags = LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
+    conn->ifc_conn.cn_flags = LSCONN_HANDSHAKE_DONE;
     if (flags & LSENG_SERVER)
         conn->ifc_conn.cn_flags |= LSCONN_SERVER;
     conn->ifc_flags = flags | IFC_DCID_SET;
@@ -12122,10 +12141,10 @@ path_test_init (struct path_probe_test *test, unsigned flags, unsigned mtu)
     lsquic_alarmset_init_alarm(&conn->ifc_alset, AL_PATH_CHAL_1,
                                             path_chal_alarm_expired, conn);
     lsquic_send_ctl_init(&conn->ifc_send_ctl, &conn->ifc_alset, enpub,
-                                &test->ppt_ver_neg, &conn->ifc_pub, SC_IETF);
+                                &test->ppt_ver_neg, &conn->ifc_pub, 0);
     conn->ifc_send_ctl.sc_flags &= ~SC_PACE;
     lsquic_send_ctl_path_validated(&conn->ifc_send_ctl);
-    lsquic_rechist_init(&conn->ifc_rechist[PNS_APP], 0, 0);
+    lsquic_rechist_init(&conn->ifc_rechist[PNS_APP], 0);
     conn->ifc_max_retx_since_last_ack = 2;
     conn->ifc_max_ack_delay = ACK_TIMEOUT;
 }
@@ -12766,7 +12785,7 @@ lsquic_ietf_full_conn_test_repath (unsigned flags, unsigned old_mtu,
     conn.ifc_conn.cn_cces = conn.ifc_cces;
     conn.ifc_conn.cn_n_cces = sizeof(conn.ifc_cces) / sizeof(conn.ifc_cces[0]);
     conn.ifc_conn.cn_cces_mask = 1;
-    conn.ifc_conn.cn_flags = LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
+    conn.ifc_conn.cn_flags = LSCONN_HANDSHAKE_DONE;
     if (flags & LSENG_SERVER)
         conn.ifc_conn.cn_flags |= LSCONN_SERVER;
     conn.ifc_flags = flags;
@@ -12784,6 +12803,7 @@ lsquic_ietf_full_conn_test_repath (unsigned flags, unsigned old_mtu,
     conn.ifc_used_paths = 3;
     for (i = 0; i < 2; ++i)
     {
+        conn.ifc_paths[i].cop_flags = COP_INITIALIZED;
         conn.ifc_paths[i].cop_path.np_path_id = i;
         NP_LOCAL_SA(&conn.ifc_paths[i].cop_path)->sa_family = AF_INET;
         peer = (struct sockaddr_in *) NP_PEER_SA(&conn.ifc_paths[i].cop_path);
@@ -12794,7 +12814,7 @@ lsquic_ietf_full_conn_test_repath (unsigned flags, unsigned old_mtu,
     conn.ifc_paths[1].cop_path.np_pack_size = new_mtu;
     lsquic_alarmset_init(&conn.ifc_alset, &conn.ifc_conn);
     lsquic_send_ctl_init(&conn.ifc_send_ctl, &conn.ifc_alset, &enpub,
-                                    &ver_neg, &conn.ifc_pub, SC_IETF);
+                                    &ver_neg, &conn.ifc_pub, 0);
     bbr3 = &conn.ifc_send_ctl.sc_cc.bbr3;
     lsquic_bbr3_set_loss_mode(bbr3, LSQUIC_BBR3_LOSS_HIGH);
     bbr3->bbr3_lost = 1234;
@@ -12803,6 +12823,7 @@ lsquic_ietf_full_conn_test_repath (unsigned flags, unsigned old_mtu,
     conn.ifc_pub.rtt_stats.srtt = 12000;
 
     switch_path_to(&conn, 1);
+    assert(!(conn.ifc_flags & IFC_ERROR));
     mtu = keep_properties ? old_mtu : new_mtu;
     assert(conn.ifc_cur_path_id == 1);
     assert(conn.ifc_pub.path == &conn.ifc_paths[1].cop_path);
@@ -12860,7 +12881,7 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6,
     conn.ifc_conn.cn_cces = conn.ifc_cces;
     conn.ifc_conn.cn_n_cces = sizeof(conn.ifc_cces) / sizeof(conn.ifc_cces[0]);
     conn.ifc_conn.cn_cces_mask = 1;
-    conn.ifc_conn.cn_flags = LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
+    conn.ifc_conn.cn_flags = LSCONN_HANDSHAKE_DONE;
     conn.ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
     conn.ifc_conn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
     conn.ifc_flags = flags;
@@ -12870,7 +12891,7 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6,
     conn.ifc_max_udp_payload = IQUIC_MIN_INIT_PACKET_SZ;
     conn.ifc_used_paths = 1 << 0;
     enpub.enp_settings.es_allow_migration = allow_migration;
-    conn.ifc_conn.cn_esf.i = &esf;
+    conn.ifc_conn.cn_esf = &esf;
     conn.ifc_conn.cn_enc_session = &params;
     NP_LOCAL_SA(CUR_NPATH(&conn))->sa_family = ipv6 ? AF_INET6 : AF_INET;
     CUR_NPATH(&conn)->np_pack_size = calc_base_packet_size(&conn, ipv6);
@@ -12886,7 +12907,7 @@ lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6,
     assert(conn.ifc_pub.packet_out_malo);
     lsquic_alarmset_init(&conn.ifc_alset, &conn.ifc_conn);
     lsquic_send_ctl_init(&conn.ifc_send_ctl, &conn.ifc_alset, &enpub,
-                                    &ver_neg, &conn.ifc_pub, SC_IETF);
+                                    &ver_neg, &conn.ifc_pub, 0);
     conn.ifc_send_ctl.sc_flags &= ~SC_PACE;
     lsquic_send_ctl_path_validated(&conn.ifc_send_ctl);
 
@@ -12995,7 +13016,7 @@ lsquic_ietf_full_conn_test_ecn (unsigned flags, enum packnum_space pns,
             conn.ifc_ecn_counts_in[other_pns][ECN_ECT1] = 20 + other_pns;
             conn.ifc_ecn_counts_in[other_pns][ECN_CE] = 30 + other_pns;
         }
-    lsquic_rechist_init(&conn.ifc_rechist[pns], 0, 0);
+    lsquic_rechist_init(&conn.ifc_rechist[pns], 0);
     for (i = 0; i < n_incoming; ++i)
     {
         assert(REC_ST_OK == lsquic_rechist_received(&conn.ifc_rechist[pns],

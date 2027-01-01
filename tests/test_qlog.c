@@ -45,14 +45,11 @@ main (void)
     lsquic_qlog_packet_rx(&cid, NULL, NULL, 0);
     lsquic_qlog_hsk_completed(&cid);
     lsquic_qlog_sess_resume(&cid);
-    lsquic_qlog_check_certs(&cid, NULL, 0);
 
     lsquic_qlog_version_negotiation(&cid, NULL, NULL);
     lsquic_qlog_version_negotiation(&cid, "proposed", NULL);
-    lsquic_qlog_version_negotiation(&cid, "proposed", "Q035");
-    lsquic_qlog_version_negotiation(&cid, "proposed", "Q046");
-    lsquic_qlog_version_negotiation(&cid, "agreed", "Q044");
-    lsquic_qlog_version_negotiation(&cid, "agreed", "Q098");
-    lsquic_qlog_version_negotiation(&cid, "something else", "Q098");
+    lsquic_qlog_version_negotiation(&cid, "proposed", "FF00001D");
+    lsquic_qlog_version_negotiation(&cid, "agreed", "00000001");
+    lsquic_qlog_version_negotiation(&cid, "something else", "6B3343CF");
     return 0;
 }

@@ -53,7 +53,6 @@ typedef struct lsquic_packet_in
     TAILQ_ENTRY(lsquic_packet_in)   pi_next;
     lsquic_time_t                   pi_received;   /* Time received */
     lsquic_cid_t                    pi_dcid;
-#define pi_conn_id pi_dcid
     lsquic_packno_t                 pi_packno;
     enum quic_ft_bit                pi_frame_types;
     unsigned short                  pi_header_sz;  /* Points to payload */
@@ -62,20 +61,14 @@ typedef struct lsquic_packet_in
      * list.
      */
     unsigned short                  pi_refcnt;
-    unsigned short                  pi_hsk_stream; /* Offset to handshake stream
-                                                    * frame, only valid if
-                                                    * PI_HSK_STREAM is set.
-                                                    */
     enum {
         PI_DECRYPTED    = (1 << 0),
         PI_OWN_DATA     = (1 << 1),                /* We own pi_data */
-        PI_CONN_ID      = (1 << 2),                /* pi_conn_id is set */
-        PI_HSK_STREAM   = (1 << 3),                /* Has handshake data (mini only) */
+        PI_CONN_ID      = (1 << 2),                /* pi_dcid is set */
         PI_FROM_MINI    = (1 << 4),                /* Handed off by mini connection */
 #define PIBIT_ENC_LEV_SHIFT 5
         PI_ENC_LEV_BIT_0= (1 << 5),                /* Encodes encryption level */
         PI_ENC_LEV_BIT_1= (1 << 6),                /*  (see enum enc_level). */
-        PI_GQUIC        = (1 << 7),
         PI_UNUSED_8     = (1 << 8),                /* <-- hole, reuse me! */
 #define PIBIT_ECN_SHIFT 9
         PI_ECN_BIT_0    = (1 << 9),
@@ -89,7 +82,6 @@ typedef struct lsquic_packet_in
         PI_LOG_QL_BITS  = (1 <<14),
         PI_SQUARE_BIT   = (1 <<15),
         PI_LOSS_BIT     = (1 <<16),
-        PI_VER_PARSED   = (1 <<17),
         PI_FIRST_INIT   = (1 <<18),
         PI_RETIRED_PATH = (1 <<19),
     }                               pi_flags;
@@ -97,13 +89,9 @@ typedef struct lsquic_packet_in
     unsigned short                  pi_token_size; /* Size of the token */
     unsigned short                  pi_pkt_size;   /* Size of the whole packet */
     unsigned char                   pi_token;      /* Offset to token */
-    /* pi_odcid and pi_odcid_len are only set in Retry packets for I-D < 25 */
-    unsigned char                   pi_odcid;      /* Offset to Original DCID */
-    unsigned char                   pi_odcid_len;  /* Size of ODCID */
     unsigned char                   pi_scid_off;   /* Offset to SCID */
     unsigned char                   pi_scid_len;   /* Size of SCID */
     unsigned char                   pi_quic_ver;   /* Offset to QUIC version */
-    unsigned char                   pi_nonce;      /* Offset to nonce */
     enum header_type                pi_header_type:8;
     unsigned char                   pi_path_id;
     unsigned char                   pi_version;    /* parsed enum lsquic_version */
@@ -114,25 +102,10 @@ typedef struct lsquic_packet_in
 } lsquic_packet_in_t;
 
 
-static inline unsigned char 
-lsquic_packet_in_public_flags (const lsquic_packet_in_t *p)
-{
-    return p->pi_data[0];
-}
-
-static inline unsigned
-lsquic_packet_in_is_gquic_prst (const lsquic_packet_in_t *p)
-{
-    return ((p->pi_flags & PI_GQUIC)
-        && (p->pi_data[0] & PACKET_PUBLIC_FLAGS_RST));
-}
-
 static inline unsigned
 lsquic_packet_in_is_verneg (const lsquic_packet_in_t *p)
 {
-    return ((p->pi_flags & PI_GQUIC) ?
-        p->pi_data[0] & PACKET_PUBLIC_FLAGS_VERSION :
-        p->pi_header_type == HETY_VERNEG);
+    return p->pi_header_type == HETY_VERNEG;
 }
 
 static inline unsigned
@@ -152,12 +125,6 @@ lsquic_packet_in_get (lsquic_packet_in_t *p)
 {
     lsquic_packet_in_upref(p);
     return p;
-}
-
-static inline unsigned char *
-lsquic_packet_in_nonce (const lsquic_packet_in_t *p)
-{     
-    return p->pi_nonce ? p->pi_data + p->pi_nonce : NULL;
 }
 
 static inline unsigned

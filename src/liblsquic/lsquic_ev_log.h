@@ -11,12 +11,10 @@
 
 struct ack_info;
 struct http_prio_frame;
-struct lsquic_http_headers;
 struct lsquic_packet_in;
 struct lsquic_packet_out;
 struct parse_funcs;
 struct stream_frame;
-struct uncompressed_headers;
 struct stack_st_X509;
 
 
@@ -67,46 +65,12 @@ lsquic_ev_log_crypto_frame_in (const lsquic_cid_t *,
 } while (0)
 
 void
-lsquic_ev_log_window_update_frame_in (const lsquic_cid_t *, lsquic_stream_id_t,
-                                                            uint64_t offset);
-
-#define EV_LOG_WINDOW_UPDATE_FRAME_IN(...) do {                             \
-    if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
-        lsquic_ev_log_window_update_frame_in(__VA_ARGS__);                  \
-} while (0)
-
-void
-lsquic_ev_log_blocked_frame_in (const lsquic_cid_t *, lsquic_stream_id_t);
-
-#define EV_LOG_BLOCKED_FRAME_IN(...) do {                                   \
-    if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
-        lsquic_ev_log_blocked_frame_in(__VA_ARGS__);                        \
-} while (0)
-
-void
-lsquic_ev_log_stop_waiting_frame_in (const lsquic_cid_t *, lsquic_packno_t);
-
-#define EV_LOG_STOP_WAITING_FRAME_IN(...) do {                              \
-    if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
-        lsquic_ev_log_stop_waiting_frame_in(__VA_ARGS__);                   \
-} while (0)
-
-void
 lsquic_ev_log_connection_close_frame_in (const lsquic_cid_t *,
                     uint64_t error_code, int reason_len, const char *reason);
 
 #define EV_LOG_CONNECTION_CLOSE_FRAME_IN(...) do {                          \
     if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
         lsquic_ev_log_connection_close_frame_in(__VA_ARGS__);               \
-} while (0)
-
-void
-lsquic_ev_log_goaway_frame_in (const lsquic_cid_t *, uint32_t error_code,
-                lsquic_stream_id_t, int reason_len, const char *reason);
-
-#define EV_LOG_GOAWAY_FRAME_IN(...) do {                                    \
-    if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
-        lsquic_ev_log_goaway_frame_in(__VA_ARGS__);                         \
 } while (0)
 
 void
@@ -168,15 +132,6 @@ lsquic_ev_log_packet_not_sent (const lsquic_cid_t *,
 #define EV_LOG_PACKET_NOT_SENT(...) do {                                    \
     if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
         lsquic_ev_log_packet_not_sent(__VA_ARGS__);                         \
-} while (0)
-
-void
-lsquic_ev_log_http_headers_in (const lsquic_cid_t *, int is_server,
-                                        const struct uncompressed_headers *);
-
-#define EV_LOG_HTTP_HEADERS_IN(...) do {                                    \
-    if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
-        lsquic_ev_log_http_headers_in(__VA_ARGS__);                         \
 } while (0)
 
 void
@@ -250,32 +205,12 @@ lsquic_ev_log_generated_new_connection_id_frame (const lsquic_cid_t *,
 } while (0)
 
 void
-lsquic_ev_log_generated_stop_waiting_frame (const lsquic_cid_t *,
-                                                            lsquic_packno_t);
-
-#define EV_LOG_GENERATED_STOP_WAITING_FRAME(...) do {                       \
-    if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
-        lsquic_ev_log_generated_stop_waiting_frame(__VA_ARGS__);            \
-} while (0)
-
-void
 lsquic_ev_log_generated_stop_sending_frame (const lsquic_cid_t *,
                                                 lsquic_stream_id_t, uint16_t);
 
 #define EV_LOG_GENERATED_STOP_SENDING_FRAME(...) do {                       \
     if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
         lsquic_ev_log_generated_stop_sending_frame(__VA_ARGS__);            \
-} while (0)
-
-void
-lsquic_ev_log_generated_http_headers (const lsquic_cid_t *, lsquic_stream_id_t,
-                            int is_server, const struct http_prio_frame *,
-                            const struct lsquic_http_headers *);
-
-
-#define EV_LOG_GENERATED_HTTP_HEADERS(...) do {                             \
-    if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
-        lsquic_ev_log_generated_http_headers(__VA_ARGS__);                  \
 } while (0)
 
 void
@@ -308,16 +243,6 @@ lsquic_ev_log_sess_resume (const lsquic_cid_t *);
         lsquic_ev_log_sess_resume(__VA_ARGS__);                                \
     if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_QLOG))                     \
         lsquic_qlog_sess_resume(__VA_ARGS__);                                  \
-} while (0)
-
-void
-lsquic_ev_log_check_certs (const lsquic_cid_t *, const lsquic_str_t **, size_t);
-
-#define EV_LOG_CHECK_CERTS(...) do {                                        \
-    if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_EVENT))                    \
-        lsquic_ev_log_check_certs(__VA_ARGS__);                             \
-    if (LSQ_LOG_ENABLED_EXT(LSQ_LOG_DEBUG, LSQLM_QLOG))                     \
-        lsquic_qlog_check_certs(__VA_ARGS__);                               \
 } while (0)
 
 void

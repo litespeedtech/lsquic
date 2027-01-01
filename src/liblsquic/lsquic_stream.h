@@ -153,19 +153,13 @@ enum stream_q_flags
      * connections's sending_streams queue.  Note that writing STREAM
      * frames is done separately.
      */
-#define SMQF_SENDING_FLAGS (SMQF_SEND_WUF|SMQF_SEND_RST|SMQF_SEND_BLOCKED\
-                                                    |SMQF_SEND_STOP_SENDING)
+#define SMQF_SENDING_FLAGS (SMQF_SEND_MAX_STREAM_DATA|SMQF_SEND_RST \
+                                |SMQF_SEND_BLOCKED|SMQF_SEND_STOP_SENDING)
     /* sending_streams: */
-    SMQF_SEND_WUF     = 1 << 3,     /* WUF: Window Update Frame */
+    SMQF_SEND_MAX_STREAM_DATA = 1 << 3,
     SMQF_SEND_BLOCKED = 1 << 4,
     SMQF_SEND_RST     = 1 << 5,     /* Error: want to send RST_STREAM */
     SMQF_SEND_STOP_SENDING = 1 << 10,
-
-    /* The equivalent of WINDOW_UPDATE frame for streams in IETF QUIC is
-     * the MAX_STREAM_DATA frame.  Define an alias for use in the IETF
-     * QUIC code:
-     */
-#define SMQF_SEND_MAX_STREAM_DATA SMQF_SEND_WUF
 
 #define SMQF_SERVICE_FLAGS (SMQF_CALL_ONCLOSE|SMQF_FREE_STREAM|SMQF_ABORT_CONN \
                                                         |SMQF_DRAIN_READ)
@@ -186,14 +180,12 @@ enum stream_q_flags
 enum stream_b_flags
 {
     SMBF_SERVER       = 1 << 0,
-    SMBF_IETF         = 1 << 1,
     SMBF_USE_HEADERS  = 1 << 2,
-    SMBF_CRYPTO       = 1 << 3,  /* Crypto stream: applies to both gQUIC and IETF QUIC */
+    SMBF_CRYPTO       = 1 << 3,  /* Crypto stream */
     SMBF_CRITICAL     = 1 << 4,  /* This is a critical stream */
     SMBF_AUTOSWITCH   = 1 << 5,
     SMBF_RW_ONCE      = 1 << 6,  /* When set, read/write events are dispatched once per call */
     SMBF_CONN_LIMITED = 1 << 7,
-    SMBF_HEADERS      = 1 << 8,  /* Headers stream */
     SMBF_VERIFY_CL    = 1 << 9,  /* Verify content-length (stored in sm_cont_len) */
     SMBF_HTTP_PRIO    = 1 <<10,  /* Extensible HTTP Priorities are used */
     SMBF_INCREMENTAL  = 1 <<11,  /* Value of the "incremental" HTTP Priority parameter */
@@ -398,17 +390,13 @@ enum stream_ctor_flags
     SCF_USE_DI_HASH   = (1 << (N_SMBF_FLAGS + 1)), /* Use hash-based data input.  If not set,
                                    * the nocopy data input is used.
                                    */
-    SCF_CRYPTO_FRAMES = (1 << (N_SMBF_FLAGS + 2)), /* Write CRYPTO frames */
     SCF_DI_AUTOSWITCH = SMBF_AUTOSWITCH, /* Automatically switch between nocopy
                                    * and hash-based to data input for optimal
                                    * performance.
                                    */
     SCF_DISP_RW_ONCE  = SMBF_RW_ONCE,
     SCF_CRITICAL      = SMBF_CRITICAL, /* This is a critical stream */
-    SCF_IETF          = SMBF_IETF,
     SCF_HTTP          = SMBF_USE_HEADERS,
-    SCF_CRYPTO        = SMBF_CRYPTO,
-    SCF_HEADERS       = SMBF_HEADERS,
     SCF_HTTP_PRIO     = SMBF_HTTP_PRIO,
     SCF_DELAY_ONCLOSE = SMBF_DELAY_ONCLOSE,
 };
@@ -484,17 +472,14 @@ lsquic_stream_window_update (lsquic_stream_t *stream, uint64_t offset);
 int
 lsquic_stream_set_max_send_off (lsquic_stream_t *stream, uint64_t offset);
 
-/* The caller should only call this function if SMQF_SEND_WUF is set and
- * it must generate a window update frame using this value.
+/* Call only when SMQF_SEND_MAX_STREAM_DATA is set.  Use the returned
+ * offset to generate a MAX_STREAM_DATA frame.
  */
 uint64_t
 lsquic_stream_fc_recv_off (lsquic_stream_t *stream);
 
 void
 lsquic_stream_peer_blocked (struct lsquic_stream *, uint64_t);
-
-void
-lsquic_stream_peer_blocked_gquic (struct lsquic_stream *);
 
 void
 lsquic_stream_dispatch_read_events (lsquic_stream_t *);

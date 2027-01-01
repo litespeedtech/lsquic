@@ -21,23 +21,18 @@ ELSE()
 ENDIF()
 
 include_directories(../src/liblsquic/ls-qpack)
-INCLUDE_DIRECTORIES(../src/lshpack)
 
 SET(TESTS
     ack
-    ackgen_gquic_be
-    ackparse_gquic_be
     ackparse_ietf
     alarmset
     alt_svc_ver
     arr
     attq
     bbr
-    blocked_gquic_be
     bbr3
     bw_sampler
     cert_chain
-    conn_close_gquic_be
     conn_close_ietf
     crypto_gen
     cubic
@@ -49,12 +44,6 @@ SET(TESTS
     ecn_ietf
     engine_ctor
     engine_attq_use_after_free
-    export_key
-    frame_chop
-    frame_reader
-    frame_writer
-    goaway_gquic_be
-    hkdf
     hpi
     http_prio_header
     http1x_if
@@ -70,9 +59,7 @@ SET(TESTS
     push_disabled
     qenc_hdl
     qlog
-    quic_be_floats
     reg_pkt_headergen
-    rst_stream_gquic_be
     rtt
     send_headers
     send_ctl_accounting
@@ -83,21 +70,13 @@ SET(TESTS
     sfcw
     shi
     spi
-    stop_waiting_gquic_be
-    stk
     streamgen
     streamparse
     tokgen
     trapa
     varint
     ver_nego
-    wuf_gquic_be
 )
-
-IF (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Linux has fmemopen
-    SET(TESTS ${TESTS} frame_rw)
-ENDIF()
 
 IF (NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
     SET(TESTS ${TESTS} bounds_helpers)
@@ -183,12 +162,6 @@ ENDIF()
 IF(NOT MSVC)
 ADD_EXECUTABLE(graph_cubic graph_cubic.c ${ADDL_SOURCES})
 TARGET_LINK_LIBRARIES(graph_cubic ${LIBS})
-ENDIF()
-
-# Uses open(), O_RDONLY and getopt directly
-IF(NOT WIN32)
-ADD_EXECUTABLE(mini_parse mini_parse.c ${ADDL_SOURCES})
-TARGET_LINK_LIBRARIES(mini_parse ${LIBS})
 ENDIF()
 
 ADD_EXECUTABLE(test_min_heap test_min_heap.c ../src/liblsquic/lsquic_min_heap.c)

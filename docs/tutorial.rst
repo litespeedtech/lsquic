@@ -9,8 +9,7 @@ Code for this tutorial is available on `GitHub <https://github.com/dtikhonov/lsq
 Introduction
 ============
 
-The LSQUIC library provides facilities for operating a QUIC (Google QUIC
-or IETF QUIC) server or client with optional HTTP (or HTTP/3) functionality.
+Use lsquic to run a QUIC client or server with optional HTTP/3 support.
 To do that, it specifies an application programming interface (API) and
 exposes several basic object types to operate upon:
 
@@ -22,7 +21,7 @@ Engine
 ------
 
 An engine manages connections, processes incoming packets, and schedules outgoing packets.  It can be instantiated in either server or client mode.  If your program needs to have both QUIC client and server functionality, instantiate two engines.  (This is what we do in our LiteSpeed ADC server.)
-In addition, HTTP mode can be turned on for gQUIC and HTTP/3 support.
+Enable HTTP mode to use HTTP/3.
 
 Connection
 ----------
@@ -41,7 +40,8 @@ Application data is transmitted over streams.
 HTTP Mode
 ---------
 
-The HTTP support is included directly into LSQUIC.  The library hides the interaction between the HTTP application layer and the QUIC transport layer and presents a simple, unified way of sending and receiving HTTP messages.  (By "unified way," we mean between Google QUIC and HTTP/3).  Behind the scenes, the library will compress and decompress HTTP headers, add and remove HTTP/3 stream framing, and operate the necessary control streams.
+In HTTP mode, lsquic compresses and decompresses headers with QPACK,
+adds and removes HTTP/3 stream framing, and manages the control streams.
 
 In the following sections, we will describe how to:
 
@@ -74,7 +74,7 @@ initialized using :func:`lsquic_global_init()`:
     }
     /* OK, do something useful */
 
-This will initialize the crypto library, gQUIC server certificate cache, and, depending on the platform, monotonic timers.
+This initializes the crypto library and, on some platforms, monotonic timers.
 If you plan to instantiate engines only in a single mode, client or server,
 you can omit the appropriate flag.
 
@@ -102,12 +102,8 @@ If present, the engine will be in server mode; if not, the engine will
 be in client mode.  If you need both server and client functionality
 in your program, instantiate two engines (or as many as you like).
 
-Using the :macro:`LSENG_HTTP` flag enables the HTTP behavior:  The library
-hides the interaction between the HTTP application layer and the QUIC
-transport layer and presents a simple, unified (between Google QUIC and
-HTTP/3) way of sending and receiving HTTP messages.  Behind the scenes,
-the library will compress and uncompress HTTP headers, add and remove
-HTTP/3 stream framing, and operate the necessary control streams.
+Set :macro:`LSENG_HTTP` to enable HTTP/3 framing and QPACK.
+Omit it to exchange application data directly on QUIC streams.
 
 Engine Configuration
 --------------------
@@ -343,8 +339,7 @@ this tutorial, it is good to know that they are available.
 - Callbacks to control memory allocation for outgoing packets.  These are useful when sending packets using a custom library.  For example, when all packets must be in contiguous memory.
 - Callbacks to observe connection ID lifecycle.  These are useful in multi-process applications.
 - Callbacks that provide access to a shared-memory hash.  This is also used in multi-process applications.
-- HTTP header set processing.  These callbacks may be used in HTTP mode for
-  HTTP/3 and Google QUIC.  The optional ``on_hset_in`` stream callback
+- HTTP/3 header set processing.  The optional ``on_hset_in`` stream callback
   notifies the application when a decoded header set is ready to be collected
   using :func:`lsquic_stream_get_hset()`.
 
@@ -811,7 +806,9 @@ We now switch our attention to making a QUIC connection.  The function :func:`ls
 - The sixth argument is the connection context.  This is used if you need to pass a pointer to the "on new connection" callback.  This context is overwritten by the return value of the "on new connection" callback.
 - The argument "hostname," which is the seventh argument, is used for SNI.  This argument is optional, just as the rest of the arguments that follow.
 - The eighth argument is the initial maximum size of the UDP payload.  This will be the base PLPMTU if DPLPMTUD is enabled.  Specifying zero, or default, is the safe way to go: lsquic will pick a good starting value.
-- The next two arguments allow one to specify a session resumption information to establish a connection faster.  In the case of IETF QUIC, this is the TLS Session Ticket.  To get this ticket, specify the :member:`lsquic_stream_if.on_sess_resume_info` callback.
+- The next two arguments supply saved TLS session data and its size.
+  When lsquic manages the TLS context, use the
+  :member:`lsquic_stream_if.on_sess_resume_info` callback to save this data.
 - The last pair of arguments is for specifying a token to try to prevent a potential stateless retry from the server.  The token is learned in a previous session.  See the optional callback :member:`lsquic_stream_if.on_new_token`.
 
 ::
@@ -836,33 +833,30 @@ This is what is passed to the "send packets out" callback.
 Specifying QUIC version
 =======================
 
-QUIC versions in LSQUIC are gathered in an enum, :type:`lsquic_version`, and have an arbitrary value.
+The values in :type:`lsquic_version` are bit positions, distinct from wire version tags.
 
 ::
 
   enum lsquic_version {
-      LSQVER_043, LSQVER_046, LSQVER_050,     /* Google QUIC */
-      LSQVER_ID29,                            /* IETF QUIC draft */
-      LSQVER_I001, LSQVER_I002,               /* IETF QUIC RFC versions */
-      /* ...some special entries skipped */
-      N_LSQVER    /* <====================== Special value */
+      LSQVER_ID29,
+      LSQVER_I001,
+      LSQVER_I002,
+      LSQVER_RESVED,
+      N_LSQVER,
+      LSQVER_VERNEG
   };
 
-The special value "N_LSQVER" is used to let the engine pick the QUIC version.
-It picks the latest version that is neither deprecated nor experimental.
-(Deprecated and experimental from the point of view of the library.)
+Pass ``N_LSQVER`` to let the engine select a version.  The client prefers
+v1 when enabled.  A session ticket for a supported version overrides the
+version argument and can select a version outside the engine's version mask.
+Pass ``LSQVER_RESVED`` to trigger version negotiation and then select
+from the versions enabled in the engine settings.
 
-Because version enum values are small -- and that is by design -- a list of
-versions can be passed around as bitmasks.
+To enable only v1 and v2, set :member:`lsquic_engine_settings.es_versions`.
 
 ::
 
-  /* This allows list of versions to be specified as bitmask: */
   es_versions = (1 << LSQVER_I001) | (1 << LSQVER_I002);
-
-This is done, for example, when
-specifying list of versions to enable in engine settings using :member:`lsquic_engine_api.ea_versions`.
-There are a couple of more places in the API where this technique is used.
 
 Server callbacks
 ================

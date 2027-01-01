@@ -38,11 +38,6 @@ struct bwp_state;
  *      larger than the max).
  *   4. A lost or scheduled packet may need to be resized (down) when path
  *      changes or MTU is reduced due to an RTO.
- *
- * In IETF, all frames are recorded.  In gQUIC, only STREAM, RST_STREAM,
- * ACK, and STOP_WAITING are recorded.  The latter two are done so that
- * ACK-deleting code in send controller (see po_regen_sz) is the same for
- * both QUIC versions.
  */
 struct frame_rec {
     union {
@@ -86,11 +81,6 @@ typedef struct lsquic_packet_out
 
     enum quic_ft_bit   po_frame_types;  /* Bitmask of QUIC_FRAME_* */
     enum packet_out_flags {
-            /* TODO XXX Phase out PO_MINI in favor of a more specialized flag:
-             * we only need an indicator that a packet contains STREAM frames
-             * but no associated frecs.  This type of packets in only created
-             * by GQUIC mini conn.
-             */
         PO_MINI     = (1 << 0),         /* Allocated by mini connection */
         PO_HELLO    = (1 << 1),         /* Packet contains SHLO or CHLO data */
         PO_SENT     = (1 << 2),         /* Packet has been sent (mini only) */
@@ -99,7 +89,6 @@ typedef struct lsquic_packet_out
 #define POBIT_SHIFT 5
         PO_BITS_0   = (1 << 5),         /* PO_BITS_0 and PO_BITS_1 encode the */
         PO_BITS_1   = (1 << 6),         /*   packet number length.  See macros below. */
-        PO_NONCE    = (1 << 7),         /* Use value in `po_nonce' to generate header */
         PO_VERSION  = (1 << 8),         /* Use value in `po_ver_tag' to generate header */
         PO_CONN_ID  = (1 << 9),         /* Include connection ID in public header */
         PO_REPACKNO = (1 <<10),         /* Regenerate packet number */
@@ -138,11 +127,6 @@ typedef struct lsquic_packet_out
     unsigned short     po_enc_data_sz;  /* Number of usable bytes in data */
     unsigned short     po_sent_sz;      /* If PO_SENT_SZ is set, real size of sent buffer. */
     unsigned short     po_acct_sz;      /* Size added to sc_bytes_scheduled at schedule time. */
-    /* TODO Revisit po_regen_sz once gQUIC is dropped.  Now that all frames
-     * are recorded, we have more flexibility where to place ACK frames; they
-     * no longer really have to be at the beginning of the packet, since we
-     * can locate them.
-     */
     unsigned short     po_regen_sz;     /* Number of bytes at the beginning
                                          * of data containing bytes that are
                                          * not to be retransmitted, e.g. ACK
@@ -153,7 +137,6 @@ typedef struct lsquic_packet_out
     enum header_type   po_header_type:8;
     unsigned char      po_dcid_len;     /* DCID length at last encryption */
     enum {
-        POL_GQUIC    = 1 << 0,         /* Used for logging */
 #define POLEV_SHIFT 1
         POL_ELBIT_0  = 1 << 1,         /* EL bits encode the crypto level. */
         POL_ELBIT_1  = 1 << 2,
@@ -192,10 +175,8 @@ typedef struct lsquic_packet_out
     lsquic_ver_tag_t   po_ver_tag;      /* Set if PO_VERSION is set */
     unsigned short     po_retx_cnt;
     unsigned short     po_padding_sz;
-    unsigned char     *po_nonce;        /* Use to generate header if PO_NONCE is set */
-    const struct network_path
-                      *po_path;
-#define po_token po_nonce
+    unsigned char     *po_token;
+    const struct network_path *po_path;
     struct bwp_state  *po_bwp_state;
 } lsquic_packet_out_t;
 
@@ -398,10 +379,9 @@ lsquic_pofi_next (struct packet_out_frec_iter *pofi);
 
 lsquic_packet_out_t *
 lsquic_packet_out_new (struct lsquic_mm *, struct malo *, int use_cid,
-                       const struct lsquic_conn *, enum packno_bits,
-                       const lsquic_ver_tag_t *, const unsigned char *nonce,
-                       const struct network_path *, enum header_type,
-                       size_t token_sz);
+                        const struct lsquic_conn *, enum packno_bits,
+                        const lsquic_ver_tag_t *, const struct network_path *,
+                        enum header_type, size_t token_sz);
 
 void
 lsquic_packet_out_destroy (lsquic_packet_out_t *,

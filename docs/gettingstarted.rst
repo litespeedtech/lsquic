@@ -10,12 +10,9 @@ It has been tested on i386, x86_64, and ARM (Raspberry Pi and Android).
 Dependencies
 ------------
 
-LSQUIC library uses:
-
-- zlib_;
-- BoringSSL_; and
-- `ls-hpack`_ (as a Git submodule).
-- `ls-qpack`_ (as a Git submodule).
+Building lsquic requires CMake, Perl, zlib_, BoringSSL_, and the
+`ls-qpack`_ Git submodule.  Initialize the submodule with
+``git submodule update --init`` from the repository root.
 
 The accompanying demo command-line tools use libevent_.
 
@@ -38,7 +35,7 @@ Fetch Google home page:
 
 ::
 
-    ./http_client -s www.google.com -p / -o version=h3-29
+    ./http_client -s www.google.com -p / -o version=h3
 
 Run your own server (it does not touch the filesystem, don't worry):
 
@@ -71,7 +68,6 @@ the :doc:`apiref`.
 
 .. _zlib: https://www.zlib.net/
 .. _BoringSSL: https://boringssl.googlesource.com/boringssl/
-.. _`ls-hpack`: https://github.com/litespeedtech/ls-hpack
 .. _`ls-qpack`: https://github.com/litespeedtech/ls-qpack
 .. _libevent: https://libevent.org/
 .. _README: https://github.com/litespeedtech/lsquic/blob/master/README.md

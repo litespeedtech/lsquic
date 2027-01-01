@@ -71,13 +71,7 @@ init_test (struct bw_lifecycle_test *t, enum lsquic_cc cc_algo,
         t->lconn.cn_flags |= LSCONN_SERVER;
     t->lconn.cn_version = version;
     t->lconn.cn_pf = select_pf_by_ver(version);
-    if ((1 << version) & LSQUIC_IETF_VERSIONS)
-    {
-        t->lconn.cn_flags |= LSCONN_IETF;
-        t->lconn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
-    }
-    else
-        t->lconn.cn_esf_c = &lsquic_enc_session_common_gquic_1;
+    t->lconn.cn_esf_c = select_esf_common_by_ver(version);
     lsquic_engine_init_settings(&t->enpub.enp_settings, flags);
     t->enpub.enp_settings.es_cc_algo = cc_algo;
     t->enpub.enp_settings.es_enable_bw_sampler = !!enable_bw_sampler;
@@ -99,7 +93,7 @@ init_test (struct bw_lifecycle_test *t, enum lsquic_cc cc_algo,
                         lsquic_malo_create(sizeof(struct lsquic_packet_out));
     assert(t->conn_pub.packet_out_malo);
     lsquic_send_ctl_init(&t->send_ctl, &t->alset, &t->enpub, &t->ver_neg,
-                 &t->conn_pub, (t->lconn.cn_flags & LSCONN_IETF) ? SC_IETF : 0);
+                                                        &t->conn_pub, 0);
 }
 
 
@@ -2603,7 +2597,7 @@ test_bbr_copilot_datagram_sampling (unsigned flags)
     struct bandwidth expected_bw;
 
     init_test(&t, LSQUIC_CC_BBR_COPILOT, 0, LSQVER_I001, flags, 0);
-    assert(!(t.send_ctl.sc_retx_frames & QUIC_FTBIT_DATAGRAM));
+    assert(!(IQUIC_FRAME_RETX_MASK & QUIC_FTBIT_DATAGRAM));
 
     packet_out = new_packet(&t, 1, 1000);
     packet_out->po_frame_types = QUIC_FTBIT_DATAGRAM;
@@ -2796,9 +2790,8 @@ static void
 test_bbr_copilot_fack_lost_probe_fill (enum lsquic_version version,
                                       unsigned flags, unsigned with_data)
 {
-    /* gQUIC PING is retransmittable, so only PO_BW_PROBE_FILL keeps a lost
-     * probe-fill packet from being rescheduled.  A data packet lost in the
-     * same ACK must still be rescheduled and trigger congestion recovery.
+    /* Only the data packet lost in the same ACK should be rescheduled
+     * and trigger congestion recovery.
      */
     struct bw_lifecycle_test t;
     struct lsquic_packet_out *packet_out, *probe_out, *data_out;
@@ -3181,7 +3174,9 @@ test_bbr3_datagram_sampling (unsigned flags)
 int
 main (void)
 {
-    const enum lsquic_version versions[] = { LSQVER_043, LSQVER_I001, };
+    const enum lsquic_version versions[] = {
+        LSQVER_ID29, LSQVER_I001, LSQVER_I002,
+    };
     const unsigned flags[] = { 0, LSENG_SERVER, };
     const enum lsquic_cc cc_algos[] = {
         LSQUIC_CC_DEFAULT, LSQUIC_CC_CUBIC, LSQUIC_CC_BBR,
@@ -3298,7 +3293,6 @@ main (void)
     test_cubic_runtime_enable();
     test_merged_ack_ecn();
     test_bbr3_initializes_sampler();
-    test_bbr3_immediate_data_restart(LSQVER_043, 0);
     test_bbr3_immediate_data_restart(LSQVER_I001, 0);
     test_bbr3_immediate_data_restart(LSQVER_I001, 1);
     test_datagram_cc_accounting();
@@ -3313,7 +3307,6 @@ main (void)
         for (j = 0; j < sizeof(flags) / sizeof(flags[0]); ++j)
             for (k = 0; k < 3; ++k)
                 test_bbr3_late_ack_cancels_restart(versions[i], flags[j], k);
-    test_bbr3_idle_restart_cancelled_schedule(LSQVER_043, QUIC_FTBIT_STREAM);
     test_bbr3_idle_restart_cancelled_schedule(LSQVER_I001, QUIC_FTBIT_STREAM);
     test_bbr3_idle_restart_cancelled_schedule(LSQVER_I001, QUIC_FTBIT_DATAGRAM);
     for (i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i)
@@ -3355,13 +3348,10 @@ main (void)
                                                     QUIC_FTBIT_STREAM, 0);
             test_bbr_copilot_switch_preserves_state(versions[i], flags[j],
                                                     QUIC_FTBIT_STREAM, 1);
-            if ((1 << versions[i]) & LSQUIC_IETF_VERSIONS)
-            {
-                test_bbr_copilot_switch_preserves_state(versions[i], flags[j],
-                                                    QUIC_FTBIT_DATAGRAM, 0);
-                test_bbr_copilot_switch_preserves_state(versions[i], flags[j],
-                                                    QUIC_FTBIT_DATAGRAM, 1);
-            }
+            test_bbr_copilot_switch_preserves_state(versions[i], flags[j],
+                                                QUIC_FTBIT_DATAGRAM, 0);
+            test_bbr_copilot_switch_preserves_state(versions[i], flags[j],
+                                                QUIC_FTBIT_DATAGRAM, 1);
         }
     test_cc_algo_family_switch();
     test_cc_algo_default();

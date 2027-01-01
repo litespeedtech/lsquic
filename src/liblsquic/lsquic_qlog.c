@@ -179,35 +179,6 @@ lsquic_qlog_sess_resume (const lsquic_cid_t* cid)
 
 
 void
-lsquic_qlog_check_certs (const lsquic_cid_t* cid, const lsquic_str_t **certs,
-                                                                size_t count)
-{
-    size_t i;
-    size_t buf_sz = 0;
-    char *buf = NULL;
-    char *new_buf;
-
-    for (i = 0; i < count; i++)
-    {
-        if (buf_sz < (lsquic_str_len(certs[i]) * 2) + 1)
-        {
-            buf_sz = (lsquic_str_len(certs[i]) * 2) + 1;
-            new_buf = realloc(buf, buf_sz);
-            if (!new_buf)
-                break;
-            buf = new_buf;
-        }
-        lsquic_hex_encode(lsquic_str_cstr(certs[i]), lsquic_str_len(certs[i]),
-                                                                buf, buf_sz);
-        LCID("[%" PRIu64 ",\"SECURITY\",\"CHECK_CERT\",\"CERTLOG\","
-                "{\"certificate\":\"%s\"}]", lsquic_time_now(), buf);
-    }
-    if (buf)
-        free(buf);
-}
-
-
-void
 lsquic_qlog_cert_chain (const lsquic_cid_t* cid, struct stack_st_X509 *chain)
 {
     X509 *cert;

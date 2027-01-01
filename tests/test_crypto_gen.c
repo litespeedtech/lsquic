@@ -7,6 +7,7 @@
 
 #include "lsquic.h"
 #include "lsquic_types.h"
+#include "lsquic_int_types.h"
 #include "lsquic_parse.h"
 
 

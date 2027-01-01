@@ -3167,28 +3167,28 @@ test_bbr3_probe_rtt_marks_app_limited (void)
 
 
 static void
-test_bbr3_ack_packet_eligibility (int ietf)
+test_bbr3_ack_packet_eligibility (void)
 {
     static const struct
     {
         enum quic_ft_bit frames;
         enum packet_out_flags flags;
-        int gquic, ietf;
+        int eligible;
     } cases[] = {
-        { 0,                                      0, 0, 0 },
-        { QUIC_FTBIT_ACK,                          0, 0, 0 },
-        { QUIC_FTBIT_ACK | QUIC_FTBIT_PADDING,      0, 0, 0 },
-        { QUIC_FTBIT_PADDING,                      0, 0, 0 },
-        { QUIC_FTBIT_PING,                         0, 1, 0 },
-        { QUIC_FTBIT_PATH_CHALLENGE,                0, 0, 0 },
-        { QUIC_FTBIT_PATH_RESPONSE,                 0, 0, 0 },
-        { QUIC_FTBIT_TIMESTAMP,                     0, 0, 0 },
-        { QUIC_FTBIT_STREAM,                        0, 1, 1 },
-        { QUIC_FTBIT_ACK | QUIC_FTBIT_STREAM,        0, 1, 1 },
-        { QUIC_FTBIT_CRYPTO,                        0, 1, 1 },
-        { QUIC_FTBIT_DATAGRAM,                      0, 1, 1 },
-        { QUIC_FTBIT_PING,           PO_BW_PROBE_FILL, 1, 1 },
-        { QUIC_FTBIT_STREAM,             PO_LOSS_REC, 1, 1 },
+        { 0,                                      0, 0 },
+        { QUIC_FTBIT_ACK,                          0, 0 },
+        { QUIC_FTBIT_ACK | QUIC_FTBIT_PADDING,      0, 0 },
+        { QUIC_FTBIT_PADDING,                      0, 0 },
+        { QUIC_FTBIT_PING,                         0, 0 },
+        { QUIC_FTBIT_PATH_CHALLENGE,                0, 0 },
+        { QUIC_FTBIT_PATH_RESPONSE,                 0, 0 },
+        { QUIC_FTBIT_TIMESTAMP,                     0, 0 },
+        { QUIC_FTBIT_STREAM,                        0, 1 },
+        { QUIC_FTBIT_ACK | QUIC_FTBIT_STREAM,        0, 1 },
+        { QUIC_FTBIT_CRYPTO,                        0, 1 },
+        { QUIC_FTBIT_DATAGRAM,                      0, 1 },
+        { QUIC_FTBIT_PING,           PO_BW_PROBE_FILL, 1 },
+        { QUIC_FTBIT_STREAM,             PO_LOSS_REC, 1 },
     };
     struct lsquic_bbr3 bbr3;
     struct lsquic_conn lconn = LSCONN_INITIALIZER_CIDLEN(lconn, 8);
@@ -3203,8 +3203,6 @@ test_bbr3_ack_packet_eligibility (int ietf)
     path.np_pack_size = BBR3_TEST_PACKET_SZ;
     conn_pub.lconn = &lconn;
     conn_pub.path = &path;
-    if (ietf)
-        lconn.cn_flags |= LSCONN_IETF;
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
     {
@@ -3215,7 +3213,7 @@ test_bbr3_ack_packet_eligibility (int ietf)
         packet.po_packno = 10;
         packet.po_frame_types = cases[i].frames;
         packet.po_flags = cases[i].flags;
-        if (ietf ? cases[i].ietf : cases[i].gquic)
+        if (cases[i].eligible)
             expected = BBR3_TEST_PACKET_SZ;
         else
             expected = 0;
@@ -3593,8 +3591,7 @@ main (void)
 {
     lsquic_log_to_fstream(stderr, LLTS_NONE);
     test_bbr3_init();
-    test_bbr3_ack_packet_eligibility(0);
-    test_bbr3_ack_packet_eligibility(1);
+    test_bbr3_ack_packet_eligibility();
     test_bbr3_loss_mode_params();
     test_bbr3_startup_drain();
     test_bbr3_startup_does_not_exit_on_loss(LSQUIC_BBR3_LOSS_REGULAR, 5000);

@@ -118,6 +118,7 @@ struct scenario
     int                   (*sc_run)(struct harness *);
     unsigned                sc_scid_len;
     unsigned                sc_cap;         /* Client SCID cap */
+    enum lsquic_version     sc_version;     /* Only version on the server */
 };
 
 
@@ -573,7 +574,14 @@ static lsquic_conn_ctx_t *
 server_on_new_conn (void *ctx, lsquic_conn_t *conn)
 {
     struct harness *const h = ctx;
+    STACK_OF(X509) *chain = lsquic_conn_get_full_peer_cert_chain(conn);
 
+    if (chain)
+    {
+        if (sk_X509_num(chain))
+            record_failure(h, "unexpected client certificate");
+        sk_X509_pop_free(chain, X509_free);
+    }
     h->h_server_conn = conn;
     return (lsquic_conn_ctx_t *) h;
 }
@@ -678,9 +686,19 @@ static void
 client_on_hsk_done (lsquic_conn_t *conn, enum lsquic_hsk_status status)
 {
     struct harness *const h = (struct harness *) lsquic_conn_get_ctx(conn);
+    STACK_OF(X509) *chain;
 
     if (h)
+    {
         h->h_hsk_ok = status == LSQ_HSK_OK || status == LSQ_HSK_RESUMED_OK;
+        if (status == LSQ_HSK_OK)
+        {
+            chain = lsquic_conn_get_full_peer_cert_chain(conn);
+            if (!chain || sk_X509_num(chain) != 1)
+                record_failure(h, "missing self-signed server certificate");
+            sk_X509_pop_free(chain, X509_free);
+        }
+    }
 }
 
 
@@ -843,6 +861,7 @@ setup (struct harness *h, const struct scenario *sc)
 {
     struct lsquic_engine_settings settings;
     struct lsquic_engine_api api;
+    enum lsquic_version version;
     char errbuf[200];
 
     memset(h, 0, sizeof(*h));
@@ -857,7 +876,7 @@ setup (struct harness *h, const struct scenario *sc)
     init_addr(&h->h_client_nat, "198.51.100.7", 40000);
 
     lsquic_engine_init_settings(&settings, LSENG_SERVER);
-    settings.es_versions = 1 << LSQVER_I001;
+    settings.es_versions = 1 << sc->sc_version;
     settings.es_honor_prst = 1;
     settings.es_idle_timeout = 60;
     if (0 != lsquic_engine_check_settings(&settings, LSENG_SERVER, errbuf,
@@ -877,7 +896,16 @@ setup (struct harness *h, const struct scenario *sc)
     REQUIRE(h, h->h_server, "cannot create server engine");
 
     lsquic_engine_init_settings(&settings, 0);
-    settings.es_versions = 1 << LSQVER_I001;
+    if (sc->sc_version == LSQVER_ID29)
+    {
+        version = LSQVER_RESVED;
+        settings.es_versions = 1 << LSQVER_ID29;
+    }
+    else
+    {
+        version = N_LSQVER;
+        settings.es_versions = (1 << LSQVER_I001) | (1 << sc->sc_version);
+    }
     settings.es_scid_len = sc->sc_scid_len;
     settings.es_scid_iss_rate = 0;
     settings.es_idle_timeout = 60;
@@ -897,7 +925,7 @@ setup (struct harness *h, const struct scenario *sc)
     h->h_client = lsquic_engine_new(0, &api);
     REQUIRE(h, h->h_client, "cannot create client engine");
 
-    REQUIRE(h, lsquic_engine_connect(h->h_client, LSQVER_I001,
+    REQUIRE(h, lsquic_engine_connect(h->h_client, version,
             (struct sockaddr *) &h->h_client_local,
             (struct sockaddr *) &h->h_server_addr, h, NULL, "localhost", 0,
             NULL, 0, NULL, 0), "cannot create client connection");
@@ -914,6 +942,8 @@ setup (struct harness *h, const struct scenario *sc)
         h->h_hsk_ok, (void *) h->h_server_conn, h->h_echo_done,
         count_live_cids(h));
     REQUIRE(h, h->h_echo_bad == 0, "initial echo is corrupt");
+    REQUIRE(h, lsquic_conn_quic_version(h->h_client_conn) == sc->sc_version,
+                                            "unexpected negotiated version");
     /* Let ACKs settle */
     (void) pump(h, NULL, 50);
     return 0;
@@ -1277,19 +1307,26 @@ scenario_rpt_no_migration (struct harness *h)
 
 static const struct scenario s_scenarios[] =
 {
-    { "gl100",              scenario_rpt_before_path_response,  8, 2, },
-    { "gl100-cid4",         scenario_rpt_before_path_response,  4, 2, },
-    { "gl100-cid20",        scenario_rpt_before_path_response, 20, 2, },
-    { "gl100-spare",        scenario_rpt_before_path_response,  8, 3, },
-    { "rpt-after-switch",   scenario_rpt_after_switch,          8, 2, },
-    { "rpt-old-path-only",  scenario_rpt_old_path_only,         8, 3, },
+    { "gl100",          scenario_rpt_before_path_response,  8, 2, LSQVER_I001 },
+    { "gl100-cid4",     scenario_rpt_before_path_response,  4, 2, LSQVER_I001 },
+    { "gl100-cid20",    scenario_rpt_before_path_response, 20, 2, LSQVER_I001 },
+    { "gl100-spare",    scenario_rpt_before_path_response,  8, 3, LSQVER_I001 },
+    { "rpt-after-switch",
+                        scenario_rpt_after_switch,          8, 2, LSQVER_I001 },
+    { "rpt-old-path-only",
+                        scenario_rpt_old_path_only,         8, 3, LSQVER_I001 },
     { "rpt-old-path-only-cid20",
-                            scenario_rpt_old_path_only,        20, 3, },
-    { "rpt-reordered",      scenario_rpt_reordered,             8, 3, },
+                        scenario_rpt_old_path_only,        20, 3, LSQVER_I001 },
+    { "rpt-reordered",  scenario_rpt_reordered,             8, 3, LSQVER_I001 },
     { "old-address-returns",
-                            scenario_old_address_returns,       8, 3, },
-    { "voluntary-retire",   scenario_voluntary_retire_and_rpt,  8, 3, },
-    { "rpt-no-migration",   scenario_rpt_no_migration,          8, 2, },
+                        scenario_old_address_returns,       8, 3, LSQVER_I001 },
+    { "voluntary-retire",
+                        scenario_voluntary_retire_and_rpt,  8, 3, LSQVER_I001 },
+    { "rpt-no-migration",
+                        scenario_rpt_no_migration,          8, 2, LSQVER_I001 },
+    { "vn-v1-to-v2",    NULL,                               8, 2, LSQVER_I002 },
+    { "vn-reserved-to-29",
+                        NULL,                               8, 2, LSQVER_ID29 },
 };
 
 
@@ -1353,7 +1390,7 @@ main (int argc, char **argv)
         printf("%-28s ", sc->sc_name);
         fflush(stdout);
         rc = setup(&h, sc);
-        if (rc == 0)
+        if (rc == 0 && sc->sc_run)
             rc = sc->sc_run(&h);
         teardown(&h);
         ++n_run;

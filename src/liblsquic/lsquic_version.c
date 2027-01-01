@@ -12,9 +12,6 @@
 
 static const unsigned char version_tags[N_LSQVER][4] =
 {
-    [LSQVER_043] = { 'Q', '0', '4', '3', },
-    [LSQVER_046] = { 'Q', '0', '4', '6', },
-    [LSQVER_050] = { 'Q', '0', '5', '0', },
     [LSQVER_ID29] = { 0xFF, 0, 0, 29, },
     [LSQVER_I001] = {    0, 0, 0, 1, },
     [LSQVER_I002] = { 0x6B, 0x33, 0x43, 0xCF },
@@ -69,42 +66,6 @@ lsquic_tag2ver_fast (const unsigned char *tag)
     {
         return LSQVER_I002;
     }
-    else if (ch == 'Q' && *(tag + 1) == '0')
-    {
-        if (*(tag + 2) == '5' && *(tag + 3) == '0')
-            return LSQVER_050;
-        else if (*(tag + 2) == '4' && *(tag + 3) == '6')
-            return LSQVER_046;
-    }
-    else if ((ch & 0xf) == 0xa && (*(tag + 1) & 0xf) == 0xa
-            && (*(tag + 2) & 0xf) == 0xa && (*(tag + 3) & 0xf) == 0xa)
-        return LSQVER_RESVED;
-    return N_LSQVER;
-}
-
-
-enum lsquic_version
-lsquic_tag2ver_ietf (const unsigned char *tag)
-{
-    unsigned char ch;
-    ch = *tag;
-    if (ch == '\0' && *(tag + 1) == 0 && *(tag + 2) == 0)
-    {
-        if (*(tag + 3) == 0x01)
-            return LSQVER_I001;
-        else if (*(tag + 3) == 0x00)
-            return LSQVER_VERNEG;
-    }
-    else if (ch == 0xff && *(tag + 1) == 0 && *(tag + 2) == 0)
-    {
-        if (*(tag + 3) == 0x1D)
-            return LSQVER_ID29;
-    }
-    else if (ch == 0x6b && *(tag + 1) == 0x33
-             && *(tag + 2) == 0x43 && *(tag + 3) == 0xcf)
-    {
-        return LSQVER_I002;
-    }
     else if ((ch & 0xf) == 0xa && (*(tag + 1) & 0xf) == 0xa
             && (*(tag + 2) & 0xf) == 0xa && (*(tag + 3) & 0xf) == 0xa)
         return LSQVER_RESVED;
@@ -113,9 +74,6 @@ lsquic_tag2ver_ietf (const unsigned char *tag)
 
 
 const char *const lsquic_ver2str[N_LSQVER] = {
-    [LSQVER_043] = "Q043",
-    [LSQVER_046] = "Q046",
-    [LSQVER_050] = "Q050",
     [LSQVER_ID29] = "FF00001D",
     [LSQVER_I001] = "00000001",
     [LSQVER_I002] = "6B3343CF",
@@ -124,9 +82,6 @@ const char *const lsquic_ver2str[N_LSQVER] = {
 
 
 const char *const lsquic_ver2altstr[N_LSQVER] = {
-    [LSQVER_043] = NULL,
-    [LSQVER_046] = NULL,
-    [LSQVER_050] = NULL,
     [LSQVER_ID29] = "h3-29",
     [LSQVER_I001] = "h3",
     [LSQVER_I002] = "h3-v2",
@@ -138,13 +93,6 @@ enum lsquic_version
 lsquic_str2ver (const char *str, size_t len)
 {
     enum lsquic_version ver;
-    uint32_t tag;
-
-    if (len == sizeof(tag) && 'Q' == str[0])
-    {
-        memcpy(&tag, str, sizeof(tag));
-        return lsquic_tag2ver(tag);
-    }
 
     for (ver = 0; ver < N_LSQVER; ++ver)
     {
@@ -172,11 +120,11 @@ lsquic_gen_ver_tags (unsigned char *buf, size_t bufsz, unsigned version_bitmask)
     unsigned char *const pend = p + bufsz;
     for (n = 0; version_bitmask; ++n)
     {
-        if (version_bitmask & (1 << n))
+        if (version_bitmask & (1u << n))
         {
-            if (p + 4 > pend)
+            if (pend - p < 4)
                 return -1;
-            version_bitmask &= ~(1 << n);
+            version_bitmask &= ~(1u << n);
             tag = lsquic_ver2tag(n);
             if (0 == tag)
                 return -1;

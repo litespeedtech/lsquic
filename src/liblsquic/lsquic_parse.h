@@ -5,7 +5,6 @@
 #include <stdint.h>
 
 #include "lsquic_packet_common.h"
-#include "lsquic_packet_gquic.h"
 #include "lsquic_shared_support.h"
 
 struct lsquic_conn;
@@ -39,18 +38,6 @@ struct ack_info
 
 #define smallest_acked(acki) (+(acki)->ranges[(acki)->n_ranges - 1].low)
 
-/* Chrome may send an empty ACK frame when it closes a connection.
- * We do not know why it occurs -- perhaps a bug in Chrome.
- */
-/* This macro cannot be used in IETF QUIC as zero is a valid packet number.
- * Hopefully the Chrome bug will have been fixed by then.
- */
-static inline unsigned
-empty_ack_frame (const struct ack_info *acki)
-{
-    return largest_acked(acki) == 0;
-}
-
 /* gaf_: generate ACK frame */
 struct lsquic_packno_range;
 typedef const struct lsquic_packno_range *
@@ -63,18 +50,12 @@ typedef lsquic_time_t
 /* gsf_: generate stream frame */
 typedef size_t (*gsf_read_f) (void *stream, void *buf, size_t len, int *fin);
 
-/* This structure contains functions that parse and generate packets and
- * frames in version-specific manner.  To begin with, there is difference
- * between GQUIC's little-endian (Q038 and lower) and big-endian formats
- * (Q039 and higher).  Q046 and higher uses different format for packet headers.
- */
 struct parse_funcs
 {
     /* Return buf length */
     int
     (*pf_gen_reg_pkt_header) (const struct lsquic_conn *,
                 const struct lsquic_packet_out *, unsigned char *, size_t,
-                /* In Q050 and IETF QUIC, these are set: */
                 unsigned *packno_off, unsigned *packno_len);
     void
     (*pf_parse_packet_in_finish) (struct lsquic_packet_in *packet_in,
@@ -125,33 +106,11 @@ struct parse_funcs
                 int *has_missing, lsquic_packno_t *largest_received,
                 const uint64_t *ecn_counts);
     int
-    (*pf_gen_stop_waiting_frame) (unsigned char *buf, size_t buf_len,
-                    lsquic_packno_t cur_packno, enum packno_bits,
-                    lsquic_packno_t least_unacked_packno);
-    int
-    (*pf_parse_stop_waiting_frame) (const unsigned char *buf, size_t buf_len,
-                     lsquic_packno_t cur_packno, enum packno_bits,
-                     lsquic_packno_t *least_unacked);
-    int
-    (*pf_skip_stop_waiting_frame) (size_t buf_len, enum packno_bits);
-    int
-    (*pf_gen_window_update_frame) (unsigned char *buf, int buf_len,
-                                lsquic_stream_id_t stream_id, uint64_t offset);
-    int
-    (*pf_parse_window_update_frame) (const unsigned char *buf, size_t buf_len,
-                              lsquic_stream_id_t *stream_id, uint64_t *offset);
-    /* The third argument for pf_gen_blocked_frame() and pf_parse_blocked_frame()
-     * is Stream ID for GQUIC and offset for IETF QUIC.  Since both of these are
-     * uint64_t, we'll use the same function pointer.  Just have to be a little
-     * careful here.
-     */
-    int
     (*pf_gen_blocked_frame) (unsigned char *buf, size_t buf_len,
-                                                lsquic_stream_id_t stream_id);
+                                                    uint64_t offset);
     int
     (*pf_parse_blocked_frame) (const unsigned char *buf, size_t buf_len,
-        /* TODO: rename third argument when dropping GQUIC */
-                                                lsquic_stream_id_t *stream_id);
+                                                    uint64_t *offset);
     unsigned
     (*pf_blocked_frame_size) (uint64_t);
     unsigned
@@ -182,14 +141,6 @@ struct parse_funcs
                 int *app_error, uint64_t *error_code, uint16_t *reason_length,
                 uint8_t *reason_offset);
     int
-    (*pf_gen_goaway_frame) (unsigned char *buf, size_t buf_len,
-                uint32_t error_code, lsquic_stream_id_t last_good_stream_id,
-                const char *reason, size_t reason_len);
-    int
-    (*pf_parse_goaway_frame) (const unsigned char *buf, size_t buf_len,
-                uint32_t *error_code, lsquic_stream_id_t *last_good_stream_id,
-                uint16_t *reason_length, const char **reason);
-    int
     (*pf_gen_ping_frame) (unsigned char *buf, int buf_len);
     int
     (*pf_parse_path_chal_frame) (const unsigned char *buf, size_t,
@@ -197,16 +148,6 @@ struct parse_funcs
     int
     (*pf_parse_path_resp_frame) (const unsigned char *buf, size_t,
                                                             uint64_t *resp);
-    /* These float reading and writing functions assume `mem' has at least
-     * 2 bytes.
-     */
-    void
-    (*pf_write_float_time16) (lsquic_time_t time_us, void *mem);
-    uint64_t
-    (*pf_read_float_time16) (const void *mem);
-    ssize_t
-    (*pf_generate_simple_prst) (const lsquic_cid_t *cid,
-                                                    unsigned char *, size_t);
     size_t
     (*pf_calc_stream_frame_header_sz) (lsquic_stream_id_t stream_id,
                                             uint64_t offset, unsigned data_sz);
@@ -336,92 +277,11 @@ struct parse_funcs
     (*pf_datagram_frame_size) (size_t);
 };
 
-LSQUIC_EXTERN const struct parse_funcs lsquic_parse_funcs_gquic_Q043;
-LSQUIC_EXTERN const struct parse_funcs lsquic_parse_funcs_gquic_Q046;
-LSQUIC_EXTERN const struct parse_funcs lsquic_parse_funcs_gquic_Q050;
-LSQUIC_EXTERN const struct parse_funcs lsquic_parse_funcs_ietf_v1;
-
-#define select_pf_by_ver(ver) (                                             \
-    (1 << (ver)) & (1 << LSQVER_043)                     ?                  \
-                                         &lsquic_parse_funcs_gquic_Q043 :   \
-    (1 << (ver)) & (1 << LSQVER_046)                            ?           \
-                                         &lsquic_parse_funcs_gquic_Q046 :   \
-    (1 << (ver)) & (1 << LSQVER_050)                            ?           \
-                                         &lsquic_parse_funcs_gquic_Q050 :   \
-    &lsquic_parse_funcs_ietf_v1)
-
-/* This function is gQUIC-version independent */
-int
-lsquic_gquic_parse_packet_in_begin (struct lsquic_packet_in *, size_t length,
-                int is_server, unsigned cid_len, struct packin_parse_state *);
-
-int
-lsquic_Q046_parse_packet_in_short_begin (struct lsquic_packet_in *, size_t length,
-                int is_server, unsigned, struct packin_parse_state *);
-
-int
-lsquic_Q046_parse_packet_in_long_begin (struct lsquic_packet_in *, size_t length,
-                int is_server, unsigned, struct packin_parse_state *);
-
-int
-lsquic_Q050_parse_packet_in_long_begin (struct lsquic_packet_in *, size_t length,
-                int is_server, unsigned, struct packin_parse_state *);
-
-enum quic_frame_type
-lsquic_parse_frame_type_gquic_Q035_thru_Q046 (const unsigned char *, size_t);
-
 extern const enum quic_frame_type lsquic_iquic_byte2type[0x40];
 
-size_t
-lsquic_calc_stream_frame_header_sz_gquic (lsquic_stream_id_t stream_id,
-                                                    uint64_t offset, unsigned);
+LSQUIC_EXTERN const struct parse_funcs lsquic_parse_funcs_ietf_v1;
 
-size_t
-lsquic_gquic_packout_size (const struct lsquic_conn *,
-                                            const struct lsquic_packet_out *);
-
-size_t
-lsquic_gquic_packout_header_size (const struct lsquic_conn *conn,
-                enum packet_out_flags flags, size_t unused, enum header_type,
-                size_t token_sz);
-
-size_t
-lsquic_gquic_po_header_sz (enum packet_out_flags flags);
-
-size_t
-lsquic_gquic_packout_size (const struct lsquic_conn *,
-                                            const struct lsquic_packet_out *);
-
-size_t
-lsquic_gquic_po_header_sz (enum packet_out_flags flags);
-
-/* This maps two bits as follows:
- *  00  ->  1
- *  01  ->  2
- *  10  ->  4
- *  11  ->  6
- *
- * Assumes that only two low bits are set.
- */
-static inline unsigned
-twobit_to_1246 (unsigned bits)
-{
-    return bits * 2 + !bits;
-}
-
-/* This maps two bits as follows:
- *  00  ->  1
- *  01  ->  2
- *  10  ->  4
- *  11  ->  8
- *
- * Assumes that only two low bits are set.
- */
-static inline unsigned
-twobit_to_1248 (unsigned bits)
-{
-    return 1 << bits;
-}
+#define select_pf_by_ver(ver) (&lsquic_parse_funcs_ietf_v1)
 
 #define ECN_COUNTS_STR  " ECT(0): 01234567879012345678790;" \
                         " ECT(1): 01234567879012345678790;" \
@@ -433,16 +293,6 @@ twobit_to_1248 (unsigned bits)
 
 void
 lsquic_acki2str (const struct ack_info *acki, char *, size_t);
-
-void
-lsquic_turn_on_fin_Q035_thru_Q046 (unsigned char *);
-
-enum packno_bits
-lsquic_gquic_calc_packno_bits (lsquic_packno_t packno,
-                        lsquic_packno_t least_unacked, uint64_t n_in_flight);
-
-unsigned
-lsquic_gquic_packno_bits2len (enum packno_bits);
 
 int
 lsquic_merge_acks (struct ack_info *dst, const struct ack_info *src);

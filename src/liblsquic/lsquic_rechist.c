@@ -26,11 +26,9 @@
 
 
 void
-lsquic_rechist_init (struct lsquic_rechist *rechist, int ietf,
-                                                        unsigned max_ranges)
+lsquic_rechist_init (struct lsquic_rechist *rechist, unsigned max_ranges)
 {
     memset(rechist, 0, sizeof(*rechist));
-    rechist->rh_cutoff = ietf ? 0 : 1;
     /* '1' is an odd case that would add an extra conditional in
      * rechist_reuse_last_elem(), so we prohibit it.
      */

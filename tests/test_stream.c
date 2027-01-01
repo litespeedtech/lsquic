@@ -33,6 +33,7 @@
 #include "lsquic_mm.h"
 #include "lsquic_conn_public.h"
 #include "lsquic_logger.h"
+#include "lsquic_int_types.h"
 #include "lsquic_parse.h"
 #include "lsquic_conn.h"
 #include "lsquic_engine_public.h"
@@ -66,6 +67,7 @@ struct test_ctl_settings
     int     tcs_have_delayed_packets;
     int     tcs_can_send;
     int     tcs_write_ack;
+    int     tcs_write_timestamp;
     enum buf_packet_type
             tcs_bp_type;
     enum packno_bits
@@ -92,6 +94,7 @@ init_test_ctl_settings (struct test_ctl_settings *settings)
     settings->tcs_have_delayed_packets = 0;
     settings->tcs_can_send             = 1;
     settings->tcs_write_ack            = 0;
+    settings->tcs_write_timestamp      = 0;
     settings->tcs_bp_type              = BPT_HIGHEST_PRIO;
     settings->tcs_guess_packno_bits    = IQUIC_PACKNO_LEN_2;
     settings->tcs_calc_packno_bits     = IQUIC_PACKNO_LEN_2;
@@ -367,6 +370,17 @@ write_ack (struct lsquic_conn *lconn, struct lsquic_packet_out *packet_out)
     lsquic_send_ctl_incr_pack_sz(&tobjs->send_ctl, packet_out, ack_size,
                                                                 QUIC_FRAME_ACK);
     packet_out->po_regen_sz += ack_size;
+    packet_out->po_ack2ed = 42;
+    if (g_ctl_settings.tcs_write_timestamp)
+    {
+        s = lsquic_packet_out_add_frame(packet_out, &tobjs->eng_pub.enp_mm, 0,
+                            QUIC_FRAME_TIMESTAMP, packet_out->po_data_sz, 3);
+        assert(s == 0);
+        memcpy(packet_out->po_data + packet_out->po_data_sz, "TS1", 3);
+        lsquic_send_ctl_incr_pack_sz(&tobjs->send_ctl, packet_out, 3,
+                                                        QUIC_FRAME_TIMESTAMP);
+        packet_out->po_regen_sz += 3;
+    }
 }
 
 static void
@@ -403,7 +417,6 @@ static void
 init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
                 unsigned initial_stream_window, enum lsquic_version version)
 {
-    unsigned flags = 0;
     int s;
 
     memset(tobjs, 0, sizeof(*tobjs));
@@ -412,12 +425,6 @@ init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
     tobjs->lconn.cn_pf = select_pf_by_ver(version);
     tobjs->lconn.cn_esf_c = select_esf_common_by_ver(version);
     tobjs->ctor_flags = stream_ctor_flags;
-    if ((1 << version) & LSQUIC_IETF_VERSIONS)
-    {
-        tobjs->lconn.cn_flags |= LSCONN_IETF;
-        tobjs->ctor_flags |= SCF_IETF;
-        flags = SC_IETF;
-    }
     network_path.np_pack_size = PACKET_SIZE;
     tobjs->lconn.cn_if = &our_conn_if;
     lsquic_mm_init(&tobjs->eng_pub.enp_mm);
@@ -441,22 +448,19 @@ init_test_objs (struct test_objs *tobjs, unsigned initial_conn_window,
 #endif
     tobjs->initial_stream_window = initial_stream_window;
     lsquic_send_ctl_init(&tobjs->send_ctl, &tobjs->alset, &tobjs->eng_pub,
-                                    &tobjs->ver_neg, &tobjs->conn_pub, flags);
+                                    &tobjs->ver_neg, &tobjs->conn_pub, 0);
     tobjs->stream_if = &stream_if;
     tobjs->stream_if_ctx = &test_ctx;
-    if (tobjs->lconn.cn_flags & LSCONN_IETF)
+    lsquic_qeh_init(&tobjs->qeh, &tobjs->lconn);
+    s = lsquic_qeh_settings(&tobjs->qeh, 0, 0, 0, 0);
+    assert(0 == s);
+    tobjs->conn_pub.qeh = &tobjs->qeh;
+    if (tobjs->ctor_flags & SCF_HTTP)
     {
-        lsquic_qeh_init(&tobjs->qeh, &tobjs->lconn);
-        s = lsquic_qeh_settings(&tobjs->qeh, 0, 0, 0, 0);
-        assert(0 == s);
-        tobjs->conn_pub.u.ietf.qeh = &tobjs->qeh;
-        if (tobjs->ctor_flags & SCF_HTTP)
-        {
-            tobjs->eng_pub.enp_hsi_if = lsquic_http1x_if;
-            lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, 0,
-                                                        &tobjs->eng_pub, 0, 0);
-            tobjs->conn_pub.u.ietf.qdh = &tobjs->qdh;
-        }
+        tobjs->eng_pub.enp_hsi_if = lsquic_http1x_if;
+        lsquic_qdh_init(&tobjs->qdh, &tobjs->lconn, 0,
+                                                    &tobjs->eng_pub, 0, 0);
+        tobjs->conn_pub.qdh = &tobjs->qdh;
     }
 }
 
@@ -468,12 +472,9 @@ deinit_test_objs (struct test_objs *tobjs)
     lsquic_send_ctl_cleanup(&tobjs->send_ctl);
     lsquic_malo_destroy(tobjs->conn_pub.packet_out_malo);
     lsquic_mm_cleanup(&tobjs->eng_pub.enp_mm);
-    if (tobjs->lconn.cn_flags & LSCONN_IETF)
-    {
-        if (tobjs->conn_pub.u.ietf.qdh)
-            lsquic_qdh_cleanup(&tobjs->qdh);
-        lsquic_qeh_cleanup(&tobjs->qeh);
-    }
+    if (tobjs->conn_pub.qdh)
+        lsquic_qdh_cleanup(&tobjs->qdh);
+    lsquic_qeh_cleanup(&tobjs->qeh);
 }
 
 
@@ -505,7 +506,7 @@ assert_scheduled_accounting (const struct lsquic_send_ctl *send_ctl)
     assert(scheduled_acct_sum(send_ctl) == send_ctl->sc_bytes_scheduled);
     TAILQ_FOREACH(packet, &send_ctl->sc_scheduled_packets, po_next)
         if ((packet->po_frame_types
-                            & (send_ctl->sc_retx_frames | QUIC_FTBIT_DATAGRAM))
+                            & (IQUIC_FRAME_RETX_MASK | QUIC_FTBIT_DATAGRAM))
                 || (packet->po_flags & PO_BW_PROBE_FILL))
             ++n_cc;
     assert(n_cc == send_ctl->sc_n_scheduled_cc);
@@ -564,23 +565,15 @@ new_frame_in (struct test_objs *tobjs, size_t off, size_t sz, int fin)
 static lsquic_stream_t *
 new_stream_ext (struct test_objs *tobjs, unsigned stream_id, uint64_t send_off)
 {
-    enum stream_ctor_flags ctor_flags;
-
     if (g_use_crypto_ctor)
         return lsquic_stream_new_crypto(stream_id, &tobjs->conn_pub,
             tobjs->stream_if, tobjs->stream_if_ctx,
             tobjs->ctor_flags | SCF_CRITICAL);
     else
     {
-        /* Only gQUIC reserves the handshake and headers stream IDs. */
-        if (!(tobjs->ctor_flags & SCF_IETF)
-                                        && (stream_id == 3 || stream_id == 1))
-            ctor_flags = SCF_CRITICAL;
-        else
-            ctor_flags = 0;
         return lsquic_stream_new(stream_id, &tobjs->conn_pub, tobjs->stream_if,
             tobjs->stream_if_ctx, tobjs->initial_stream_window, send_off,
-            tobjs->ctor_flags | ctor_flags);
+            tobjs->ctor_flags);
     }
 }
 
@@ -595,22 +588,9 @@ new_stream (struct test_objs *tobjs, unsigned stream_id)
 static struct lsquic_stream *
 new_unlimited_stream (struct test_objs *tobjs)
 {
-    if (tobjs->ctor_flags & SCF_IETF)
-        return lsquic_stream_new_crypto(ENC_LEV_INIT, &tobjs->conn_pub,
-                        tobjs->stream_if, tobjs->stream_if_ctx,
-                        tobjs->ctor_flags | SCF_CRITICAL);
-    else
-        return new_stream(tobjs, 3);
-}
-
-
-static lsquic_packno_t
-first_packno (const struct test_objs *tobjs)
-{
-    if (tobjs->lconn.cn_flags & LSCONN_IETF)
-        return 0;
-    else
-        return 1;
+    return lsquic_stream_new_crypto(ENC_LEV_INIT, &tobjs->conn_pub,
+                    tobjs->stream_if, tobjs->stream_if_ctx,
+                    tobjs->ctor_flags | SCF_CRITICAL);
 }
 
 
@@ -801,8 +781,8 @@ test_loc_FIN_rem_FIN (struct test_objs *tobjs)
     assert(0 == s);
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
     assert((stream->sm_qflags & (SMQF_SERVICE_FLAGS)) == (SMQF_CALL_ONCLOSE));
-    ack_packet(&tobjs->send_ctl, first_packno(tobjs));
-    ack_packet(&tobjs->send_ctl, first_packno(tobjs) + 1);
+    ack_packet(&tobjs->send_ctl, 0);
+    ack_packet(&tobjs->send_ctl, 1);
     assert((stream->sm_qflags & (SMQF_SERVICE_FLAGS)) == (SMQF_CALL_ONCLOSE|SMQF_FREE_STREAM));
     sss = lsquic_stream_sending_state(stream);
     assert(SSS_DATA_RECVD == sss);
@@ -888,8 +868,8 @@ test_rem_FIN_loc_FIN (struct test_objs *tobjs)
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
     assert((stream->sm_qflags & (SMQF_SERVICE_FLAGS)) == SMQF_CALL_ONCLOSE);
 
-    ack_packet(&tobjs->send_ctl, first_packno(tobjs));
-    ack_packet(&tobjs->send_ctl, first_packno(tobjs) + 1);
+    ack_packet(&tobjs->send_ctl, 0);
+    ack_packet(&tobjs->send_ctl, 1);
 
     /* Now we can free the stream: */
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
@@ -926,10 +906,7 @@ test_rem_data_loc_close_and_rst_in (struct test_objs *tobjs)
     /* Early read shutdown results in different frames on different QUIC
      * transports:
      */
-    if (stream->sm_bflags & SMBF_IETF)
-        assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
-    else
-        assert(stream->sm_qflags & SMQF_SEND_RST);
+    assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
     assert(TAILQ_FIRST(&tobjs->conn_pub.service_streams) == stream);
     assert((stream->sm_qflags & SMQF_SERVICE_FLAGS) == SMQF_DRAIN_READ);
     lsquic_stream_drain_read(stream);
@@ -946,17 +923,9 @@ test_rem_data_loc_close_and_rst_in (struct test_objs *tobjs)
     s = lsquic_stream_shutdown(stream, 1);
     assert(0 == s);
 
-    if (stream->sm_bflags & SMBF_IETF)
-    {
-        assert(1 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl)); /* Shutdown performs a flush */
-        assert(stream->n_unacked == 1);
-    }
-    else
-    {
-        /* gQUIC has RST scheduled to be sent, so no FIN is written. */
-        assert(0 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
-        assert(stream->n_unacked == 0);
-    }
+    /* Shutdown performs a flush. */
+    assert(1 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
+    assert(stream->n_unacked == 1);
 
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
     assert((stream->sm_qflags & (SMQF_SERVICE_FLAGS)) == SMQF_CALL_ONCLOSE);
@@ -965,27 +934,16 @@ test_rem_data_loc_close_and_rst_in (struct test_objs *tobjs)
     s = lsquic_stream_rst_in(stream, 100, 1);
     assert(0 == s);
     assert(s_onreset_called.stream == stream);
-    if (stream->sm_bflags & SMBF_IETF)
-        assert(s_onreset_called.how == 0);
-    else
-        assert(s_onreset_called.how == 2);
+    assert(s_onreset_called.how == 0);
 
     assert(!(stream->sm_qflags & SMQF_FREE_STREAM));    /* Not yet */
     assert(stream->sm_qflags & SMQF_CALL_ONCLOSE);
 
     assert(!(stream->sm_qflags & SMQF_WAIT_FIN_OFF));
-    if (stream->sm_bflags & SMBF_IETF)
-    {
-        lsquic_stream_ss_frame_sent(stream);
-        assert(stream->n_unacked == 1);
-        assert(!(stream->sm_qflags & SMQF_FREE_STREAM));
-        send_and_ack_fin(tobjs, stream);
-    }
-    else
-    {
-        lsquic_stream_rst_frame_sent(stream);
-        assert(stream->n_unacked == 0); /* STREAM frame was elided */
-    }
+    lsquic_stream_ss_frame_sent(stream);
+    assert(stream->n_unacked == 1);
+    assert(!(stream->sm_qflags & SMQF_FREE_STREAM));
+    send_and_ack_fin(tobjs, stream);
     assert(TAILQ_EMPTY(&tobjs->conn_pub.sending_streams));
     assert(stream->sm_qflags & SMQF_FREE_STREAM);       /* OK, now */
 
@@ -1037,8 +995,8 @@ test_rem_data_loc_close (struct test_objs *tobjs)
     s = lsquic_stream_shutdown(stream, 1);
     assert(0 == s);
 
-    if (stream->sm_bflags & SMBF_IETF)
-        assert(1 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl)); /* Shutdown performs a flush */
+    /* Shutdown performs a flush. */
+    assert(1 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
 
     assert((stream->sm_qflags & SMQF_SERVICE_FLAGS)
                                     == (SMQF_DRAIN_READ | SMQF_CALL_ONCLOSE));
@@ -1049,20 +1007,10 @@ test_rem_data_loc_close (struct test_objs *tobjs)
     assert(TAILQ_FIRST(&tobjs->conn_pub.service_streams) == stream);
 
     assert(!(stream->sm_qflags & SMQF_FREE_STREAM));
-    if (stream->sm_bflags & SMBF_IETF)
-    {
-        assert((stream->sm_qflags & SMQF_SENDING_FLAGS)
-                                                    == SMQF_SEND_STOP_SENDING);
-        lsquic_stream_ss_frame_sent(stream);
-        send_and_ack_fin(tobjs, stream);
-    }
-    else
-    {
-        lsquic_stream_rst_frame_sent(stream);
-        ++stream->n_unacked;
-        assert(!(stream->sm_qflags & SMQF_FREE_STREAM));
-        lsquic_stream_acked(stream, QUIC_FRAME_RST_STREAM);
-    }
+    assert((stream->sm_qflags & SMQF_SENDING_FLAGS)
+                                                == SMQF_SEND_STOP_SENDING);
+    lsquic_stream_ss_frame_sent(stream);
+    send_and_ack_fin(tobjs, stream);
     assert(TAILQ_EMPTY(&tobjs->conn_pub.sending_streams));
     assert(!(stream->sm_qflags & SMQF_FREE_STREAM));    /* Still no */
 
@@ -1138,10 +1086,7 @@ test_loc_FIN_rem_RST (struct test_objs *tobjs)
     s = lsquic_stream_rst_in(stream, 100, 0);
     assert(0 == s);
     assert(s_onreset_called.stream == stream);
-    if (stream->sm_bflags & SMBF_IETF)
-        assert(s_onreset_called.how == 0);
-    else
-        assert(s_onreset_called.how == 2);
+    assert(s_onreset_called.how == 0);
 
     /* No RST to send, we already sent FIN */
     assert(0 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
@@ -1159,8 +1104,8 @@ test_loc_FIN_rem_RST (struct test_objs *tobjs)
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
     assert((stream->sm_qflags & (SMQF_SERVICE_FLAGS)) == (SMQF_CALL_ONCLOSE));
 
-    ack_packet(&tobjs->send_ctl, first_packno(tobjs));
-    ack_packet(&tobjs->send_ctl, first_packno(tobjs) + 1);
+    ack_packet(&tobjs->send_ctl, 0);
+    ack_packet(&tobjs->send_ctl, 1);
 
 #if 0
     /* OK, here we pretend that we sent a RESET and it was acked */
@@ -1219,51 +1164,32 @@ test_loc_data_rem_RST (struct test_objs *tobjs)
     s = lsquic_stream_rst_in(stream, 200, 0);
     assert(0 == s);
     assert(s_onreset_called.stream == stream);
-    if (stream->sm_bflags & SMBF_IETF)
-        assert(s_onreset_called.how == 0);
-    else
-        assert(s_onreset_called.how == 2);
+    assert(s_onreset_called.how == 0);
 
-    ack_packet(&tobjs->send_ctl, first_packno(tobjs));
-
-    if (!(stream->sm_bflags & SMBF_IETF))
-    {
-        assert(!TAILQ_EMPTY(&tobjs->conn_pub.sending_streams));
-        assert((stream->sm_qflags & SMQF_SENDING_FLAGS) == SMQF_SEND_RST);
-    }
+    ack_packet(&tobjs->send_ctl, 0);
 
     /* Not yet closed: error needs to be collected */
     assert(TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
     assert(0 == (stream->sm_qflags & SMQF_SERVICE_FLAGS));
 
     n = lsquic_stream_write(stream, buf, 100);
-    if (stream->sm_bflags & SMBF_IETF)
-        assert(100 == n);   /* Write successful after reset in IETF */
-    else
-        assert(-1 == n);    /* Error collected */
+    assert(100 == n);   /* Write successful after reset in IETF */
     s = lsquic_stream_close(stream);
     assert(0 == s);     /* Stream successfully closed */
 
-    if (stream->sm_bflags & SMBF_IETF)
-        assert(stream->n_unacked == 1);
+    assert(stream->n_unacked == 1);
 
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
     assert((stream->sm_qflags & SMQF_SERVICE_FLAGS) == SMQF_CALL_ONCLOSE);
-
-    if (!(stream->sm_bflags & SMBF_IETF))
-        lsquic_stream_rst_frame_sent(stream);
 
     lsquic_stream_call_on_close(stream);
 
     assert(TAILQ_EMPTY(&tobjs->conn_pub.sending_streams));
 
-    if (stream->sm_bflags & SMBF_IETF)
-    {
-        /* FIN packet has not been acked yet: */
-        assert(TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
-        /* Now ack it: */
-        send_and_ack_fin(tobjs, stream);
-    }
+    /* FIN packet has not been acked yet: */
+    assert(TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
+    /* Now ack it: */
+    send_and_ack_fin(tobjs, stream);
 
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
     assert((stream->sm_qflags & SMQF_SERVICE_FLAGS) == SMQF_FREE_STREAM);
@@ -1292,7 +1218,6 @@ test_loc_data_rem_SS (struct test_objs *tobjs)
     init_buf(buf_out, sizeof(buf_out));
 
     stream = new_stream(tobjs, 345);
-    assert(stream->sm_bflags & SMBF_IETF);  /* STOP_SENDING is IETF-only */
     n = lsquic_stream_write(stream, buf_out, 100);
     assert(n == 100);
     assert(0 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
@@ -1329,7 +1254,7 @@ test_loc_data_rem_SS (struct test_objs *tobjs)
     const ssize_t nread = lsquic_stream_read(stream, mybuf, sizeof(mybuf));
     assert(nread == 100);
 
-    ack_packet(&tobjs->send_ctl, first_packno(tobjs));
+    ack_packet(&tobjs->send_ctl, 0);
 
     assert(TAILQ_FIRST(&tobjs->conn_pub.sending_streams) == stream);
     assert((stream->sm_qflags & SMQF_SENDING_FLAGS) == SMQF_SEND_RST);
@@ -1346,21 +1271,14 @@ test_loc_data_rem_SS (struct test_objs *tobjs)
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
     assert((stream->sm_qflags & SMQF_SERVICE_FLAGS) == SMQF_CALL_ONCLOSE);
 
-    if (stream->sm_bflags & SMBF_IETF)
-        lsquic_stream_ss_frame_sent(stream);
+    lsquic_stream_ss_frame_sent(stream);
     lsquic_stream_rst_frame_sent(stream);
     lsquic_stream_call_on_close(stream);
 
     assert(TAILQ_EMPTY(&tobjs->conn_pub.sending_streams));
-    if (stream->sm_bflags & SMBF_IETF)
-        assert(stream->sm_qflags & SMQF_WAIT_FIN_OFF);
-    else
-    {
-        assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
-        assert((stream->sm_qflags & SMQF_SERVICE_FLAGS) == SMQF_FREE_STREAM);
-    }
+    assert(stream->sm_qflags & SMQF_WAIT_FIN_OFF);
 
-    const unsigned expected_nread = stream->sm_bflags & SMBF_IETF ? 100 : 200;
+    const unsigned expected_nread = 100;
     lsquic_stream_destroy(stream);
     assert(TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
 
@@ -1671,21 +1589,18 @@ test_loc_RST_rem_FIN (struct test_objs *tobjs)
     lsquic_send_ctl_sent_packet(&tobjs->send_ctl, packet_out);
 
     assert(1 == stream->n_unacked);
-    ack_packet(&tobjs->send_ctl, first_packno(tobjs));
+    ack_packet(&tobjs->send_ctl, 0);
     assert(0 == stream->n_unacked);
     sss = lsquic_stream_sending_state(stream);
     assert(SSS_SEND == sss);
 
     lsquic_stream_maybe_reset(stream, 0, 1);
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.sending_streams));
-    if (stream->sm_bflags & SMBF_IETF)
-    {
-        assert((stream->sm_qflags & SMQF_SENDING_FLAGS)
-                                == (SMQF_SEND_RST | SMQF_SEND_STOP_SENDING));
-        assert(stream->sm_qflags & SMQF_WAIT_FIN_OFF);
-        lsquic_stream_ss_frame_sent(stream);
-        assert(SSS_SEND == lsquic_stream_sending_state(stream));
-    }
+    assert((stream->sm_qflags & SMQF_SENDING_FLAGS)
+                            == (SMQF_SEND_RST | SMQF_SEND_STOP_SENDING));
+    assert(stream->sm_qflags & SMQF_WAIT_FIN_OFF);
+    lsquic_stream_ss_frame_sent(stream);
+    assert(SSS_SEND == lsquic_stream_sending_state(stream));
     assert((stream->sm_qflags & SMQF_SENDING_FLAGS) == SMQF_SEND_RST);
     ++stream->n_unacked;    /* Fake sending of packet with RST_STREAM */
 
@@ -1780,10 +1695,7 @@ test_elision_cc_membership (struct test_objs *tobjs)
             lsquic_send_ctl_incr_pack_sz(&tobjs->send_ctl, packet, len,
                                                                         type);
         }
-        if (stream->sm_bflags & SMBF_IETF)
-            lsquic_stream_stop_sending_in(stream, 12345);
-        else
-            assert(0 == lsquic_stream_rst_in(stream, 0, 0));
+        lsquic_stream_stop_sending_in(stream, 12345);
         assert(!(packet->po_frame_types & QUIC_FTBIT_STREAM));
         assert(tobjs->send_ctl.sc_n_scheduled == 1);
         assert(tobjs->send_ctl.sc_n_scheduled_cc == (keep_data ? 1u : 0u));
@@ -1830,7 +1742,7 @@ test_gapless_elision_middle (struct test_objs *tobjs)
     lsquic_stream_t *streamA, *streamB;
     unsigned char buf[0x1000], buf_out[0x1000];
     size_t n, thresh, written_to_A = 0;
-    int s, fin;
+    int fin;
     lsquic_packet_out_t *packet_out;
 
     streamA = new_stream(tobjs, 345);
@@ -1862,18 +1774,9 @@ test_gapless_elision_middle (struct test_objs *tobjs)
 
     /* Now reset stream B: */
     s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
-    if (streamB->sm_bflags & SMBF_IETF)
-        lsquic_stream_stop_sending_in(streamB, 12345);
-    else
-    {
-        s = lsquic_stream_rst_in(streamB, 0, 0);
-        assert(s == 0);
-    }
+    lsquic_stream_stop_sending_in(streamB, 12345);
     assert(s_onreset_called.stream == streamB);
-    if (streamB->sm_bflags & SMBF_IETF)
-        assert(s_onreset_called.how == 1);
-    else
-        assert(s_onreset_called.how == 2);
+    assert(s_onreset_called.how == 1);
     assert(2 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
     assert_scheduled_accounting(&tobjs->send_ctl);
     /* Verify A again: */
@@ -1883,11 +1786,11 @@ test_gapless_elision_middle (struct test_objs *tobjs)
     assert(0 == memcmp(buf, buf_out, written_to_A));
 
     packet_out = lsquic_send_ctl_next_packet_to_send(&tobjs->send_ctl, 0);
-    assert(packet_out->po_packno == first_packno(tobjs));
+    assert(packet_out->po_packno == 0);
     lsquic_send_ctl_sent_packet(&tobjs->send_ctl, packet_out);
 
     packet_out = lsquic_send_ctl_next_packet_to_send(&tobjs->send_ctl, 0);
-    assert(packet_out->po_packno == first_packno(tobjs) + 1);
+    assert(packet_out->po_packno == 1);
     lsquic_send_ctl_sent_packet(&tobjs->send_ctl, packet_out);
 
     packet_out = lsquic_send_ctl_next_packet_to_send(&tobjs->send_ctl, 0);
@@ -1911,7 +1814,7 @@ test_gapless_elision_beginning (struct test_objs *tobjs)
     lsquic_stream_t *streamA, *streamB;
     unsigned char buf[0x1000], buf_out[0x1000];
     size_t n, thresh, written_to_A = 0;
-    int s, fin;
+    int fin;
     lsquic_packet_out_t *packet_out;
 
     streamA = new_stream(tobjs, 345);
@@ -1944,13 +1847,7 @@ test_gapless_elision_beginning (struct test_objs *tobjs)
 
     /* Now reset stream B: */
     assert(!(streamB->stream_flags & STREAM_FRAMES_ELIDED));
-    if (streamB->sm_bflags & SMBF_IETF)
-        lsquic_stream_stop_sending_in(streamB, 12345);
-    else
-    {
-        s = lsquic_stream_rst_in(streamB, 0, 0);
-        assert(s == 0);
-    }
+    lsquic_stream_stop_sending_in(streamB, 12345);
     assert(streamB->stream_flags & STREAM_FRAMES_ELIDED);
     assert(2 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
     assert_scheduled_accounting(&tobjs->send_ctl);
@@ -1961,11 +1858,11 @@ test_gapless_elision_beginning (struct test_objs *tobjs)
     assert(0 == memcmp(buf, buf_out, written_to_A));
 
     packet_out = lsquic_send_ctl_next_packet_to_send(&tobjs->send_ctl, 0);
-    assert(packet_out->po_packno == first_packno(tobjs));
+    assert(packet_out->po_packno == 0);
     lsquic_send_ctl_sent_packet(&tobjs->send_ctl, packet_out);
 
     packet_out = lsquic_send_ctl_next_packet_to_send(&tobjs->send_ctl, 0);
-    assert(packet_out->po_packno == first_packno(tobjs) + 1);
+    assert(packet_out->po_packno == 1);
     lsquic_send_ctl_sent_packet(&tobjs->send_ctl, packet_out);
 
     packet_out = lsquic_send_ctl_next_packet_to_send(&tobjs->send_ctl, 0);
@@ -1974,13 +1871,10 @@ test_gapless_elision_beginning (struct test_objs *tobjs)
     /* Test on_reset() behavior.  This is unrelated to the gapless elision
      * test, but convenient to do here.
      */
-    if (streamA->sm_bflags & SMBF_IETF)
-    {
-        s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
-        lsquic_stream_stop_sending_in(streamA, 12345);
-        assert(s_onreset_called.stream == streamA);
-        assert(s_onreset_called.how == 1);
-    }
+    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    lsquic_stream_stop_sending_in(streamA, 12345);
+    assert(s_onreset_called.stream == streamA);
+    assert(s_onreset_called.how == 1);
 
     /* Now we can call on_close: */
     lsquic_stream_destroy(streamA);
@@ -2046,7 +1940,7 @@ test_reset_stream_with_flushed_data (struct test_objs *tobjs)
 }
 
 
-/* Neither IETF CRYPTO nor gQUIC headers consume application credit. */
+/* CRYPTO does not consume application credit. */
 static void
 test_unlimited_stream_flush_data (struct test_objs *tobjs)
 {
@@ -2061,13 +1955,10 @@ test_unlimited_stream_flush_data (struct test_objs *tobjs)
     assert(n == 100);
 
     assert(0 == lsquic_stream_flush(stream));
-    if (stream->sm_bflags & SMBF_IETF)
-    {
-        const struct lsquic_packet_out *packet =
-                            TAILQ_FIRST(&tobjs->send_ctl.sc_scheduled_packets);
-        assert(stream->sm_bflags & SMBF_CRYPTO);
-        assert(packet && (packet->po_frame_types & QUIC_FTBIT_CRYPTO));
-    }
+    const struct lsquic_packet_out *packet =
+                        TAILQ_FIRST(&tobjs->send_ctl.sc_scheduled_packets);
+    assert(stream->sm_bflags & SMBF_CRYPTO);
+    assert(packet && (packet->po_frame_types & QUIC_FTBIT_CRYPTO));
     assert(0x4000 == lsquic_conn_cap_avail(cap));
 
     lsquic_stream_maybe_reset(stream, 0xF00DF00D, 1);
@@ -2094,19 +1985,10 @@ test_data_flush_on_close (struct test_objs *tobjs)
     assert(0 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
 
     lsquic_stream_close(stream);
-    if (stream->sm_bflags & SMBF_IETF)
-    {
-        assert(1 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
-        assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
-        lsquic_stream_ss_frame_sent(stream);
-        send_and_ack_fin(tobjs, stream);
-    }
-    else
-    {
-        /* gQUIC elides the STREAM frame. */
-        assert(0 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
-        assert(stream->sm_qflags & SMQF_SEND_RST);
-    }
+    assert(1 == lsquic_send_ctl_n_scheduled(&tobjs->send_ctl));
+    assert(stream->sm_qflags & SMQF_SEND_STOP_SENDING);
+    lsquic_stream_ss_frame_sent(stream);
+    send_and_ack_fin(tobjs, stream);
     assert(!(stream->sm_qflags & SMQF_FREE_STREAM));
     assert(stream->sm_qflags & SMQF_WAIT_FIN_OFF);
 
@@ -2130,51 +2012,37 @@ static void
 test_termination (void)
 {
     struct test_objs tobjs;
-    const struct {
-        int     gquic;
-        int     ietf;
-        void  (*func)(struct test_objs *);
-    } test_funcs[] = {
-        { 1, 1, test_loc_FIN_rem_FIN, },
-        { 1, 1, test_rem_FIN_loc_FIN, },
-        { 1, 1, test_rem_data_loc_close_and_rst_in, },
-        { 1, 1, test_rem_data_loc_close, },
-        { 1, 1, test_loc_FIN_rem_RST, },
-        { 1, 1, test_loc_data_rem_RST, },
-        { 0, 1, test_loc_data_rem_SS, },
-        { 0, 1, test_discarded_receive_credit, },
-        { 0, 1, test_buffered_receive_credit, },
-        { 1, 1, test_shutdown_during_read, },
-        { 0, 1, test_stop_sending_with_pending_reset, },
-        { 0, 1, test_stop_sending_response, },
-        { 1, 1, test_wantwrite_after_shutdown, },
-        { 1, 1, test_loc_RST_rem_FIN, },
+    unsigned i;
+    void (*const test_funcs[])(struct test_objs *) = {
+        test_loc_FIN_rem_FIN,
+        test_rem_FIN_loc_FIN,
+        test_rem_data_loc_close_and_rst_in,
+        test_rem_data_loc_close,
+        test_loc_FIN_rem_RST,
+        test_loc_data_rem_RST,
+        test_loc_data_rem_SS,
+        test_discarded_receive_credit,
+        test_buffered_receive_credit,
+        test_shutdown_during_read,
+        test_stop_sending_with_pending_reset,
+        test_stop_sending_response,
+        test_wantwrite_after_shutdown,
+        test_loc_RST_rem_FIN,
 #ifndef NDEBUG
-        { 1, 1, test_elision_cc_membership, },
-        { 0, 1, test_scheduled_stream_blocked, },
-        { 1, 1, test_gapless_elision_beginning, },
-        { 1, 1, test_gapless_elision_middle, },
+        test_elision_cc_membership,
+        test_scheduled_stream_blocked,
+        test_gapless_elision_beginning,
+        test_gapless_elision_middle,
 #endif
-    }, *tf;
+    };
 
-    for (tf = test_funcs; tf < test_funcs + sizeof(test_funcs) / sizeof(test_funcs[0]); ++tf)
+    for (i = 0; i < sizeof(test_funcs) / sizeof(test_funcs[0]); ++i)
     {
-        if (tf->gquic)
-        {
-            init_test_ctl_settings(&g_ctl_settings);
-            g_ctl_settings.tcs_schedule_stream_packets_immediately = 1;
-            init_test_objs(&tobjs, 0x4000, 0x4000, LSQVER_043);
-            tf->func(&tobjs);
-            deinit_test_objs(&tobjs);
-        }
-        if (tf->ietf)
-        {
-            init_test_ctl_settings(&g_ctl_settings);
-            g_ctl_settings.tcs_schedule_stream_packets_immediately = 1;
-            init_test_objs(&tobjs, 0x4000, 0x4000, LSQVER_I001);
-            tf->func(&tobjs);
-            deinit_test_objs(&tobjs);
-        }
+        init_test_ctl_settings(&g_ctl_settings);
+        g_ctl_settings.tcs_schedule_stream_packets_immediately = 1;
+        init_test_objs(&tobjs, 0x4000, 0x4000, LSQVER_I001);
+        test_funcs[i](&tobjs);
+        deinit_test_objs(&tobjs);
     }
 }
 
@@ -2191,13 +2059,6 @@ test_flushing (void)
         test_unlimited_stream_flush_data,
         test_data_flush_on_close,
     };
-
-    init_test_objs(&tobjs, 0x4000, 0x4000, LSQVER_043);
-    test_unlimited_stream_flush_data(&tobjs);
-    deinit_test_objs(&tobjs);
-    init_test_objs(&tobjs, 0x4000, 0x4000, LSQVER_043);
-    test_data_flush_on_close(&tobjs);
-    deinit_test_objs(&tobjs);
 
     for (i = 0; i < sizeof(test_funcs) / sizeof(test_funcs[0]); ++i)
     {
@@ -3127,6 +2988,7 @@ verify_ack (struct lsquic_packet_out *packet_out)
 
     assert(packet_out->po_regen_sz > 0);
     assert(packet_out->po_frame_types & (1 << QUIC_FRAME_ACK));
+    assert(packet_out->po_ack2ed == 42);
 
     regen_sz = 0;
     frame_types = 0;
@@ -3141,9 +3003,18 @@ verify_ack (struct lsquic_packet_out *packet_out)
             assert(regen_sz == frec->fe_off);
             regen_sz += frec->fe_len;
         }
+        else if (frec->fe_frame_type == QUIC_FRAME_TIMESTAMP)
+        {
+            assert(frec->fe_off == 9 && frec->fe_len == 3);
+            assert(0 == memcmp(packet_out->po_data + frec->fe_off, "TS1", 3));
+            regen_sz += frec->fe_len;
+        }
     }
 
     assert(frame_types & (1 << QUIC_FRAME_ACK));
+    assert(!!(frame_types & QUIC_FTBIT_TIMESTAMP)
+                                        == g_ctl_settings.tcs_write_timestamp);
+    assert(frame_types == packet_out->po_frame_types);
     assert(regen_sz == packet_out->po_regen_sz);
 }
 
@@ -3152,7 +3023,7 @@ verify_ack (struct lsquic_packet_out *packet_out)
  * should trigger ACK generation and move.
  */
 static void
-test_stealing_ack (void)
+test_stealing_ack (int with_timestamp)
 {
     ssize_t nw;
     struct test_objs tobjs;
@@ -3164,6 +3035,7 @@ test_stealing_ack (void)
     init_test_ctl_settings(&g_ctl_settings);
     g_ctl_settings.tcs_schedule_stream_packets_immediately = 0;
     g_ctl_settings.tcs_write_ack = 1;
+    g_ctl_settings.tcs_write_timestamp = with_timestamp;
     g_ctl_settings.tcs_bp_type = BPT_OTHER_PRIO;
 
     init_test_objs(&tobjs, 0x4000, 0x4000, LSQVER_I001);
@@ -3192,7 +3064,7 @@ test_stealing_ack (void)
 
     /* ACK is moved (stolen) from low-priority stream to high-priority stream */
     /* Check old packet */
-    assert(!(TAILQ_FIRST(&bpq->bpq_packets)->po_frame_types & (1 << QUIC_FRAME_ACK)));
+    assert(TAILQ_FIRST(&bpq->bpq_packets)->po_frame_types == QUIC_FTBIT_STREAM);
     /* Check new packet */
     bpq = &tobjs.send_ctl.sc_buffered_packets[g_ctl_settings.tcs_bp_type];
     verify_ack(TAILQ_FIRST(&bpq->bpq_packets));
@@ -3200,7 +3072,7 @@ test_stealing_ack (void)
     /* And now chop regen, see if we hit any asserts there */
     lsquic_packet_out_chop_regen(TAILQ_FIRST(&bpq->bpq_packets));
     /* And now verify that ACK is gone */
-    assert(!(TAILQ_FIRST(&bpq->bpq_packets)->po_frame_types & (1 << QUIC_FRAME_ACK)));
+    assert(TAILQ_FIRST(&bpq->bpq_packets)->po_frame_types == QUIC_FTBIT_STREAM);
 
     lsquic_stream_destroy(lo_stream);
     lsquic_stream_destroy(hi_stream);
@@ -3223,8 +3095,8 @@ test_changing_pack_size (void)
 
     const enum lsquic_version versions_to_test[] =
     {
-        LSQVER_043,
-        LSQVER_046,
+        LSQVER_ID29,
+        LSQVER_I002,
         LSQVER_I001,
     };
 
@@ -3237,13 +3109,8 @@ test_changing_pack_size (void)
                 &tobjs.send_ctl.sc_buffered_packets[g_ctl_settings.tcs_bp_type];
         init_test_objs(&tobjs, 0x4000, 0x4000, versions_to_test[i]);
         n_closed = 0;
-        if (tobjs.lconn.cn_flags & LSCONN_IETF)
-        {
-            network_path.np_pack_size = 4096;
-            len = 2048;
-        }
-        else
-            len = 1024;
+        network_path.np_pack_size = 4096;
+        len = 2048;
         stream = new_stream(&tobjs, 5);
         assert(("Stream initialized", stream));
         const struct test_ctx *const test_ctx_local = tobjs.stream_if_ctx;
@@ -3255,34 +3122,23 @@ test_changing_pack_size (void)
         assert(("not packetized", 0 == bpq->bpq_count));
 
         /* IETF: shrink packet size before a flush */
-        if (tobjs.lconn.cn_flags & LSCONN_IETF)
-            network_path.np_pack_size = PACKET_SIZE;
+        network_path.np_pack_size = PACKET_SIZE;
 
         s = lsquic_stream_flush(stream);
         assert(0 == s);
 
-        if (tobjs.lconn.cn_flags & LSCONN_IETF)
-            assert(("packetized -- 2 packets", 2 == bpq->bpq_count));
-        else
-            assert(("packetized -- 1 packets", 1 == bpq->bpq_count));
+        assert(("packetized -- 2 packets", 2 == bpq->bpq_count));
 
         /* IETF: expand packet size before a write */
-        if (tobjs.lconn.cn_flags & LSCONN_IETF)
-            network_path.np_pack_size = 4096;
+        network_path.np_pack_size = 4096;
 
         nw = lsquic_stream_write(stream, buf, len);
         assert(("n bytes written correctly", (size_t)nw == len));
-        if (tobjs.lconn.cn_flags & LSCONN_IETF)
-            assert(("packetized -- 3 packets", 3 == bpq->bpq_count));
-        else
-            assert(("packetized -- 1 packets", 1 == bpq->bpq_count));
+        assert(("packetized -- 3 packets", 3 == bpq->bpq_count));
 
         s = lsquic_stream_flush(stream);
         assert(0 == s);
-        if (tobjs.lconn.cn_flags & LSCONN_IETF)
-            assert(("packetized -- 3 packets", 3 == bpq->bpq_count));
-        else
-            assert(("packetized -- 2 packets", 2 == bpq->bpq_count));
+        assert(("packetized -- 3 packets", 3 == bpq->bpq_count));
 
         lsquic_stream_destroy(stream);
         assert(("on_close called", 1 == n_closed));
@@ -3312,7 +3168,7 @@ test_reducing_pack_size (void)
 
     const enum lsquic_version versions_to_test[] =
     {
-        LSQVER_050,
+        LSQVER_I002,
         LSQVER_ID29,
         LSQVER_I001,
     };
@@ -3900,9 +3756,7 @@ test_packetization (int schedule_stream_packets_immediately, int dispatch_once,
 }
 
 
-/* Check insufficient STREAM capacity in v1 and the separate gQUIC
- * regression where the initial header estimate is too small.
- */
+/* Check insufficient STREAM capacity. */
 static void
 test_cant_fit_frame (enum lsquic_version version)
 {
@@ -3931,10 +3785,7 @@ test_cant_fit_frame (enum lsquic_version version)
 
     rem = tobjs.lconn.cn_pf->pf_calc_stream_frame_header_sz(streams[1]->id,
                                                                     0, 1) + 1;
-    if (tobjs.lconn.cn_flags & LSCONN_IETF)
-        --rem;  /* One byte short of the requested STREAM capacity. */
-    else
-        ++rem;  /* Trigger the gQUIC header estimation regression. */
+    --rem;  /* One byte short of the requested STREAM capacity. */
 
     packet_out = TAILQ_FIRST(&tobjs.send_ctl.sc_buffered_packets[0].bpq_packets);
     assert(NULL == TAILQ_NEXT(packet_out, po_next));
@@ -3973,59 +3824,6 @@ test_cant_fit_frame (enum lsquic_version version)
 }
 
 
-/* Only gQUIC critical streams have a stream window without a connection
- * window.  CRYPTO has no corresponding MAX_STREAM_DATA update.
- */
-static void
-test_gquic_window_update (void)
-{
-    ssize_t nw;
-    int s;
-    struct test_objs tobjs;
-    struct lsquic_stream *stream;
-    lsquic_packet_out_t *packet_out;
-    struct lsquic_conn_cap *const conn_cap = &tobjs.conn_pub.conn_cap;
-    unsigned char buf[0x1000];
-
-    init_test_objs(&tobjs, 0x4000, 0x4000, LSQVER_043);
-    n_closed = 0;
-    stream = new_stream_ext(&tobjs, 1, 3);
-    nw = lsquic_stream_write(stream, "1234567890", 10);
-    lsquic_stream_flush(stream);
-    assert(("lsquic_stream_write is limited by the send window", 3 == nw));
-    s = lsquic_stream_flush(stream);
-    assert(0 == s);
-    assert(("cc_tosend is not updated when not limited by connection",
-                                            0 == conn_cap->cc_sent));
-    assert(stream->sm_qflags & SMQF_SEND_BLOCKED);
-    nw = read_from_scheduled_packets(&tobjs.send_ctl, stream->id, buf,
-                                                    sizeof(buf), 0, NULL, 0);
-    assert(nw == 3);
-    assert(0 == memcmp(buf, "123", 3));
-
-    /* Pretend we sent out a packet: */
-    packet_out = lsquic_send_ctl_next_packet_to_send(&tobjs.send_ctl, 0);
-    lsquic_send_ctl_sent_packet(&tobjs.send_ctl, packet_out);
-
-    lsquic_stream_window_update(stream, 20);
-    nw = lsquic_stream_write(stream, "4567890", 7);
-    assert(("lsquic_stream_write: wrote remainig 7 bytes", 7 == nw));
-    s = lsquic_stream_flush(stream);
-    assert(0 == s);
-
-    /* Verify written data: */
-    nw = read_from_scheduled_packets(&tobjs.send_ctl, stream->id, buf,
-                                                    sizeof(buf), 3, NULL, 0);
-    assert(nw == 7);
-    assert(0 == memcmp(buf, "4567890", 7));
-
-    lsquic_stream_destroy(stream);
-    assert(("on_close called", 1 == n_closed));
-
-    deinit_test_objs(&tobjs);
-}
-
-
 /* Test that stream is marked as both stream- and connection-blocked */
 static void
 test_blocked_flags (enum lsquic_version version)
@@ -4050,13 +3848,8 @@ test_blocked_flags (enum lsquic_version version)
     assert(0 == s);
     assert(("cc_tosend is updated when limited by connection",
                                             3 == conn_cap->cc_sent));
-    if (stream->sm_bflags & SMBF_IETF)
-    {
-        assert(!(stream->sm_qflags & SMQF_SEND_BLOCKED));
-        assert(stream->stream_flags & STREAM_BLOCKED_SENT);
-    }
-    else
-        assert(stream->sm_qflags & SMQF_SEND_BLOCKED);
+    assert(!(stream->sm_qflags & SMQF_SEND_BLOCKED));
+    assert(stream->stream_flags & STREAM_BLOCKED_SENT);
     assert(3 == stream->blocked_off);
     assert(tobjs.lconn.cn_flags & LSCONN_SEND_BLOCKED);
     assert(3 == conn_cap->cc_blocked);
@@ -4198,14 +3991,13 @@ main (int argc, char **argv)
     test_conn_stats_over_4g();
     test_writing_to_stream_schedule_stream_packets_immediately();
     test_writing_to_stream_outside_callback();
-    test_stealing_ack();
+    test_stealing_ack(0);
+    test_stealing_ack(1);
     test_changing_pack_size();
     test_reducing_pack_size();
     test_window_update1();
-    test_gquic_window_update();
     test_forced_flush_when_conn_blocked();
     test_blocked_flags(LSQVER_I001);
-    test_blocked_flags(LSQVER_043);
     test_reading_from_stream2();
     test_readv_zero_iovcnt();
     test_invalid_iov_args();
@@ -4227,7 +4019,6 @@ main (int argc, char **argv)
     test_read_in_middle();
 
     test_conn_unlimited(LSQVER_I001);
-    test_conn_unlimited(LSQVER_043);
 
     test_flushing();
 
@@ -4243,10 +4034,6 @@ main (int argc, char **argv)
     main_test_packetization();
 
     test_cant_fit_frame(LSQVER_I001);
-    enum lsquic_version ver;
-    for (ver = 0; ver < N_LSQVER; ++ver)
-        if (!((1 << ver) & LSQUIC_IETF_VERSIONS))
-            test_cant_fit_frame(ver);
 
     /* Redo some tests using crypto streams and frames */
     g_use_crypto_ctor = 1;

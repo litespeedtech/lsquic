@@ -3,52 +3,32 @@
 #define LSQUIC_PACKET_COMMON_H 1
 
 
-enum PACKET_PUBLIC_FLAGS
-{
-  PACKET_PUBLIC_FLAGS_VERSION = 1,
-  PACKET_PUBLIC_FLAGS_RST = 2,
-  PACKET_PUBLIC_FLAGS_NONCE = 4,
-  PACKET_PUBLIC_FLAGS_8BYTE_CONNECTION_ID = 8,
-  PACKET_PUBLIC_FLAGS_MULTIPATH = 1 << 6,
-  PACKET_PUBLIC_FLAGS_TWO_OR_MORE_BYTES = 1 << 7,
-};
-
-
-/* The list of frames contains frames both in GQUIC and in IETF QUIC.
- * They are marked as follows:
- *  G   Applicable to GQUIC only
- *  I   Applicable to IETF QUIC only
- *  B   Applicable to both GQUIC and IETF QUIC.
- */
 enum quic_frame_type
 {
     QUIC_FRAME_INVALID,
-    QUIC_FRAME_STREAM,              /* B */
-    QUIC_FRAME_ACK,                 /* B */
-    QUIC_FRAME_PADDING,             /* B */
-    QUIC_FRAME_RST_STREAM,          /* B */
-    QUIC_FRAME_CONNECTION_CLOSE,    /* B */
-    QUIC_FRAME_GOAWAY,              /* G */
-    QUIC_FRAME_WINDOW_UPDATE,       /* G */
-    QUIC_FRAME_BLOCKED,             /* B */
-    QUIC_FRAME_STOP_WAITING,        /* G */
-    QUIC_FRAME_PING,                /* B */
-    QUIC_FRAME_MAX_DATA,            /* I */
-    QUIC_FRAME_MAX_STREAM_DATA,     /* I */
-    QUIC_FRAME_MAX_STREAMS,         /* I */
-    QUIC_FRAME_STREAM_BLOCKED,      /* I */
-    QUIC_FRAME_STREAMS_BLOCKED,     /* I */
-    QUIC_FRAME_NEW_CONNECTION_ID,   /* I */
-    QUIC_FRAME_STOP_SENDING,        /* I */
-    QUIC_FRAME_PATH_CHALLENGE,      /* I */
-    QUIC_FRAME_PATH_RESPONSE,       /* I */
-    QUIC_FRAME_CRYPTO,              /* B */
-    QUIC_FRAME_RETIRE_CONNECTION_ID,/* I */
-    QUIC_FRAME_NEW_TOKEN,           /* I */
-    QUIC_FRAME_HANDSHAKE_DONE,      /* I */
-    QUIC_FRAME_ACK_FREQUENCY,       /* I */
-    QUIC_FRAME_TIMESTAMP,           /* I */
-    QUIC_FRAME_DATAGRAM,            /* I */
+    QUIC_FRAME_STREAM,
+    QUIC_FRAME_ACK,
+    QUIC_FRAME_PADDING,
+    QUIC_FRAME_RST_STREAM,
+    QUIC_FRAME_CONNECTION_CLOSE,
+    QUIC_FRAME_BLOCKED,
+    QUIC_FRAME_PING,
+    QUIC_FRAME_MAX_DATA,
+    QUIC_FRAME_MAX_STREAM_DATA,
+    QUIC_FRAME_MAX_STREAMS,
+    QUIC_FRAME_STREAM_BLOCKED,
+    QUIC_FRAME_STREAMS_BLOCKED,
+    QUIC_FRAME_NEW_CONNECTION_ID,
+    QUIC_FRAME_STOP_SENDING,
+    QUIC_FRAME_PATH_CHALLENGE,
+    QUIC_FRAME_PATH_RESPONSE,
+    QUIC_FRAME_CRYPTO,
+    QUIC_FRAME_RETIRE_CONNECTION_ID,
+    QUIC_FRAME_NEW_TOKEN,
+    QUIC_FRAME_HANDSHAKE_DONE,
+    QUIC_FRAME_ACK_FREQUENCY,
+    QUIC_FRAME_TIMESTAMP,
+    QUIC_FRAME_DATAGRAM,
     N_QUIC_FRAMES
 };
 
@@ -59,10 +39,7 @@ enum quic_ft_bit {
     QUIC_FTBIT_PADDING           = 1 << QUIC_FRAME_PADDING,
     QUIC_FTBIT_RST_STREAM        = 1 << QUIC_FRAME_RST_STREAM,
     QUIC_FTBIT_CONNECTION_CLOSE  = 1 << QUIC_FRAME_CONNECTION_CLOSE,
-    QUIC_FTBIT_GOAWAY            = 1 << QUIC_FRAME_GOAWAY,
-    QUIC_FTBIT_WINDOW_UPDATE     = 1 << QUIC_FRAME_WINDOW_UPDATE,
     QUIC_FTBIT_BLOCKED           = 1 << QUIC_FRAME_BLOCKED,
-    QUIC_FTBIT_STOP_WAITING      = 1 << QUIC_FRAME_STOP_WAITING,
     QUIC_FTBIT_PING              = 1 << QUIC_FRAME_PING,
     QUIC_FTBIT_MAX_DATA          = 1 << QUIC_FRAME_MAX_DATA,
     QUIC_FTBIT_MAX_STREAM_DATA   = 1 << QUIC_FRAME_MAX_STREAM_DATA,
@@ -98,10 +75,7 @@ extern const char * const frame_type_2_str[N_QUIC_FRAMES];
     QUIC_FRAME_SLEN(QUIC_FRAME_PADDING)           + 1 + \
     QUIC_FRAME_SLEN(QUIC_FRAME_RST_STREAM)        + 1 + \
     QUIC_FRAME_SLEN(QUIC_FRAME_CONNECTION_CLOSE)  + 1 + \
-    QUIC_FRAME_SLEN(QUIC_FRAME_GOAWAY)            + 1 + \
-    QUIC_FRAME_SLEN(QUIC_FRAME_WINDOW_UPDATE)     + 1 + \
     QUIC_FRAME_SLEN(QUIC_FRAME_BLOCKED)           + 1 + \
-    QUIC_FRAME_SLEN(QUIC_FRAME_STOP_WAITING)      + 1 + \
     QUIC_FRAME_SLEN(QUIC_FRAME_PING)              + 1 + \
     QUIC_FRAME_SLEN(QUIC_FRAME_MAX_DATA)          + 1 + \
     QUIC_FRAME_SLEN(QUIC_FRAME_MAX_STREAM_DATA)   + 1 + \
@@ -126,22 +100,15 @@ extern const char * const frame_type_2_str[N_QUIC_FRAMES];
 const char *
 lsquic_frame_types_to_str (char *buf, size_t bufsz, enum quic_ft_bit);
 
-/* This value represents a different number of bytes used to encode the packet
- * length based on whether GQUIC or IQUIC is used.
- */
 enum packno_bits
 {
     PACKNO_BITS_0 = 0,
-    GQUIC_PACKNO_LEN_1 = PACKNO_BITS_0,
     IQUIC_PACKNO_LEN_1 = PACKNO_BITS_0,
     PACKNO_BITS_1 = 1,
-    GQUIC_PACKNO_LEN_2 = PACKNO_BITS_1,
     IQUIC_PACKNO_LEN_2 = PACKNO_BITS_1,
     PACKNO_BITS_2 = 2,
-    GQUIC_PACKNO_LEN_4 = PACKNO_BITS_2,
     IQUIC_PACKNO_LEN_3 = PACKNO_BITS_2,
     PACKNO_BITS_3 = 3,
-    GQUIC_PACKNO_LEN_6 = PACKNO_BITS_3,
     IQUIC_PACKNO_LEN_4 = PACKNO_BITS_3,
 };
 
@@ -224,10 +191,8 @@ extern const char *const lsquic_pns2str[];
 
 extern const enum quic_ft_bit lsquic_legal_frames_by_level[][4];
 
-/* Applies both to gQUIC and IETF QUIC, thus "B" for "both" */
-#define BQUIC_FRAME_REGEN_MASK ((1 << QUIC_FRAME_ACK)                \
+#define IQUIC_FRAME_REGEN_MASK ((1 << QUIC_FRAME_ACK)                \
   | (1 << QUIC_FRAME_PATH_CHALLENGE) | (1 << QUIC_FRAME_PATH_RESPONSE) \
-  | (1 << QUIC_FRAME_STOP_WAITING) | (1 << QUIC_FRAME_TIMESTAMP)       \
-  | (1 << QUIC_FRAME_DATAGRAM))
+  | (1 << QUIC_FRAME_TIMESTAMP) | (1 << QUIC_FRAME_DATAGRAM))
 
 #endif

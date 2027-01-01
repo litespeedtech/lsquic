@@ -16,8 +16,6 @@ distribution is used in our own products: LiteSpeed Web Server, LiteSpeed ADC,
 and OpenLiteSpeed.
 
 QUIC versions v1, v2, and Internet-Draft version 29 are enabled by default.
-The deprecated "Google" QUIC versions Q043, Q046,
-and Q050 are still supported, but are not enabled by default.
 
 Standard Compliance
 -------------------
@@ -54,8 +52,8 @@ some compilation and run-time options.
 Requirements
 ------------
 
-To build LSQUIC, you need CMake, zlib, and BoringSSL.  The example program
-uses libevent to provide the event loop.
+To build LSQUIC, you need CMake, Perl, zlib, BoringSSL, and the ls-qpack
+Git submodule.  The example programs use libevent for the event loop.
 
 Building BoringSSL
 ------------------

@@ -32,13 +32,10 @@ struct buf_packet_q
 };
 
 enum send_ctl_flags {
-    SC_TCID0        = (1 << 0),
-    SC_NSTP         = (1 << 2),
     SC_PACE         = (1 << 3),
     SC_SCHED_TICK   = (1 << 4),
     SC_BUFFER_STREAM= (1 << 5),
     SC_WAS_QUIET    = (1 << 6),
-    SC_IETF         = (1 << 7),
 #define SCBIT_LOST_ACK_SHIFT 8
     SC_LOST_ACK_INIT=  1 << 8,
     SC_LOST_ACK_HSK = SC_LOST_ACK_INIT << PNS_HSK,
@@ -71,7 +68,6 @@ typedef struct lsquic_send_ctl {
     lsquic_senhist_t                sc_senhist;
     enum send_ctl_flags             sc_flags;
     enum ecn                        sc_ecn;
-    unsigned                        sc_n_stop_waiting;
     struct lsquic_packets_tailq     sc_unacked_packets[N_PNS];
     lsquic_packno_t                 sc_largest_acked_packno;
     lsquic_time_t                   sc_largest_acked_sent_time;
@@ -97,7 +93,6 @@ typedef struct lsquic_send_ctl {
     unsigned                        sc_n_consec_rtos;
     unsigned                        sc_n_hsk;
     unsigned                        sc_n_tlp;
-    enum quic_ft_bit                sc_retx_frames;
     struct lsquic_alarmset         *sc_alset;
 
     /* Second section: everything else. */
@@ -113,12 +108,8 @@ typedef struct lsquic_send_ctl {
     lsquic_packno_t                 sc_cur_packno;
     lsquic_packno_t                 sc_largest_sent_at_cutback;
     lsquic_packno_t                 sc_max_rtt_packno;
-    /* sc_largest_ack2ed is the packet number sent by peer that we acked and
-     * we know that our ACK was received by peer.  This is used to determine
-     * the receive history cutoff point for the purposes of generating ACK
-     * frames in the absense of STOP_WAITING frames.  Used when NSTP option
-     * is set.  (The "ack2ed" is odd enough to not be confused with anything
-     * else and it is not insanely long.)
+    /* Highest peer packet number covered by an acknowledged ACK.
+     * This determines the receive history cutoff in each number space.
      */
     lsquic_packno_t                 sc_largest_ack2ed[N_PNS];
     /* sc_largest_acked is the largest packet number in PNS_APP packet number
@@ -310,15 +301,6 @@ lsquic_send_ctl_scheduled_ack (lsquic_send_ctl_t *ctl, int pns,
 }
 
 void
-lsquic_send_ctl_set_tcid0 (lsquic_send_ctl_t *, int);
-
-static inline unsigned
-lsquic_send_ctl_turn_nstp_on (lsquic_send_ctl_t *ctl)
-{
-    return (ctl)->sc_flags |= SC_NSTP;
-}
-
-void
 lsquic_send_ctl_elide_stream_frames (lsquic_send_ctl_t *, lsquic_stream_id_t);
 
 int
@@ -339,18 +321,6 @@ lsquic_send_ctl_reset_packnos (lsquic_send_ctl_t *);
 
 void
 lsquic_send_ctl_ack_to_front (struct lsquic_send_ctl *, unsigned n_acks);
-
-static inline unsigned 
-lsquic_send_ctl_n_stop_waiting (const lsquic_send_ctl_t *ctl)
-{
-    return +(ctl)->sc_n_stop_waiting;
-}
-
-static inline void
-lsquic_send_ctl_n_stop_waiting_reset (lsquic_send_ctl_t *ctl)
-{
-    ctl->sc_n_stop_waiting = 0;
-}
 
 void
 lsquic_send_ctl_drop_scheduled (lsquic_send_ctl_t *);
@@ -484,9 +454,6 @@ lsquic_send_ctl_cancel_path_verification (struct lsquic_send_ctl *,
 
 void
 lsquic_send_ctl_resize (struct lsquic_send_ctl *);
-
-void
-lsquic_send_ctl_return_enc_data (struct lsquic_send_ctl *);
 
 static inline unsigned
 lsquic_send_ctl_1rtt_acked (const struct lsquic_send_ctl *ctl)

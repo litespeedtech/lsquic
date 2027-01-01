@@ -99,8 +99,8 @@ static struct test_spec test_specs[] =
         .lineno = __LINE__,
         .desc = "split three 1500-byte packets with several STREAM frames from different streams",
         .prog = "P1500;"
-                "N;p20;S0-200;S1-300;S2-200;h18;S3-20f;t2;S2-2000;"
-                "N;c0-30;j11;S2-2000;"
+                "N;m20;S0-200;S1-300;S2-200;e18;S3-20f;q2;S2-2000;"
+                "N;c0-30;g11;S2-2000;"
                 "N;S2-2000;"
                 "V;"
                 "L0;D1;R;V;J0>1200;"
@@ -129,7 +129,7 @@ static struct test_spec test_specs[] =
     {
         .lineno = __LINE__,
         .desc = "one packet, frame too large",
-        .prog = "P2000;N;m1500;V;P1000;R;",
+        .prog = "P2000;N;j1500;V;P1000;R;",
         .expect_error = 1,
     },
     {
@@ -182,8 +182,6 @@ init_test_ctx (struct test_ctx *ctx, const struct test_spec *spec,
     lsquic_mm_init(&ctx->enpub.enp_mm);
     LSCONN_INITIALIZE(&ctx->lconn);
     ctx->lconn.cn_version = version;
-    if ((1 << version) & LSQUIC_IETF_VERSIONS)
-        ctx->lconn.cn_flags |= LSCONN_IETF;
     ctx->lconn.cn_flags |= LSCONN_HANDSHAKE_DONE;   /* For short packet headers */
     ctx->lconn.cn_pf = select_pf_by_ver(version);
     ctx->lconn.cn_esf_c = select_esf_common_by_ver(version);
@@ -218,7 +216,7 @@ new_packet (struct test_ctx *ctx)
 
     packet_out = lsquic_packet_out_new(&ctx->enpub.enp_mm,
                     ctx->enpub.enp_mm.malo.packet_out, 1, &ctx->lconn,
-                    PACKNO_BITS_0, 0, NULL, &ctx->path, HETY_SHORT, 0);
+                    PACKNO_BITS_0, 0, &ctx->path, HETY_SHORT, 0);
     if (packet_out)
         packet_out->po_packno = packno++;
 
@@ -241,11 +239,6 @@ new_input_packet (struct test_ctx *ctx)
 
 struct my_read_ctx {
     struct stream_read_cursor *cursor;
-    /* XXX Turns out, gQUIC and IETF QUIC STREAM frame generators differ in
-     * what they pass to the read() function.  The former does not limit
-     * itself to pf_gen_stream_frame()'s `size'.  Rather than change and
-     * retest gQUIC code, put a limiter in this unit test file instead.
-     */
     size_t                     max;
     int                        fin;
 };
@@ -340,7 +333,7 @@ make_non_stream_frame (struct test_ctx *ctx,
                 fill_byte, frame_type, packet_out->po_data_sz, nbytes);
     packet_out->po_data_sz += nbytes;
     packet_out->po_frame_types |= 1 << frame_type;
-    if ((1 << frame_type) & BQUIC_FRAME_REGEN_MASK)
+    if ((1 << frame_type) & IQUIC_FRAME_REGEN_MASK)
         packet_out->po_regen_sz += nbytes;
     LSQ_DEBUG("wrote %s frame of %zd bytes", frame_type_2_str[frame_type],
                                                                     nbytes);
@@ -488,7 +481,7 @@ verify_non_stream_frames (struct test_ctx *ctx, const struct test_spec *spec)
         for (frec = lsquic_pofi_first(&pofi, packet_out); frec;
                                             frec = lsquic_pofi_next(&pofi))
         {
-            if ((1 << frec->fe_frame_type) & BQUIC_FRAME_REGEN_MASK)
+            if ((1 << frec->fe_frame_type) & IQUIC_FRAME_REGEN_MASK)
             {
                 assert(regen_sz == 0 || regen_sz == off);
                 regen_sz += frec->fe_len;

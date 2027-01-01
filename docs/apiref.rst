@@ -28,40 +28,37 @@ has the form MAJOR.MINOR.PATCH, where
 QUIC Versions
 -------------
 
-LSQUIC supports two types of QUIC protocol: Google QUIC and IETF QUIC.
-Google QUIC versions are deprecated and are not enabled by default.  Both
-types are included in a single enum:
+lsquic supports QUIC draft-29, v1 and v2.  Draft-29 has value zero.
+Version numbers and mask bits can vary between releases.  When upgrading,
+rebuild applications and bindings and regenerate stored version masks.
 
-.. type:: enum lsquic_version
+.. enum:: lsquic_version
 
-    .. member:: LSQVER_043
-
-        Google QUIC version Q043; this version is deprecated.
-
-    .. member:: LSQVER_046
-
-        Google QUIC version Q046; this version is deprecated.
-
-    .. member:: LSQVER_050
-
-        Google QUIC version Q050; this version is deprecated.
-
-    .. member:: LSQVER_ID29
+    .. enumerator:: LSQVER_ID29
 
         IETF QUIC version ID 29
 
-    .. member:: LSQVER_I001
+    .. enumerator:: LSQVER_I001
 
         IETF QUIC version 1.
 
-    .. member:: LSQVER_I002
+    .. enumerator:: LSQVER_I002
 
         IETF QUIC version 2.
 
-    .. member:: N_LSQVER
+    .. enumerator:: LSQVER_RESVED
+
+        Reserved version used to trigger version negotiation.
+
+    .. enumerator:: N_LSQVER
 
         Special value indicating the number of versions in the enum.  It
         may be used as argument to :func:`lsquic_engine_connect()`.
+
+    .. enumerator:: LSQVER_VERNEG
+
+        Identifies a Version Negotiation packet.  Do not set this bit in
+        the enabled version mask.
 
 .. type:: enum lsquic_cc
 
@@ -78,23 +75,13 @@ Several version lists (as bitmasks) are defined in :file:`lsquic.h`:
 
 List of all supported versions.
 
-.. macro:: LSQUIC_FORCED_TCID0_VERSIONS
-
-List of versions in which the server never includes CID in short packets.
-
 .. macro:: LSQUIC_EXPERIMENTAL_VERSIONS
 
 Experimental versions.
 
 .. macro:: LSQUIC_DEPRECATED_VERSIONS
 
-Deprecated versions.  Deprecated versions are supported, but they are not
-enabled by default.
-
-.. macro:: LSQUIC_GQUIC_HEADER_VERSIONS
-
-Versions that have Google QUIC-like headers.  Only Q043 remains in this
-list.
+The mask is zero.  No deprecated versions remain.
 
 .. macro:: LSQUIC_IETF_VERSIONS
 
@@ -102,8 +89,7 @@ IETF QUIC versions.
 
 .. macro:: LSQUIC_IETF_DRAFT_VERSIONS
 
-IETF QUIC *draft* versions.  When IETF QUIC v1 is released, it will not
-be included in this list.
+Draft-29 and the reserved version.
 
 LSQUIC Types
 ------------
@@ -211,9 +197,7 @@ created:
     is set) or client mode.  If you need both server and client in your program,
     create two engines (or as many as you'd like).
 
-    Specifying ``LSENG_HTTP`` flag enables the HTTP functionality: HTTP/2-like
-    for Google QUIC connections and HTTP/3 functionality for IETF QUIC
-    connections.
+    Set ``LSENG_HTTP`` to enable HTTP/3.
 
 .. macro:: LSENG_SERVER
 
@@ -345,30 +329,19 @@ settings structure:
 
     .. member:: unsigned        es_versions
 
-        This is a bit mask wherein each bit corresponds to a value in
-        :type:`lsquic_version`.  Client starts negotiating with the highest
-        version and goes down.  Server supports either of the versions
-        specified here.  This setting applies to both Google and IETF QUIC.
+        Bit mask of enabled versions, indexed by :type:`lsquic_version`.
+        When choosing from this mask, the client prefers v1 if enabled.
+        A session ticket for a supported version can override the choice.
 
         The default value is :macro:`LSQUIC_DF_VERSIONS`.
 
     .. member:: unsigned        es_cfcw
 
-       Initial default connection flow control window.
-
-       In server mode, per-connection values may be set lower than
-       this if resources are scarce.
-
-       Do not set es_cfcw and es_sfcw lower than :macro:`LSQUIC_MIN_FCW`.
+       Ignored.  Use :member:`lsquic_engine_settings.es_init_max_data`.
 
     .. member:: unsigned        es_sfcw
 
-       Initial default stream flow control window.
-
-       In server mode, per-connection values may be set lower than
-       this if resources are scarce.
-
-       Do not set es_cfcw and es_sfcw lower than :macro:`LSQUIC_MIN_FCW`.
+       Ignored.  Use the ``es_init_max_stream_data_*`` settings.
 
     .. member:: unsigned        es_max_cfcw
 
@@ -377,10 +350,7 @@ settings structure:
        which means that CFCW is not allowed to increase from its initial
        value.
 
-       This setting is applicable to both gQUIC and IETF QUIC.
-
-       See :member:`lsquic_engine_settings.es_cfcw`,
-       :member:`lsquic_engine_settings.es_init_max_data`.
+       See :member:`lsquic_engine_settings.es_init_max_data`.
 
     .. member:: unsigned        es_max_sfcw
 
@@ -388,17 +358,12 @@ settings structure:
        window is allowed to reach due to auto-tuning.  By default, this
        value is zero, meaning that auto-tuning is turned off.
 
-       This setting is applicable to both gQUIC and IETF QUIC.
-
-       See :member:`lsquic_engine_settings.es_sfcw`,
-       :member:`lsquic_engine_settings.es_init_max_stream_data_bidi_local`,
+       See :member:`lsquic_engine_settings.es_init_max_stream_data_bidi_local`,
        :member:`lsquic_engine_settings.es_init_max_stream_data_bidi_remote`.
 
     .. member:: unsigned        es_max_streams_in
 
-        Maximum incoming streams, a.k.a. MIDS.
-
-        Google QUIC only.
+        Initial limit on incoming streams.
 
     .. member:: unsigned long   es_handshake_to
 
@@ -414,30 +379,24 @@ settings structure:
 
     .. member:: unsigned long   es_idle_conn_to
 
-        Idle connection timeout, a.k.a ICSL, in microseconds; GQUIC only.
-
-        Defaults to :macro:`LSQUIC_DF_IDLE_CONN_TO`
+        Ignored.  Use :member:`lsquic_engine_settings.es_idle_timeout` in seconds.
 
     .. member:: int             es_silent_close
 
         When true, ``CONNECTION_CLOSE`` is not sent when connection times out.
         The server will also not send a reply to client's ``CONNECTION_CLOSE``.
 
-        Corresponds to SCLS (silent close) gQUIC option.
-
     .. member:: unsigned        es_max_header_list_size
 
-       This corresponds to SETTINGS_MAX_HEADER_LIST_SIZE
-       (:rfc:`7540#section-6.5.2`).  0 means no limit.  Defaults
-       to :func:`LSQUIC_DF_MAX_HEADER_LIST_SIZE`.
+       HTTP/3 ``SETTINGS_MAX_FIELD_SECTION_SIZE``.  Zero means no limit.
+       Defaults to :macro:`LSQUIC_DF_MAX_HEADER_LIST_SIZE`.
 
     .. member:: unsigned        es_max_header_sets
 
        Maximum number of completed header sets that may be buffered on an HTTP
        stream while awaiting application processing.  When the limit is
        reached, HTTP/3 parsing on the stream is suspended until the application
-       claims enough header sets to bring the queue below the limit.  Receiving
-       an additional gQUIC header set is treated as a connection error.  This
+       claims enough header sets to bring the queue below the limit.  This
        limit is local to the receiving endpoint and has no corresponding peer
        setting.  The value must be greater than zero.  Defaults to
        :macro:`LSQUIC_DF_MAX_HEADER_SETS_SERVER` in server mode and
@@ -445,12 +404,20 @@ settings structure:
 
     .. member:: const char     *es_ua
 
-        UAID -- User-Agent ID.  Defaults to :macro:`LSQUIC_DF_UA`.
+        Ignored by the library.  The example HTTP client uses this value
+        for its User-Agent header.
 
-        Google QUIC only.
+    .. member:: uint64_t es_sttl
+    .. member:: uint32_t es_pdmd
+    .. member:: uint32_t es_aead
+    .. member:: uint32_t es_kexs
 
+        Unused handshake settings retained for compatibility.
 
-       More parameters for server
+    .. member:: int es_support_srej
+
+        Allow the server to send Retry packets when appropriate.  Clients
+        always support Retry.
 
     .. member:: unsigned        es_max_inchoate
 
@@ -477,45 +444,23 @@ settings structure:
 
     .. member:: int             es_support_tcid0
 
-       If set to true value, the server will not include connection ID in
-       outgoing packets if client's CHLO specifies TCID=0.
-
-       For client, this means including TCID=0 into CHLO message.  Note that
-       in this case, the engine tracks connections by the
-       (source-addr, dest-addr) tuple, thereby making it necessary to create
-       a socket for each connection.
-
-       This option has no effect in Q046 and Q050, as the server never includes
-       CIDs in the short packets.
-
-       This setting is applicable to gQUIC only.
-
-       The default is :func:`LSQUIC_DF_SUPPORT_TCID0`.
+       Ignored.  Use :member:`lsquic_engine_settings.es_scid_len` to set the source CID length.
 
     .. member:: int             es_support_nstp
 
-       Q037 and higher support "No STOP_WAITING frame" mode.  When set, the
-       client will send NSTP option in its Client Hello message and will not
-       sent STOP_WAITING frames, while ignoring incoming STOP_WAITING frames,
-       if any.  Note that if the version negotiation happens to downgrade the
-       client below Q037, this mode will *not* be used.
-
-       This option does not affect the server, as it must support NSTP mode
-       if it was specified by the client.
-
-        Defaults to :macro:`LSQUIC_DF_SUPPORT_NSTP`.
+       Ignored.  Retained for compatibility.
 
     .. member:: int             es_honor_prst
 
        If set to true value, the library will drop connections when it
-       receives corresponding Public Reset packet.  The default is to
+       receives corresponding stateless reset packet.  The default is to
        ignore these packets.
 
        The default is :macro:`LSQUIC_DF_HONOR_PRST`.
 
     .. member:: int             es_send_prst
 
-       If set to true value, the library will send Public Reset packets
+       If set to true value, the library will send stateless reset packets
        in response to incoming packets with unknown Connection IDs.
 
        The default is :macro:`LSQUIC_DF_SEND_PRST`.
@@ -589,8 +534,6 @@ settings structure:
        :macro:`LSQUIC_DF_INIT_MAX_DATA_CLIENT` or
        :macro:`LSQUIC_DF_INIT_MAX_DATA_SERVER`.
 
-       IETF QUIC only.
-
     .. member:: unsigned        es_init_max_stream_data_bidi_remote
 
        Initial max stream data.
@@ -601,8 +544,6 @@ settings structure:
        :macro:`LSQUIC_DF_INIT_MAX_STREAM_DATA_BIDI_REMOTE_CLIENT` or
        :macro:`LSQUIC_DF_INIT_MAX_STREAM_DATA_BIDI_REMOTE_SERVER`.
 
-       IETF QUIC only.
-
     .. member:: unsigned        es_init_max_stream_data_bidi_local
 
        Initial max stream data.
@@ -612,8 +553,6 @@ settings structure:
        Depending on the engine mode, the default value is either
        :macro:`LSQUIC_DF_INIT_MAX_STREAM_DATA_BIDI_LOCAL_CLIENT` or
        :macro:`LSQUIC_DF_INIT_MAX_STREAM_DATA_BIDI_LOCAL_SERVER`.
-
-       IETF QUIC only.
 
     .. member:: unsigned        es_init_max_stream_data_uni
 
@@ -626,8 +565,6 @@ settings structure:
        :macro:`LSQUIC_DF_INIT_MAX_STREAM_DATA_UNI_CLIENT` or
        :macro:`LSQUIC_DF_INIT_MAX_STREAM_DATA_UNI_SERVER`.
 
-       IETF QUIC only.
-
     .. member:: unsigned        es_init_max_streams_bidi
 
        Maximum initial number of bidirectional stream.
@@ -635,8 +572,6 @@ settings structure:
        This is a transport parameter.
 
        Default value is :macro:`LSQUIC_DF_INIT_MAX_STREAMS_BIDI`.
-
-       IETF QUIC only.
 
     .. member:: unsigned        es_init_max_streams_uni
 
@@ -647,24 +582,15 @@ settings structure:
        Default value is :macro:`LSQUIC_DF_INIT_MAX_STREAMS_UNI_CLIENT` or
        :macro:`LSQUIC_DF_INIT_MAX_STREAM_DATA_UNI_SERVER`.
 
-       IETF QUIC only.
-
     .. member:: unsigned        es_idle_timeout
 
        Idle connection timeout.
 
        This is a transport parameter.
 
-       (Note: `es_idle_conn_to` is not reused because it is in microseconds,
-       which, I now realize, was not a good choice.  Since it will be
-       obsoleted some time after the switchover to IETF QUIC, we do not
-       have to keep on using strange units.)
-
        Default value is :macro:`LSQUIC_DF_IDLE_TIMEOUT`.
 
        Maximum value is 600 seconds.
-
-       IETF QUIC only.
 
     .. member:: unsigned        es_ping_period
 
@@ -674,8 +600,6 @@ settings structure:
        By default, the server does not send PINGs and the period is set to zero.
        The client's default value is :macro:`LSQUIC_DF_PING_PERIOD`.
 
-       IETF QUIC only.
-
     .. member:: int             es_ping_without_streams
 
        If set to true and :member:`es_ping_period` is non-zero, the
@@ -684,15 +608,11 @@ settings structure:
 
        Default value is :macro:`LSQUIC_DF_PING_WITHOUT_STREAMS`.
 
-       IETF QUIC only.
-
     .. member:: unsigned        es_scid_len
 
        Source Connection ID length.  Valid values are 0 through 20, inclusive.
 
        Default value is :macro:`LSQUIC_DF_SCID_LEN`.
-
-       IETF QUIC only.
 
     .. member:: unsigned        es_scid_iss_rate
 
@@ -702,8 +622,6 @@ settings structure:
 
        Default value is :macro:`LSQUIC_DF_SCID_ISS_RATE`.
 
-       IETF QUIC only.
-
     .. member:: unsigned        es_qpack_dec_max_size
 
        Maximum size of the QPACK dynamic table that the QPACK decoder will
@@ -711,16 +629,12 @@ settings structure:
 
        The default is :macro:`LSQUIC_DF_QPACK_DEC_MAX_SIZE`.
 
-       IETF QUIC only.
-
     .. member:: unsigned        es_qpack_dec_max_blocked
 
        Maximum number of blocked streams that the QPACK decoder is willing
        to tolerate.
 
        The default is :macro:`LSQUIC_DF_QPACK_DEC_MAX_BLOCKED`.
-
-       IETF QUIC only.
 
     .. member:: unsigned        es_qpack_enc_max_size
 
@@ -730,8 +644,6 @@ settings structure:
 
        The default is :macro:`LSQUIC_DF_QPACK_ENC_MAX_SIZE`.
 
-       IETF QUIC only.
-
     .. member:: unsigned        es_qpack_enc_max_blocked
 
        Maximum number of blocked streams that the QPACK encoder is willing
@@ -740,23 +652,17 @@ settings structure:
 
        The default is :macro:`LSQUIC_DF_QPACK_ENC_MAX_BLOCKED`.
 
-       IETF QUIC only.
-
     .. member:: int             es_ecn
 
        Enable ECN support.
 
        The default is :macro:`LSQUIC_DF_ECN`
 
-       IETF QUIC only.
-
     .. member:: int             es_allow_migration
 
        Allow peer to migrate connection.
 
        The default is :macro:`LSQUIC_DF_ALLOW_MIGRATION`
-
-       IETF QUIC only.
 
     .. member:: enum lsquic_cc  es_cc_algo
 
@@ -1022,9 +928,7 @@ out of date.  Please check your :file:`lsquic.h` for actual values.*
 
 .. macro::      LSQUIC_MIN_FCW
 
-    Minimum flow control window is set to 16 KB for both client and server.
-    This means we can send up to this amount of data before handshake gets
-    completed.
+    Historical minimum for the unused es_cfcw and es_sfcw fields.
 
 .. macro:: LSQUIC_DF_VERSIONS
 
@@ -1100,7 +1004,7 @@ out of date.  Please check your :file:`lsquic.h` for actual values.*
 
 .. macro:: LSQUIC_DF_SUPPORT_NSTP
 
-    NSTP is not used by default.
+    Default for the unused es_support_nstp field.
 
 .. macro:: LSQUIC_DF_SUPPORT_PUSH
 
@@ -1108,15 +1012,15 @@ out of date.  Please check your :file:`lsquic.h` for actual values.*
 
 .. macro:: LSQUIC_DF_SUPPORT_TCID0
 
-    Support for TCID=0 is enabled by default.
+    Default for the unused es_support_tcid0 field.
 
 .. macro:: LSQUIC_DF_HONOR_PRST
 
-    By default, LSQUIC ignores Public Reset packets.
+    By default, LSQUIC ignores stateless reset packets.
 
 .. macro:: LSQUIC_DF_SEND_PRST
 
-    By default, LSQUIC will not send Public Reset packets in response to
+    By default, LSQUIC will not send stateless reset packets in response to
     packets that specify unknown connections.
 
 .. macro:: LSQUIC_DF_PROGRESS_CHECK
@@ -1301,7 +1205,7 @@ schedule a version negotiation or stateless reset packet.
 
         - ``0``: Packet was processed by a real connection.
         - ``1``: Packet was handled successfully, but not by a connection.
-          This may happen with version negotiation and public reset
+          This may happen with version negotiation and stateless reset
           packets as well as some packets that may be ignored.
         - ``-1``: Some error occurred.  Possible reasons are invalid packet
           size or failure to allocate memory.
@@ -1462,13 +1366,8 @@ the engine to communicate with the user code:
     .. member:: void (*on_reset)    (lsquic_stream_t *s, lsquic_stream_ctx_t *h, int how)
 
         This callback is called as soon as the peer resets a stream.
-        The argument `how` is either 0, 1, or 2, meaning "read", "write", and
-        "read and write", respectively (just like in ``shutdown(2)``).  This
-        signals the user to stop reading, writing, or both.
-
-        Note that resets differ in gQUIC and IETF QUIC.  In gQUIC, `how` is
-        always 2; in IETF QUIC, `how` is either 0 or 1 because one can reset
-        just one direction in IETF QUIC.
+        The argument ``how`` is 0 to stop reading or 1 to stop writing.
+        Each direction can be reset independently.
 
         On receipt of IETF QUIC ``STOP_SENDING``, LSQUIC schedules any
         required ``RESET_STREAM`` before calling ``on_reset`` with
@@ -1504,10 +1403,8 @@ the engine to communicate with the user code:
         This callback lets client record information needed to
         perform session resumption next time around.
 
-        For IETF QUIC, this is called only if :member:`lsquic_engine_api.ea_get_ssl_ctx_st`
+        This is called only if :member:`lsquic_engine_api.ea_get_ssl_ctx`
         is *not* set, in which case the library creates its own SSL_CTX.
-
-        Note: this callback will be deprecated when gQUIC support is removed.
 
         This callback is optional.
 
@@ -1554,8 +1451,11 @@ In client mode, a new connection is created by
 
     :param version:
 
-        To let the engine specify QUIC version, use N_LSQVER.  If session resumption
-        information is supplied, version is picked from there instead.
+        Use ``N_LSQVER`` to let the engine select a version from
+        :member:`lsquic_engine_settings.es_versions`.  Session resumption
+        data for a supported version overrides the version argument and
+        can select a version outside that mask.  Data for an unknown or
+        retired version is ignored.
 
     :param local_sa:
 
@@ -1578,8 +1478,7 @@ In client mode, a new connection is created by
 
     :param sni:
 
-        The SNI is required for Google QUIC connections; it is optional for
-        IETF QUIC and may be set to NULL.
+        The SNI is optional and may be NULL.
 
     :param base_plpmtu:
 
@@ -1591,7 +1490,8 @@ In client mode, a new connection is created by
     :param sess_resume:
 
         Pointer to previously saved session resumption data needed for
-        TLS resumption.  May be NULL.
+        TLS resumption.  May be NULL.  Data for a retired version is
+        ignored and the client performs a fresh handshake.
 
     :param sess_resume_len:
 
@@ -1619,7 +1519,7 @@ Closing Connections
     Mark connection as going away: send GOAWAY frame and do not accept
     any more incoming streams, nor generate streams of our own.
 
-    Only applicable to HTTP/3 and GQUIC connections.  Otherwise a no-op.
+    Only applicable to HTTP/3 connections.  Otherwise a no-op.
 
 .. function:: void lsquic_conn_close (lsquic_conn_t *conn)
 
@@ -1904,7 +1804,7 @@ more information.
 
     .. member:: uint8_t           hpack_index
 
-        HPACK static table index
+        Unused static table index retained for compatibility
 
     .. member:: uint8_t           qpack_index
 
@@ -1950,8 +1850,8 @@ more information.
 
     :param eos:
 
-        Boolean value to indicate whether these headers constitute the whole
-        HTTP message.
+        Ignored.  To end the message, shut down the write side of the
+        stream with :func:`lsquic_stream_shutdown()`.
 
     :return:
 
@@ -1975,7 +1875,7 @@ Receiving HTTP Headers
 ----------------------
 
 If ``ea_hsi_if`` is not set in :type:`lsquic_engine_api`, the library will translate
-HPACK- and QPACK-encoded headers into HTTP/1.x-like headers and prepend them to the
+QPACK-encoded headers into HTTP/1.x-like headers and prepend them to the
 stream.  To the stream-reading function, it will look as if a standard HTTP/1.x
 message.
 
@@ -2043,9 +1943,7 @@ fields yourself.  In that case, the header set must be "read" from the stream vi
     .. member:: enum lsquic_hsi_flag hsi_flags
 
         These flags specify properties of decoded headers passed to
-        ``hsi_process_header()``.  This is only applicable to QPACK headers;
-        HPACK library header properties are based on compilation, not
-        run-time, options.
+        ``hsi_process_header()``.
 
 .. function:: void * lsquic_stream_get_hset (lsquic_stream_t *stream)
 
@@ -2183,8 +2081,7 @@ Miscellaneous Connection Functions
     from a successful :member:`lsquic_stream_if.on_hsk_done` callback in client
     mode.  The TLS state may be released later.
 
-    Returns NULL if the chain is unavailable.  gQUIC does not support client
-    certificates and always returns NULL in server mode.
+    Returns NULL if the chain is unavailable.
 
     The caller owns the returned stack and certificate references and releases
     them using ``sk_X509_pop_free(chain, X509_free)``.
@@ -2507,7 +2404,21 @@ Other Functions
 
 .. function:: enum lsquic_version lsquic_alpn2ver (const char *alpn, size_t len)
 
-    Translate ALPN (e.g. "h3", "h3-23", "h3-Q046") to LSQUIC enum.
+    Translate ``h3`` to ``LSQVER_I001`` and ``h3-29`` to ``LSQVER_ID29``.
+    v1 and v2 share the same ALPN.
+
+.. function:: const char *const * lsquic_get_h3_alpns (unsigned versions)
+
+    Return a NULL-terminated list of HTTP/3 ALPNs for the version mask.
+    The list contains ``h3`` only once even if both v1 and v2 are enabled.
+
+.. function:: const char * lsquic_get_alt_svc_versions (unsigned versions)
+
+    Retained for compatibility.  Always returns the empty string.
+
+.. function:: enum lsquic_crypto_ver lsquic_conn_crypto_ver (const lsquic_conn_t *conn)
+
+    Return ``LSQ_CRY_TLSv13`` for every supported version.
 
 Miscellaneous Types
 -------------------
@@ -2665,8 +2576,7 @@ Miscellaneous Types
     .. member:: LSCONN_ST_TIMED_OUT
     .. member:: LSCONN_ST_RESET
 
-        If es_honor_prst is not set, the connection will never get public
-        reset packets and this flag will not be set.
+        Receipt of a stateless reset when es_honor_prst is enabled.
 
     .. member:: LSCONN_ST_USER_ABORTED
     .. member:: LSCONN_ST_ERROR
@@ -2709,20 +2619,15 @@ The following log modules are defined:
 - *bw-sampler*: Bandwidth sampler (used by BBR).
 - *cfcw*: Connection flow control window.
 - *conn*: Connection.
-- *crypto*: Low-level Google QUIC cryptography tracing.
 - *cubic*: Cubic congestion controller.
 - *dcid*: IETF QUIC destination CID admission, assignment, and retirement.
 - *di*: "Data In" handler (storing incoming data before it is read).
 - *eng-hist*: Engine history.
 - *engine*: Engine.
 - *event*: Cross-module significant events.
-- *frame-reader*: Reader of the HEADERS stream in Google QUIC.
-- *frame-writer*: Writer of the HEADERS stream in Google QUIC.
 - *handshake*: Handshake and packet encryption and decryption.
 - *hcsi-reader*: Reader of the HTTP/3 control stream.
 - *hcso-writer*: Writer of the HTTP/3 control stream.
-- *headers*: HEADERS stream (Google QUIC).
-- *hsk-adapter*:
 - *http1x*: Header conversion to HTTP/1.x.
 - *logger*: Logger.
 - *mini-conn*: Mini connection.

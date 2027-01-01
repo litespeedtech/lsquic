@@ -9,20 +9,14 @@ API/Design
 could be differentiated as much as it needs to be internally in one
 engine?*
 
-The traffic *cannot* be differentiated for gQUIC versions Q046 and Q050.
-This is because in these versions, the server never includes a connection
-ID into the packets it sends to the client.  To have more than one
-connection, then, the client must open a socket per connection: otherwise,
-the engine would not be able to dispatch incoming packets to correct
-connections.
+Each engine has a single role.  Set :macro:`LSENG_SERVER` to accept
+incoming connections, or omit it to initiate connections.  The two roles
+have different defaults and handle unknown connection IDs differently.
+An application that does both should create two engines.
 
-To aid development, there is a :macro:`LSQUIC_FORCED_TCID0_VERSIONS` that
-specifies the list of versions with 0-sized connections.  (If you, for
-example, want to turn them off.)
+*How do I use zero-length source connection IDs on the client?*
 
-gQUIC versions are deprecated and disabled by default.  There remains no
-technical reason why a single engine instance could not be used both for
-client and server connections.  It is just work.  For example, the single
-engine settings :type:`lsquic_engine_settings` will have to be separated
-into client and server settings, as the two usually do need to have
-separate settings.
+Set :member:`lsquic_engine_settings.es_scid_len` to zero and use a
+distinct local port for each connection.  Without a destination
+connection ID in short headers, the client engine uses the local port
+to find the connection.
